@@ -57,14 +57,15 @@ public final class LodSettingsScreen extends Screen {
     private Button freecamButton,debugcamButton,applyButton,resetPageButton,cancelButton;
     private final java.util.Map<AbstractWidget,Integer> basicRows=new java.util.LinkedHashMap<>(),advancedRows=new java.util.LinkedHashMap<>(),debugRows=new java.util.LinkedHashMap<>();
     private final int[] pageScrollRows=new int[3];
-    private static final int DEBUG_ROW_COUNT=49,ROW_STEP=24;
+    private static final int DEBUG_ROW_COUNT=54,ROW_STEP=24;
     private boolean diskCacheEnabled;
     private Capacity diskCapacity;
     private Profile cacheProfile;
     private Button diskCacheButton,diskCapacityButton,cacheCodecButton;
     private CacheLevelSlider cacheLevel;
     private EditBox customDiskCapacity;
-    private final EditBox[] evictionFields=new EditBox[5];
+    private final EditBox[] evictionFields=new EditBox[5],cacheWorkerFields=new EditBox[4];
+    private static final String[] CACHE_WORKER_LABELS={"Cache Read Workers","Cache Write Workers","Cache Decode Workers","Cache Read Queue Budget (MiB)"};
     private static final String[] EVICTION_LABELS={"Recency Half-Life (h)","Minimum Generation Cost (ms)",
         "Maximum LOD Advantage (%)","Minimum Tile Size (KiB)","Tile Size Exponent"};
     private static final int DEBUG_OFF=0xFF00FF,DEBUG_MIDDLE=0x7F7FFF,DEBUG_ON=0x00FFFF;
@@ -388,6 +389,19 @@ public final class LodSettingsScreen extends Screen {
             debugWidgets.add(field);
         }
         populateEviction(current.eviction());
+        for(int i=0;i<cacheWorkerFields.length;i++) {
+            var field=new EditBox(font,left,top,60,20,Component.literal(CACHE_WORKER_LABELS[i]));
+            field.setMaxLength(i==3?3:1);
+            cacheWorkerFields[i]=addRenderableWidget(field);
+            debugWidgets.add(field);
+        }
+        populateCacheWorkers(current.workers());
+        for(var field:cacheWorkerFields)digitsOnly(field);
+    }
+
+    private void populateCacheWorkers(DiskCacheSettings.Workers workers) {
+        int[] values={workers.read(),workers.write(),workers.decode(),workers.readQueueMiB()};
+        for(int i=0;i<values.length;i++)cacheWorkerFields[i].setValue(Integer.toString(values[i]));
     }
 
     private Component diskCapacityLabel() { return Component.literal("Disk Capacity: "+diskCapacity.label); }
@@ -406,7 +420,9 @@ public final class LodSettingsScreen extends Screen {
         var e=evictionFields;
         return new DiskCacheSettings(diskCacheEnabled,cacheProfile,diskCapacity,custom,new DiskCacheSettings.Eviction(
             Double.parseDouble(e[0].getValue()),Double.parseDouble(e[1].getValue()),Double.parseDouble(e[2].getValue()),
-            Double.parseDouble(e[3].getValue()),Double.parseDouble(e[4].getValue())));
+            Double.parseDouble(e[3].getValue()),Double.parseDouble(e[4].getValue())),
+            new DiskCacheSettings.Workers(Integer.parseInt(cacheWorkerFields[0].getValue()),Integer.parseInt(cacheWorkerFields[1].getValue()),
+                Integer.parseInt(cacheWorkerFields[2].getValue()),Integer.parseInt(cacheWorkerFields[3].getValue())));
     }
 
     private final class CacheLevelSlider extends AbstractSliderButton {
@@ -466,6 +482,7 @@ public final class LodSettingsScreen extends Screen {
         debugControl(tileGenPoolButton,left,41,310);
         debugControl(genPoolLimit,left,42,150);debugControl(genPoolMemory,left+160,42,150);
         for(int i=0;i<evictionFields.length;i++)debugControl(evictionFields[i],left+220,44+i,90);
+        for(int i=0;i<cacheWorkerFields.length;i++)debugControl(cacheWorkerFields[i],left+250,50+i,60);
     }
     private void debugControl(AbstractWidget widget,int x,int row,int width) { pageControl(debugRows,widget,x,row,width); }
     private void pageControl(java.util.Map<AbstractWidget,Integer> rows,AbstractWidget widget,int x,int row,int width) {
@@ -522,6 +539,8 @@ public final class LodSettingsScreen extends Screen {
         pageHeading(graphics,"Optimization",21);
         pageHeading(graphics,"Noise",25);
         pageHeading(graphics,"Experimental",30);
+        pageHeading(graphics,"Disk Cache Workers",49);
+        for(int i=0;i<CACHE_WORKER_LABELS.length;i++)pageText(graphics,CACHE_WORKER_LABELS[i],0,50+i);
         pageHeading(graphics,"Eviction",43);
         for(int i=0;i<EVICTION_LABELS.length;i++)pageText(graphics,EVICTION_LABELS[i],0,44+i);
         pageText(graphics,"Render Distance",0,17);
@@ -568,6 +587,7 @@ public final class LodSettingsScreen extends Screen {
 
             case DEVTOOLS -> {
                 populateEviction(DiskCacheSettings.DEFAULT.eviction());
+                populateCacheWorkers(DiskCacheSettings.Workers.DEFAULT);
                 performanceHud=d.performanceHud();performanceHudButton.setMessage(performanceHudLabel());
                 triangleHudMode=d.triangleHudMode();triangleHudButton.setMessage(triangleHudLabel());
                 tileDetailHud=d.tileDetailHud();tileDetailHudButton.setMessage(tileDetailHudLabel());

@@ -2,10 +2,34 @@ package dev.faraway.k7q4m9.lod.cache;
 
 import java.util.Properties;
 
-public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capacity, long customMiB, Eviction eviction) {
+public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capacity, long customMiB, Eviction eviction, Workers workers) {
     public static final long MIB=1024L*1024;
     public static final DiskCacheSettings DEFAULT=new DiskCacheSettings(true,new Profile(Codec.LZ4,0),
-        Capacity.BALANCED,4096,new Eviction(72,10,20,4,.5));
+        Capacity.BALANCED,4096,new Eviction(72,10,20,4,.5),Workers.DEFAULT);
+
+    public record Workers(int read,int write,int decode,int readQueueMiB) {
+        public static final Workers DEFAULT=new Workers(1,1,2,32);
+        public Workers {
+            if(read<1 || read>4 || write<1 || write>4 || decode<1 || decode>4 || readQueueMiB<16 || readQueueMiB>256)
+                throw new IllegalArgumentException("Invalid cache worker count or read queue budget");
+        }
+        public long readQueueBytes() { return readQueueMiB*MIB; }
+
+        static Workers load(Properties p) {
+            try {
+                return new Workers(Integer.parseInt(p.getProperty("diskCache.readWorkers","1")),
+                    Integer.parseInt(p.getProperty("diskCache.writeWorkers","1")),
+                    Integer.parseInt(p.getProperty("diskCache.decodeWorkers","2")),
+                    Integer.parseInt(p.getProperty("diskCache.readQueueMiB","32")));
+            } catch(IllegalArgumentException invalid) { return DEFAULT; }
+        }
+        void save(Properties p) {
+            p.setProperty("diskCache.readWorkers",Integer.toString(read));
+            p.setProperty("diskCache.writeWorkers",Integer.toString(write));
+            p.setProperty("diskCache.decodeWorkers",Integer.toString(decode));
+            p.setProperty("diskCache.readQueueMiB",Integer.toString(readQueueMiB));
+        }
+    }
 
     public enum Capacity {
         MINIMAL("Minimal",512), LIGHT("Light",2048), BALANCED("Balanced",4096),
@@ -67,6 +91,10 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
         }
     }
 
+    public DiskCacheSettings(boolean enabled,Profile profile,Capacity capacity,long customMiB,Eviction eviction) {
+        this(enabled,profile,capacity,customMiB,eviction,Workers.DEFAULT);
+    }
+
     public DiskCacheSettings {
         if(customMiB<=0 || customMiB>Long.MAX_VALUE/MIB) throw new IllegalArgumentException("Invalid disk cache capacity");
     }
@@ -81,13 +109,14 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
                 Capacity.valueOf(p.getProperty("diskCache.capacity","BALANCED")),Long.parseLong(p.getProperty("diskCache.customMiB","4096")),
                 new Eviction(number(p,"halfLife",d.eviction.halfLifeHours),number(p,"minGeneration",d.eviction.minGenerationMs),
                     number(p,"lodAdvantage",d.eviction.lodAdvantagePercent),number(p,"minSize",d.eviction.minTileKiB),
-                    number(p,"sizeExponent",d.eviction.sizeExponent)));
+                    number(p,"sizeExponent",d.eviction.sizeExponent)),Workers.load(p));
         } catch(IllegalArgumentException invalid) { return d; }
     }
     private static double number(Properties p,String key,double fallback) {
         return Double.parseDouble(p.getProperty("diskCache."+key,Double.toString(fallback)));
     }
     public void save(Properties p) {
+        workers.save(p);
         p.setProperty("diskCache.enabled",Boolean.toString(enabled));
         p.setProperty("diskCache.codec",profile.codec.name());
         p.setProperty("diskCache.level",Integer.toString(profile.level));

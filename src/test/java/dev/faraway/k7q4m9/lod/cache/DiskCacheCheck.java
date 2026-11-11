@@ -33,6 +33,7 @@ public final class DiskCacheCheck {
             checkMigrationAndClear(save);
             checkQuotaShrink(save);
             checkProfilePriorityAtQuota(save);
+            checkParallelReadBackpressure(Files.createDirectory(save.resolve("parallel")));
             System.out.println("FarAway SQLite checks passed");
         } finally {
             try(var paths=Files.walk(save)) {
@@ -93,9 +94,10 @@ public final class DiskCacheCheck {
         var reader=new LodDiskCache(save,settings::get);
         require(read(reader,key(4))!=null,"Most valuable tile must survive compaction");
         close(reader);
-        require(Files.size(file)<=DiskCacheSettings.MIB-DiskCacheSettings.MIB/10,"Compacted file must meet the 90% target");
+        require(Files.size(file)<=DiskCacheSettings.MIB-DiskCacheSettings.MIB/10,"Compacted file must meet the 90% target, size="+Files.size(file));
         require(sql(file,"SELECT count(*) FROM tiles")>0,"Compaction should keep tiles when they fit");
         require(sql(file,"SELECT count(*) FROM tiles WHERE generation_ms=500") == 1,"Balanced eviction must keep higher-value rows first");
+        require(sql(file,"SELECT count(*) FROM tile_access")==1,"Successful reads must persist access times without rewriting tile payloads");
     }
 
     private static void checkProfilePriorityAtQuota(Path save) throws Exception {
@@ -108,6 +110,37 @@ public final class DiskCacheCheck {
         require(Files.notExists(directory.resolve(NONE.fileName())),"Quota pressure must evict the older profile first");
         require(Files.size(active)<=DiskCacheSettings.MIB,"Routine writes must obey the physical quota");
         require(sql(active,"SELECT count(*) FROM tiles")==12,"Evicting the old profile must preserve the new profile's tiles");
+    }
+
+    private static void checkParallelReadBackpressure(Path save) throws Exception {
+        var base=config(LZ4,16);
+        var settings=new AtomicReference<>(new DiskCacheSettings(base.enabled(),base.profile(),base.capacity(),
+            base.customMiB(),base.eviction(),new DiskCacheSettings.Workers(4,4,4,16)));
+        var writer=new LodDiskCache(save,settings::get);
+        for(int i=0;i<24;i++)writer.write(key(i),writer.epoch(),payload(key(i).tile()),5.0);
+        close(writer);
+
+        var cache=new LodDiskCache(save,settings::get);
+        var results=new java.util.ArrayList<CompletableFuture<LodDiskCache.Hit>>();
+        try {
+            for(int i=0;i<24;i++) {
+                var future=new CompletableFuture<LodDiskCache.Hit>();
+                require(cache.read(key(i),cache.epoch(),() -> true,future::complete),"Parallel read queue rejected a tile");
+                results.add(future);
+            }
+            var first=(LodDiskCache.Hit)CompletableFuture.anyOf(results.toArray(CompletableFuture[]::new)).get(10,TimeUnit.SECONDS);
+            require(first!=null,"Parallel lookup returned a miss for a stored tile");
+            require(cache.readStats().queueBytes()<=16*DiskCacheSettings.MIB,"Regular reads must stay within the configured queue budget");
+            require(results.stream().anyMatch(result -> !result.isDone()),"The full batch must wait for queue capacity");
+            settings.set(new DiskCacheSettings(base.enabled(),base.profile(),base.capacity(),
+                base.customMiB(),base.eviction(),new DiskCacheSettings.Workers(1,1,1,32)));
+            CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)).get(10,TimeUnit.SECONDS);
+            require(cache.readStats().budgetBytes()==32*DiskCacheSettings.MIB,"The live budget change must be applied");
+            for(var result:results)require(result.join()!=null,"Backpressure must preserve every cache hit");
+        } finally {
+            for(var result:results)result.thenAccept(hit -> { if(hit!=null)hit.close(); });
+            close(cache);
+        }
     }
 
     private static LodDiskCache.Key key(int x) { return new LodDiskCache.Key("test-world",new TileKey(x,0,1,4)); }
@@ -131,7 +164,9 @@ public final class DiskCacheCheck {
     private static LodDiskCache.Hit read(LodDiskCache cache,LodDiskCache.Key key) throws Exception {
         var result=new CompletableFuture<LodDiskCache.Hit>();
         require(cache.read(key,cache.epoch(),() -> true,result::complete),"Read queue should accept the test tile");
-        return result.get(10,TimeUnit.SECONDS);
+        var hit=result.get(10,TimeUnit.SECONDS);
+        if(hit!=null)hit.close();
+        return hit;
     }
 
     private static void close(LodDiskCache cache) throws Exception {

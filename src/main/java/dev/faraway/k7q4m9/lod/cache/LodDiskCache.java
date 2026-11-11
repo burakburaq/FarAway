@@ -10,6 +10,9 @@ import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -18,7 +21,7 @@ import net.jpountz.lz4.LZ4Factory;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** A single I/O owner per local save. All SQLite connections stay on its worker. */
+/** Owns SQLite writes and maintenance for one local save. Reads and codecs run in separate pools. */
 public final class LodDiskCache implements AutoCloseable {
     private static final Logger LOG=LoggerFactory.getLogger("FarAway");
     private static final long MIB=DiskCacheSettings.MIB;
@@ -27,14 +30,31 @@ public final class LodDiskCache implements AutoCloseable {
     private static final int BATCH=32;
     private static final long WRITE_INTERVAL=250_000_000L;
     private static final long ACCESS_INTERVAL=60_000_000_000L;
-    private static final int DB_SCHEMA=1;
+    private static final int DB_SCHEMA=2;
     private static final String ROW_COLUMNS="id,lod_level,created_at,last_access,generation_ms,compressed_size,raw_size,crc,payload";
 
     public record Key(String scope,TileKey tile) {
         String id() { return scope+"/"+tile.x()+"/"+tile.z()+"/"+tile.spacing()+"/"+tile.sizeSpacing(); }
         int lod() { return Integer.numberOfTrailingZeros(tile.spacing()); }
     }
-    public record Hit(TileCacheData data,Double generationMs) {}
+    public record Hit(TileCacheData data,Double generationMs,Runnable release) implements AutoCloseable {
+        @Override public void close() { release.run(); }
+    }
+
+    public record ReadStats(long queueBytes,long budgetBytes,double queueMs,double queryBatchMs,double decodeMs,
+                            double rebuildMs,double uploadMs) {}
+    public ReadStats readStats() {
+        var metrics=readers.metrics();
+        return new ReadStats(metrics.queuedBytes(),metrics.budgetBytes(),metrics.queueMs(),metrics.queryMs(),metrics.decodeMs(),
+            meanMs(rebuildNanos,rebuilt),meanMs(uploadNanos,uploaded));
+    }
+    public void recordRebuild(long nanos) { rebuildNanos.add(nanos);rebuilt.increment(); }
+    public void recordUpload(long nanos) { uploadNanos.add(nanos);uploaded.increment(); }
+    private static double meanMs(LongAdder time,LongAdder count) {
+        long samples=count.sum();
+        return samples==0?0:time.sum()/1_000_000.0/samples;
+    }
+
     public record Stats(long physicalBytes,long limitBytes,long pages,long freePages,long pageSize,long walBytes,
                         long diskFree,long tiles,long[] byLod,long hits,long misses,long lastEvicted,long lastFreedPages,
                         long lastCleanupEpochSeconds,long lastCleanupMs) {
@@ -45,9 +65,16 @@ public final class LodDiskCache implements AutoCloseable {
     private final Supplier<DiskCacheSettings> settings;
     private final ArrayBlockingQueue<Job> jobs=new ArrayBlockingQueue<>(256);
     private final AtomicLong epoch=new AtomicLong(),pendingBytes=new AtomicLong();
+    private final AtomicInteger pendingWriteCount=new AtomicInteger(),warnings=new AtomicInteger();
+    private final LongAdder rebuildNanos=new LongAdder(),rebuilt=new LongAdder(),uploadNanos=new LongAdder(),uploaded=new LongAdder();
+    private final ThreadPoolExecutor encoders=DiskCacheReaders.workerPool("write",1);
+    private final DiskCacheReaders readers;
+    private final ConcurrentLinkedQueue<ReadAccess> accesses=new ConcurrentLinkedQueue<>();
+    private final ConcurrentHashMap<String,Integer> protectedMigrations=new ConcurrentHashMap<>();
+    private static final AtomicLong DATABASE_REVISIONS=new AtomicLong();
     private final Map<Profile,Database> databases=new LinkedHashMap<>();
     private final Set<Profile> failedProfiles=new HashSet<>();
-    private final List<Write> writes=new ArrayList<>();
+    private final Deque<PendingWrite> writes=new ArrayDeque<>();
     private final Thread thread;
     private final CompletableFuture<Void> predecessor;
     private final CompletableFuture<Void> stopped=new CompletableFuture<>();
@@ -55,10 +82,13 @@ public final class LodDiskCache implements AutoCloseable {
     private volatile CompletableFuture<Void> clearing;
     private volatile Stats stats=new Stats(0,0,0,0,4096,0,0,0,new long[19],0,0,0,0,0,0);
     private long nextAccessFlush,nextStats,nextShrink,configuredLimit=Long.MAX_VALUE,firstWrite;
-    private long hits,misses,lastEvicted,lastFreedPages,lastCleanup,lastCleanupMs,writeRetryAt;
+    private final AtomicLong misses=new AtomicLong();
+    private long hits,lastEvicted,lastFreedPages,lastCleanup,lastCleanupMs,writeRetryAt;
     private boolean discovered;
     private DiskCacheSettings previousSettings;
-    private int warnings;
+    private List<DiskCacheReaders.Source> readSources=List.of();
+    private Profile orderedProfile;
+    private boolean readSourcesChanged=true;
 
     public LodDiskCache(Path save,Supplier<DiskCacheSettings> settings) {
         this(save,settings,CompletableFuture.completedFuture(null));
@@ -71,6 +101,7 @@ public final class LodDiskCache implements AutoCloseable {
         thread=new Thread(this::run,"FarAway disk cache");
         thread.setDaemon(true);
         thread.setPriority(Thread.NORM_PRIORITY-1);
+        readers=new DiskCacheReaders(token -> !closing && valid(token),this::recordAccess,this::warn,this::wake);
         thread.start();
     }
 
@@ -78,17 +109,10 @@ public final class LodDiskCache implements AutoCloseable {
     public long epoch() { return epoch.get(); }
     public Stats stats() { return stats; }
 
-    public boolean read(Key key,long token,BooleanSupplier current,Consumer<Hit> result) {
-        return submitRead(new Job() {
-            @Override public void run() {
-                Hit hit=null;
-                if(valid(token) && current.getAsBoolean()) {
-                    try { hit=lookup(key,token); }
-                    catch(Exception | LinkageError error) { warn("Cache read failed",error); }
-                }
-                result.accept(hit);
-            }
-            @Override public void discard() { result.accept(null); }
+    public synchronized boolean read(Key key,long token,BooleanSupplier current,Consumer<Hit> result) {
+        return !closing && readers.enqueue(key,token,current,hit -> {
+            if(hit==null && !closing && valid(token) && current.getAsBoolean())misses.incrementAndGet();
+            result.accept(hit);
         });
     }
 
@@ -96,12 +120,13 @@ public final class LodDiskCache implements AutoCloseable {
         if(!valid(token))return;
         long bytes=data.heapBytes();
         if(!reserve(bytes))return;
+        var write=new Write(key,token,data,null,null,0,null,generationMs,Instant.now().getEpochSecond(),null,bytes);
         var job=new Job() {
             @Override public void run() {
-                if(!valid(token)) { discard(); return; }
-                add(new Write(key,token,data,null,null,generationMs,Instant.now().getEpochSecond(),null,bytes));
+                if(valid(token))add(write);
+                else discard();
             }
-            @Override public void discard() { pendingBytes.addAndGet(-bytes); }
+            @Override public void discard() { release(write); }
         };
         if(!submit(job))job.discard();
     }
@@ -110,65 +135,128 @@ public final class LodDiskCache implements AutoCloseable {
         if(closing)return CompletableFuture.failedFuture(new IOException("Disk cache is closed"));
         if(clearing!=null)return clearing;
         epoch.incrementAndGet();
-        clearing=new CompletableFuture<>();
-        return clearing;
+        var result=new CompletableFuture<Void>();
+        clearing=result;
+        wake();
+        return result;
     }
 
     private boolean reserve(long bytes) {
+        if(pendingWriteCount.incrementAndGet()>256) {
+            pendingWriteCount.decrementAndGet();
+            return false;
+        }
         long used;
         do {
             used=pendingBytes.get();
-            if(bytes>WRITE_BYTES-used)return false;
+            if(bytes>WRITE_BYTES-used) {
+                pendingWriteCount.decrementAndGet();
+                return false;
+            }
         } while(!pendingBytes.compareAndSet(used,used+bytes));
         return true;
     }
 
+    private void release(Write write) {
+        pendingBytes.addAndGet(-write.reserved);
+        pendingWriteCount.decrementAndGet();
+        if(write.source!=null)protectedMigrations.computeIfPresent(write.key.id(),(id,count) -> count==1?null:count-1);
+    }
+
     private boolean valid(long token) { return token==epoch.get() && clearing==null && settings.get().enabled(); }
-    private synchronized boolean submit(Job job) { return !closing && jobs.offer(job); }
-    private synchronized boolean submitRead(Job job) {
-        return !closing && jobs.remainingCapacity()>64 && jobs.offer(job);
+    private void wake() { LockSupport.unpark(thread); }
+    private synchronized boolean submit(Job job) {
+        if(closing || !jobs.offer(job))return false;
+        wake();
+        return true;
+    }
+
+    private void recordAccess(DiskCacheReaders.Access access) {
+        if(!valid(access.token()))return;
+        Write migration=null;
+        byte[] raw=access.migrationBytes();
+        if(raw!=null && reserve(raw.length)) {
+            protectedMigrations.merge(access.key().id(),1,Integer::sum);
+            migration=new Write(access.key(),access.token(),null,raw,access.source(),access.crc(),access.repair(),access.generationMs(),
+                access.createdAt(),access.accessedAt(),raw.length);
+        }
+        accesses.add(new ReadAccess(access.key(),access.token(),access.source(),access.accessedAt(),migration));
+        wake();
+    }
+
+    private void drainAccesses() {
+        ReadAccess item;
+        while((item=accesses.poll())!=null) {
+            if(!valid(item.token)) {
+                if(item.migration!=null)release(item.migration);
+                continue;
+            }
+            hits++;
+            var source=databases.get(item.source.profile());
+            if(source!=null && source.revision==item.source.revision())
+                source.accesses.merge(item.key.id(),item.accessedAt,Math::max);
+            if(item.migration!=null)add(item.migration);
+        }
     }
 
     private void run() {
         try {
             predecessor.join();
-            while(!closing || !jobs.isEmpty() || clearing!=null) {
+            while(!closing || !jobs.isEmpty() || clearing!=null || !writes.isEmpty() || readers.hasPending() || !accesses.isEmpty()) {
                 try {
                     var clear=clearing;
                     if(clear!=null) {
                         Exception failure=null;
+                        readers.lockFiles();
                         try { deleteAll(); }
                         catch(Exception error) { failure=error; }
+                        finally { readers.unlockFiles(); }
                         synchronized(this) { clearing=null; }
                         if(failure==null)clear.complete(null);else clear.completeExceptionally(failure);
                     }
-                    var job=jobs.poll(50,TimeUnit.MILLISECONDS);
-                    if(job!=null)job.run();
+                    var cfg=settings.get();
                     long now=System.nanoTime();
-                    if(!writes.isEmpty() && (writes.size()>=BATCH || now-firstWrite>=WRITE_INTERVAL)) flushWrites();
+                    boolean changed=!cfg.equals(previousSettings);
+                    if(changed) {
+                        readers.configure(cfg.workers());
+                        DiskCacheReaders.resize(encoders,cfg.workers().write());
+                        previousSettings=cfg;
+                    }
+                    if(cfg.enabled() && !discovered) {
+                        try { discover(); }
+                        catch(IOException error) { warn("Cannot discover disk cache profiles",error); }
+                    }
+                    drainAccesses();
+                    for(int i=0;i<BATCH;i++) {
+                        var job=jobs.poll();
+                        if(job==null)break;
+                        job.run();
+                    }
+                    flushWrites(cfg,now);
                     if(now>=nextAccessFlush) {
-                        for(var db:databases.values())flushAccess(db);
+                        flushAccessTimes(cfg);
                         nextAccessFlush=now+ACCESS_INTERVAL;
                     }
-                    var cfg=settings.get();
-                    if(now>=nextStats || !cfg.equals(previousSettings)) {
-                        previousSettings=cfg;
+                    if(now>=nextStats || changed) {
                         nextStats=now+5_000_000_000L;
-                        if(cfg.enabled()) { discover();maintain(cfg,now); }
+                        if(cfg.enabled())maintain(cfg,now);
                     }
-                } catch(InterruptedException stop) {
-                    Thread.currentThread().interrupt();
-                    break;
+                    if(readers.hasPending())readers.dispatch(sources(cfg.profile()),cfg.profile());
                 } catch(Exception | LinkageError error) { warn("Disk cache operation failed",error); }
+                if(jobs.isEmpty())LockSupport.parkNanos(this,10_000_000L);
             }
-            flushWrites();
-        } catch(Exception | LinkageError error) { warn("Disk cache flush failed",error); }
-        finally {
+        } finally {
+            readers.close();
+            encoders.shutdown();
             discardWrites();
             Job job;
             while((job=jobs.poll())!=null)job.discard();
+            ReadAccess access;
+            while((access=accesses.poll())!=null)if(access.migration!=null)release(access.migration);
+            try { flushAccessTimes(settings.get()); }
+            catch(SQLException | IOException error) { warn("Disk access timestamps could not be flushed",error); }
             for(var db:databases.values()) {
-                try { flushAccess(db); checkpoint(db); }
+                try { checkpoint(db); }
                 catch(SQLException error) { warn("Disk cache close failed",error); }
                 close(db);
             }
@@ -176,10 +264,21 @@ public final class LodDiskCache implements AutoCloseable {
         }
     }
 
-    @Override public synchronized void close() { closing=true; }
+    private List<DiskCacheReaders.Source> sources(Profile selected) {
+        if(readSourcesChanged || !Objects.equals(selected,orderedProfile)) {
+            readSources=databases.values().stream()
+                .sorted(Comparator.comparing((Database db) -> !db.profile.equals(selected)).thenComparing(db -> db.profile.fileName()))
+                .map(db -> new DiskCacheReaders.Source(db.profile,db.path,db.revision)).toList();
+            orderedProfile=selected;
+            readSourcesChanged=false;
+        }
+        return readSources;
+    }
+
+    @Override public synchronized void close() { closing=true;wake(); }
 
     private void warn(String message,Throwable error) {
-        if(warnings++<8)LOG.warn("FarAway {} ({})",message,directory,error);
+        if(warnings.getAndIncrement()<8)LOG.warn("FarAway {} ({})",message,directory,error);
     }
 
     private void discover() throws IOException {
@@ -216,6 +315,7 @@ public final class LodDiskCache implements AutoCloseable {
             Files.createDirectories(directory);
             db=open(path,profile,create,true);
             databases.put(profile,db);
+            readSourcesChanged=true;
             return db;
         } catch(Exception | LinkageError error) {
             failedProfiles.add(profile);
@@ -228,6 +328,7 @@ public final class LodDiskCache implements AutoCloseable {
         var connection=new org.sqlite.JDBC().connect("jdbc:sqlite:"+path,new Properties());
         try(var statement=connection.createStatement()) {
             statement.execute("PRAGMA busy_timeout=250");
+            statement.execute("PRAGMA foreign_keys=ON");
             if(create) {
                 statement.execute("CREATE TABLE IF NOT EXISTS cache_meta (id INTEGER PRIMARY KEY CHECK(id=1),schema_version INTEGER NOT NULL,codec TEXT NOT NULL,level INTEGER NOT NULL)");
                 try(var insert=connection.prepareStatement("INSERT OR IGNORE INTO cache_meta VALUES(1,?,?,?)")) {
@@ -263,57 +364,13 @@ public final class LodDiskCache implements AutoCloseable {
             if(!columns.contains("generation_ms"))statement.execute("ALTER TABLE tiles ADD COLUMN generation_ms REAL");
             if(!columns.contains("last_access"))statement.execute("ALTER TABLE tiles ADD COLUMN last_access INTEGER");
             if(!columns.contains("created_at"))statement.execute("ALTER TABLE tiles ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+            statement.execute("CREATE TABLE IF NOT EXISTS tile_access (id TEXT PRIMARY KEY REFERENCES tiles(id) ON DELETE CASCADE,last_access INTEGER NOT NULL) WITHOUT ROWID");
             statement.execute("UPDATE cache_meta SET schema_version="+DB_SCHEMA+" WHERE id=1 AND schema_version<>"+DB_SCHEMA);
             connection.commit();
         } catch(SQLException failure) {
             connection.rollback();
             throw failure;
         } finally { connection.setAutoCommit(true); }
-    }
-
-    private Hit lookup(Key key,long token) throws IOException,SQLException {
-        discover();
-        var profile=settings.get().profile();
-        var selected=databases.get(profile);
-        var order=new ArrayList<>(databases.values());
-        order.sort(Comparator.comparing(db -> db.profile.fileName()));
-        if(selected!=null) { order.remove(selected); order.addFirst(selected); }
-        for(var db:order) {
-            var row=read(db,key);
-            if(row==null)continue;
-            long now=Instant.now().getEpochSecond();
-            db.accesses.put(key.id(),now);
-            hits++;
-            if(!db.profile.equals(profile) && valid(token) && reserve(row.raw.length)) {
-                add(new Write(key,token,null,row.raw,db,row.generationMs,row.createdAt,now,row.raw.length));
-            }
-            return new Hit(row.data,row.generationMs);
-        }
-        misses++;
-        return null;
-    }
-
-    private Row read(Database db,Key key) throws SQLException {
-        try(var query=db.connection.prepareStatement("SELECT generation_ms,created_at,raw_size,crc,payload FROM tiles WHERE id=? AND length(payload)<=?")) {
-            query.setString(1,key.id());query.setInt(2,TileCacheData.MAX_BYTES+128*1024);
-            try(var rows=query.executeQuery()) {
-                if(!rows.next())return null;
-                double generation=rows.getDouble(1);
-                Double generationMs=rows.wasNull()?null:generation;
-                long created=rows.getLong(2),expectedCrc=rows.getLong(4);
-                int length=rows.getInt(3);
-                if(length<=0 || length>TileCacheData.MAX_BYTES)return null;
-                try {
-                    byte[] raw=decompress(db.profile,rows.getBytes(5),length);
-                    if(crc(raw)!=expectedCrc)throw new IOException("Tile checksum mismatch");
-                    var data=TileCacheData.decode(key.tile(),raw);
-                    return new Row(data,raw,generationMs,created);
-                } catch(IOException | RuntimeException error) {
-                    warn("Unreadable cached tile "+key.id(),error);
-                    return null;
-                }
-            }
-        }
     }
 
     private static byte[] compress(Profile profile,byte[] raw) {
@@ -325,7 +382,7 @@ public final class LodDiskCache implements AutoCloseable {
         };
     }
 
-    private static byte[] decompress(Profile profile,byte[] bytes,int length) throws IOException {
+    static byte[] decompress(Profile profile,byte[] bytes,int length) throws IOException {
         var raw=switch(profile.codec()) {
             case NONE -> bytes;
             case LZ4 -> LZ4Factory.fastestInstance().safeDecompressor().decompress(bytes,length);
@@ -335,36 +392,62 @@ public final class LodDiskCache implements AutoCloseable {
         return raw;
     }
 
-    private static long crc(byte[] data) { var crc=new CRC32();crc.update(data);return crc.getValue(); }
+    static long crc(byte[] data) { var crc=new CRC32();crc.update(data);return crc.getValue(); }
 
     private void add(Write write) {
         if(writes.isEmpty())firstWrite=System.nanoTime();
-        writes.add(write);
+        var profile=settings.get().profile();
+        writes.addLast(new PendingWrite(write,profile,encode(write,profile)));
+    }
+
+    private CompletableFuture<Encoded> encode(Write write,Profile profile) {
+        return CompletableFuture.supplyAsync(() -> {
+            if(!valid(write.token))return null;
+            try {
+                byte[] raw=write.raw!=null?write.raw:write.data.encode();
+                return new Encoded(write,compress(profile,raw),raw.length,crc(raw));
+            } catch(IOException | RuntimeException | LinkageError error) {
+                warn("Cannot encode tile "+write.key.id(),error);
+                return null;
+            }
+        },encoders).handle((result,error) -> {
+            if(error!=null)warn("Cache write worker failed",error);
+            wake();
+            return result;
+        });
     }
 
     private void discardWrites() {
-        for(var write:writes)pendingBytes.addAndGet(-write.reserved);
+        for(var pending:writes)pending.result.whenComplete((ignored,error) -> release(pending.write));
         writes.clear();
     }
 
-    private void flushWrites() throws IOException,SQLException {
+    private void flushWrites(DiskCacheSettings cfg,long now) throws IOException,SQLException {
         if(writes.isEmpty())return;
-        try {
-            var cfg=settings.get();
-            if(!cfg.enabled() || clearing!=null || writeRetryAt!=0 && System.nanoTime()-writeRetryAt<0)return;
-            discover();
-            var encoded=new ArrayList<Encoded>();
-            for(var write:writes) if(valid(write.token)) {
-                try {
-                    byte[] raw=write.raw!=null?write.raw:write.data.encode();
-                    encoded.add(new Encoded(write,compress(cfg.profile(),raw),raw.length,crc(raw)));
-                } catch(IOException | RuntimeException error) { warn("Cannot encode tile "+write.key.id(),error); }
+        if(!cfg.enabled() || clearing!=null || writeRetryAt!=0 && now-writeRetryAt<0) {
+            discardWrites();
+            return;
+        }
+        if(!closing && writes.size()<BATCH && now-firstWrite<WRITE_INTERVAL)return;
+        var encoded=new ArrayList<Encoded>();
+        var completed=new ArrayList<PendingWrite>();
+        while(completed.size()<BATCH && !writes.isEmpty()) {
+            var next=writes.getFirst();
+            if(!next.result.isDone())break;
+            if(valid(next.write.token) && !next.profile.equals(cfg.profile())) {
+                writes.removeFirst();
+                writes.addFirst(new PendingWrite(next.write,cfg.profile(),encode(next.write,cfg.profile())));
+                break;
             }
-            if(encoded.isEmpty())return;
-            long limit=cfg.limitBytes();
-            long batchBudget=Math.max(64*1024,limit/4);
-            var protectedRows=new HashSet<String>();
-            for(var row:encoded)if(row.write.source!=null)protectedRows.add(row.write.key.id());
+            writes.removeFirst();
+            completed.add(next);
+            var row=next.result.join();
+            if(row!=null && valid(row.write.token))encoded.add(row);
+        }
+        if(completed.isEmpty())return;
+        firstWrite=writes.isEmpty()?0:now;
+        try {
+            long limit=cfg.limitBytes(),batchBudget=Math.max(64*1024,limit/4);
             for(int start=0;start<encoded.size() && clearing==null;) {
                 long estimate=encoded.get(start).estimatedBytes();
                 if(estimate>limit) { start++;continue; }
@@ -372,13 +455,14 @@ public final class LodDiskCache implements AutoCloseable {
                 while(end<encoded.size() && estimate+encoded.get(end).estimatedBytes()<=batchBudget)
                     estimate+=encoded.get(end++).estimatedBytes();
                 var batch=encoded.subList(start,end);
-                var protectedKeys=new HashSet<>(protectedRows);
+                var protectedKeys=new HashSet<>(protectedMigrations.keySet());
                 for(var row:batch)protectedKeys.add(row.write.key.id());
                 if(!persistBatch(cfg,batch,estimate,protectedKeys) && writeRetryAt!=0 && System.nanoTime()-writeRetryAt<0)return;
-                for(var row:batch)protectedRows.remove(row.write.key.id());
                 start=end;
             }
-        } finally { discardWrites(); }
+        } finally {
+            for(var pending:completed)release(pending.write);
+        }
     }
 
     private boolean persistBatch(DiskCacheSettings cfg,List<Encoded> batch,long estimate,Set<String> protectedRows)
@@ -410,13 +494,13 @@ public final class LodDiskCache implements AutoCloseable {
             catch(SQLException retry) { if(!isFull(retry))throw retry;return false; }
         }
         // Commit the new copy before freeing any pages in an old profile.
-        var migrated=new HashMap<Database,List<String>>();
-        for(var row:batch) if(row.write.source!=null && row.write.source!=active && valid(row.write.token)) {
-            var source=row.write.source;
-            if(databases.get(source.profile)==source)
-                migrated.computeIfAbsent(source,ignored -> new ArrayList<>()).add(row.write.key.id());
+        var migrated=new HashMap<Database,List<Write>>();
+        for(var row:batch) if(row.write.source!=null && !row.write.source.profile().equals(active.profile) && valid(row.write.token)) {
+            var source=databases.get(row.write.source.profile());
+            if(source!=null && source.revision==row.write.source.revision())
+                migrated.computeIfAbsent(source,ignored -> new ArrayList<>()).add(row.write);
         }
-        for(var source:migrated.entrySet())deleteRows(source.getKey(),source.getValue());
+        for(var source:migrated.entrySet())deleteMigrated(source.getKey(),source.getValue());
         removeEmptyOldProfiles(active);
         return true;
     }
@@ -426,24 +510,36 @@ public final class LodDiskCache implements AutoCloseable {
     private static void commit(Database active,List<Encoded> batch) throws SQLException {
         var connection=active.connection;
         // The new WAL commit must survive power loss before deleting another file's row.
-        boolean durable=batch.stream().anyMatch(row -> row.write.source!=null && row.write.source!=active);
+        boolean durable=batch.stream().anyMatch(row -> row.write.source!=null && !row.write.source.profile().equals(active.profile));
         if(durable)execute(connection,"PRAGMA synchronous=FULL");
         try {
             transaction(connection,() -> {
-                try(var insert=connection.prepareStatement("INSERT INTO tiles("+ROW_COLUMNS+") VALUES(?,?,?,?,?,?,?,?,?)"
-                    +" ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,raw_size=excluded.raw_size,crc=excluded.crc,"
-                    +" compressed_size=excluded.compressed_size,generation_ms=COALESCE(tiles.generation_ms,excluded.generation_ms),"
-                    +" last_access=CASE WHEN excluded.last_access IS NULL THEN tiles.last_access ELSE max(COALESCE(tiles.last_access,0),excluded.last_access) END")) {
+                String insert="INSERT INTO tiles("+ROW_COLUMNS+") VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET ";
+                String metadata="generation_ms=COALESCE(tiles.generation_ms,excluded.generation_ms),"
+                    +" last_access=CASE WHEN excluded.last_access IS NULL THEN tiles.last_access ELSE max(COALESCE(tiles.last_access,0),excluded.last_access) END";
+                try(var generated=connection.prepareStatement(insert+"payload=excluded.payload,raw_size=excluded.raw_size,"
+                        +"crc=excluded.crc,compressed_size=excluded.compressed_size,"+metadata);
+                    var migrated=connection.prepareStatement(insert+metadata);
+                    var existing=connection.prepareStatement("SELECT crc FROM tiles WHERE id=?")) {
                     for(var encoded:batch) {
                         var w=encoded.write;
-                        insert.setString(1,w.key.id());insert.setInt(2,w.key.lod());insert.setLong(3,w.createdAt);
-                        if(w.access==null)insert.setNull(4,Types.INTEGER);else insert.setLong(4,w.access);
-                        if(w.generationMs==null)insert.setNull(5,Types.REAL);else insert.setDouble(5,w.generationMs);
-                        insert.setInt(6,encoded.payload.length);insert.setInt(7,encoded.rawLength);
-                        insert.setLong(8,encoded.crc);insert.setBytes(9,encoded.payload);
-                        insert.addBatch();
+                        boolean replace=w.source==null;
+                        if(w.repair!=null && w.repair.profile().equals(active.profile)) {
+                            existing.setString(1,w.key.id());
+                            try(var current=existing.executeQuery()) {
+                                replace=current.next() && current.getLong(1)==w.repair.crc();
+                            }
+                        }
+                        var statement=replace?generated:migrated;
+                        statement.setString(1,w.key.id());statement.setInt(2,w.key.lod());statement.setLong(3,w.createdAt);
+                        if(w.access==null)statement.setNull(4,Types.INTEGER);else statement.setLong(4,w.access);
+                        if(w.generationMs==null)statement.setNull(5,Types.REAL);else statement.setDouble(5,w.generationMs);
+                        statement.setInt(6,encoded.payload.length);statement.setInt(7,encoded.rawLength);
+                        statement.setLong(8,encoded.crc);statement.setBytes(9,encoded.payload);
+                        statement.addBatch();
                     }
-                    insert.executeBatch();
+                    migrated.executeBatch();
+                    generated.executeBatch();
                 }
                 return null;
             });
@@ -473,10 +569,25 @@ public final class LodDiskCache implements AutoCloseable {
         }
     }
 
+    private void flushAccessTimes(DiskCacheSettings cfg) throws SQLException,IOException {
+        for(var db:databases.values()) {
+            if(db.accesses.isEmpty())continue;
+            configurePageLimit(db,cfg.limitBytes());
+            try { flushAccess(db); }
+            catch(SQLException failure) {
+                // Reads can continue when the metadata table cannot grow within the quota.
+                if(!isFull(failure))throw failure;
+            }
+        }
+    }
+
     private void flushAccess(Database db) throws SQLException {
         if(db.accesses.isEmpty())return;
         transaction(db.connection,() -> {
-            try(var update=db.connection.prepareStatement("UPDATE tiles SET last_access=? WHERE id=?")) {
+            // Keeping access times outside the BLOB table avoids rewriting overflow pages on every read.
+            String sql="INSERT INTO tile_access(id,last_access) SELECT id,? FROM tiles WHERE id=?"
+                +" ON CONFLICT(id) DO UPDATE SET last_access=max(tile_access.last_access,excluded.last_access)";
+            try(var update=db.connection.prepareStatement(sql)) {
                 for(var access:db.accesses.entrySet()) {
                     update.setLong(1,access.getValue());update.setString(2,access.getKey());update.addBatch();
                 }
@@ -568,7 +679,8 @@ public final class LodDiskCache implements AutoCloseable {
                                               Set<String> protectedRows) throws SQLException {
         var result=new ArrayList<Candidate>();
         for(var db:sources) try(var statement=db.connection.createStatement();
-            var rows=statement.executeQuery("SELECT id,COALESCE(last_access,created_at,0),generation_ms,lod_level,compressed_size FROM tiles")) {
+            var rows=statement.executeQuery("SELECT t.id,max(COALESCE(t.last_access,t.created_at,0),COALESCE(a.last_access,0)),t.generation_ms,t.lod_level,t.compressed_size"
+                +" FROM tiles t LEFT JOIN tile_access a ON a.id=t.id")) {
             while(rows.next()) {
                 String id=rows.getString(1);
                 if(protectedRows.contains(id))continue;
@@ -600,12 +712,30 @@ public final class LodDiskCache implements AutoCloseable {
         return deleted;
     }
 
+    private static void deleteMigrated(Database db,List<Write> rows) throws SQLException {
+        var removed=transaction(db.connection,() -> {
+            var deleted=new ArrayList<String>();
+            try(var delete=db.connection.prepareStatement("DELETE FROM tiles WHERE id=? AND crc=?")) {
+                for(var row:rows) {
+                    String id=row.key.id();
+                    delete.setString(1,id);
+                    delete.setLong(2,row.sourceCrc);
+                    if(delete.executeUpdate()>0)deleted.add(id);
+                }
+            }
+            return deleted;
+        });
+        for(var id:removed)db.accesses.remove(id);
+    }
+
     private void maintain(DiskCacheSettings cfg,long now) throws IOException,SQLException {
         long limit=cfg.limitBytes();
         if(configuredLimit!=limit) { configuredLimit=limit;nextShrink=0; }
         if(limit!=Long.MAX_VALUE && writes.isEmpty() && now>=nextShrink && physicalBytes()>limit) {
             nextShrink=now+30_000_000_000L;
-            shrink(cfg);
+            readers.lockFiles();
+            try { shrink(cfg); }
+            finally { readers.unlockFiles(); }
         }
         long pages=0,free=0,wal=0,tiles=0;
         long[] byLod=new long[19];
@@ -623,7 +753,7 @@ public final class LodDiskCache implements AutoCloseable {
             for(int lod=0;lod<19;lod++) { byLod[lod]+=db.histogram[lod];tiles+=db.histogram[lod]; }
         }
         stats=new Stats(physicalBytes(),limit,pages,free,databases.values().stream().findFirst().map(db -> db.pageSize).orElse(4096L),
-            wal,freeDisk(),tiles,byLod,hits,misses,lastEvicted,lastFreedPages,lastCleanup,lastCleanupMs);
+            wal,freeDisk(),tiles,byLod,hits,misses.get(),lastEvicted,lastFreedPages,lastCleanup,lastCleanupMs);
     }
 
     private void shrink(DiskCacheSettings cfg) throws SQLException,IOException {
@@ -642,7 +772,7 @@ public final class LodDiskCache implements AutoCloseable {
         try {
             for(var db:databases.values())staged.add(stage(db));
             var copies=staged.stream().map(Staged::copy).toList();
-            var ranked=candidates(copies,cfg.eviction(),now,Set.of());
+            var ranked=candidates(copies,cfg.eviction(),now,protectedMigrations.keySet());
             ranked.sort(Comparator.comparing(c -> c.db.profile.equals(cfg.profile())));
             long deleted=0;
             int next=0;
@@ -732,6 +862,7 @@ public final class LodDiskCache implements AutoCloseable {
             Files.move(item.replacement,original.path,StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
         } finally {
             databases.put(original.profile,open(original.path,original.profile,false,true));
+            readSourcesChanged=true;
         }
     }
 
@@ -746,7 +877,14 @@ public final class LodDiskCache implements AutoCloseable {
         for(var db:new ArrayList<>(databases.values()))if(db!=active && db.empty())remove(db);
     }
     private void remove(Database db) throws SQLException,IOException {
-        checkpoint(db); db.close(); databases.remove(db.profile); deleteProfile(db.path);
+        readers.lockFiles();
+        try {
+            checkpoint(db);
+            db.close();
+            databases.remove(db.profile);
+            readSourcesChanged=true;
+            deleteProfile(db.path);
+        } finally { readers.unlockFiles(); }
     }
     private static void checkpoint(Database db) throws SQLException {
         try(var s=db.connection.createStatement();var row=s.executeQuery("PRAGMA wal_checkpoint(TRUNCATE)")) {
@@ -764,7 +902,7 @@ public final class LodDiskCache implements AutoCloseable {
         discardWrites();
         if(Files.isSymbolicLink(directory))throw new IOException("Cache directory is a symbolic link");
         for(var db:databases.values())db.close();
-        databases.clear();failedProfiles.clear();discovered=false;
+        databases.clear();failedProfiles.clear();discovered=false;readSourcesChanged=true;
         if(Files.isDirectory(directory))try(var paths=Files.newDirectoryStream(directory,"lod-*")) {
             removeAbandonedCompactionFiles();
             for(var path:paths) {
@@ -774,7 +912,9 @@ public final class LodDiskCache implements AutoCloseable {
                 if(Profile.forFile(name)!=null)Files.deleteIfExists(path);
             }
         }
-        hits=misses=lastEvicted=lastFreedPages=lastCleanup=lastCleanupMs=writeRetryAt=0;
+        misses.set(0);
+        rebuildNanos.reset();rebuilt.reset();uploadNanos.reset();uploaded.reset();
+        hits=lastEvicted=lastFreedPages=lastCleanup=lastCleanupMs=writeRetryAt=0;
         stats=new Stats(0,settings.get().limitBytes(),0,0,4096,0,freeDisk(),0,new long[19],0,0,0,0,0,0);
     }
     private long freeDisk() throws IOException {
@@ -785,8 +925,10 @@ public final class LodDiskCache implements AutoCloseable {
     }
 
     private interface Job extends Runnable { void discard(); }
-    private record Row(TileCacheData data,byte[] raw,Double generationMs,long createdAt) {}
-    private record Write(Key key,long token,TileCacheData data,byte[] raw,Database source,Double generationMs,long createdAt,Long access,long reserved) {}
+    private record ReadAccess(Key key,long token,DiskCacheReaders.Source source,long accessedAt,Write migration) {}
+    private record PendingWrite(Write write,Profile profile,CompletableFuture<Encoded> result) {}
+    private record Write(Key key,long token,TileCacheData data,byte[] raw,DiskCacheReaders.Source source,long sourceCrc,DiskCacheReaders.Repair repair,
+                         Double generationMs,long createdAt,Long access,long reserved) {}
     private record Encoded(Write write,byte[] payload,int rawLength,long crc) {
         long estimatedBytes() { return payload.length+8192L; }
     }
@@ -794,6 +936,7 @@ public final class LodDiskCache implements AutoCloseable {
     private static final class Database implements AutoCloseable {
         final Profile profile;
         final Path path;
+        final long revision=DATABASE_REVISIONS.incrementAndGet();
         final Connection connection;
         final Map<String,Long> accesses=new HashMap<>();
         final long pageSize;

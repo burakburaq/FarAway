@@ -111,12 +111,15 @@ final class ClientSession implements AutoCloseable {
     String diskCacheStatus() {
         if(diskCache==null)return "";
         var s=diskCache.stats();
+        var reads=diskCache.readStats();
         return " diskCache="+s.physicalBytes()+"/"+(s.limitBytes()==Long.MAX_VALUE?"unlimited":s.limitBytes())
             +" bytes, pages="+s.pages()+" freePages="+s.freePages()+" pageSize="+s.pageSize()
             +" tiles="+s.tiles()+" byLod="+java.util.Arrays.toString(s.byLod())
             +" walBytes="+s.walBytes()+" diskFree="+s.diskFree()+" hits="+s.hits()+" misses="+s.misses()
             +" lastCleanupEpoch="+s.lastCleanupEpochSeconds()+" lastEvicted="+s.lastEvicted()
-            +" lastFreedPages="+s.lastFreedPages()+" lastCleanupMs="+s.lastCleanupMs();
+            +" lastFreedPages="+s.lastFreedPages()+" lastCleanupMs="+s.lastCleanupMs()
+            +String.format(java.util.Locale.ROOT," readQueue=%.1f/%.0fMiB readWait=%.2fms SQLite/batch=%.2fms decode/tile=%.2fms rebuild/tile=%.2fms upload/tile=%.2fms",
+                reads.queueBytes()/1048576.0,reads.budgetBytes()/1048576.0,reads.queueMs(),reads.queryBatchMs(),reads.decodeMs(),reads.rebuildMs(),reads.uploadMs());
     }
 
     private void reloadTextures(Minecraft client) {

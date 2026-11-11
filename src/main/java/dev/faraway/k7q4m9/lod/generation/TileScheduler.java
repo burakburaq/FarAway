@@ -59,7 +59,6 @@ public final class TileScheduler implements AutoCloseable {
     private final LodDiskCache diskCache;
     private final CompletableFuture<String> cacheIdentity;
     private final int cacheBlendMaxLod=LodSettings.get().biomeBlendMaxLod();
-    private final ByteBudget readyCacheReads=new ByteBudget(32L*1024*1024);
     private final CoveragePlanner planner=new CoveragePlanner();
     private final CoveragePlanner prefetchPlanner=new CoveragePlanner();
     private final CoveragePlanner retentionPlanner=new CoveragePlanner();
@@ -233,7 +232,19 @@ public final class TileScheduler implements AutoCloseable {
         long now=System.nanoTime();
         var candidates=new ArrayList<Entry>();
         boolean primaryReady=wanted.stream().allMatch(this::resident);
-        for(Entry entry:entries.values()) if((!LodSettings.get().adaptiveLods() || primaryReady || wanted.contains(entry.key)) && requested.contains(entry.key) && entry.state==State.MISSING && entry.retryAt<=now && entry.failures<3) candidates.add(entry);
+        boolean deferAdaptive=LodSettings.get().adaptiveLods() && !primaryReady;
+        for(Entry entry:entries.values()) {
+            if(!requested.contains(entry.key) || deferAdaptive && !wanted.contains(entry.key)) {
+                // An old camera plan must not hold the cache queue ahead of new primary tiles.
+                if(entry.cached!=null || entry.state==State.CACHE_LOADING) {
+                    synchronized(publicationLock) {
+                        if(entry.state==State.MISSING || entry.state==State.CACHE_LOADING)cancelCacheRead(entry);
+                    }
+                }
+                continue;
+            }
+            if(entry.state==State.MISSING && entry.retryAt<=now && entry.failures<3)candidates.add(entry);
+        }
         candidates.sort(Comparator.<Entry>comparingInt(entry -> wanted.contains(entry.key)?0:1)
             .thenComparingDouble(entry -> priority(entry,now)));
         int submitted=dispatchReadyTiles(now),cacheReads=0;
@@ -264,26 +275,26 @@ public final class TileScheduler implements AutoCloseable {
         if(!cacheIdentity.isDone())return false;
         var key=cacheKey(entry,options,adaptStructures(entry));
         if(key==null)return true;
-        if(entry.cacheAttempt!=null)return true;
         long token=diskCache.epoch();
-        var attempt=new CacheAttempt(key,token);
         synchronized(publicationLock) {
             if(!current(entry))return false;
+            var old=entry.cacheAttempt;
+            if(old!=null && old.token==token && old.key.equals(key))return true;
+            cancelCacheRead(entry);
+            var attempt=new CacheAttempt(key,token);
             entry.cacheAttempt=attempt;
             entry.state=State.CACHE_LOADING;
-            if(!diskCache.read(key,token,() -> current(entry),hit -> {
+            if(!diskCache.read(key,token,() -> current(entry) && entry.cacheAttempt==attempt,hit -> {
                 synchronized(publicationLock) {
-                    if(!current(entry))return;
-                    if(hit!=null && token==diskCache.epoch()) {
-                        var reservation=readyCacheReads.tryReserve(hit.data().heapBytes());
-                        if(reservation!=null)entry.cached=new Cached(hit,reservation);
+                    if(!current(entry) || entry.cacheAttempt!=attempt || token!=diskCache.epoch()) {
+                        if(hit!=null)hit.close();
+                        if(entry.cacheAttempt==attempt)cancelCacheRead(entry);
+                        return;
                     }
+                    entry.cached=hit;
                     entry.state=State.MISSING;
                 }
-            })) {
-                entry.state=State.MISSING;
-                entry.cacheAttempt=null;
-            }
+            })) cancelCacheRead(entry);
         }
         return false;
     }
@@ -311,9 +322,15 @@ public final class TileScheduler implements AutoCloseable {
 
     private static void discardCacheRead(Entry entry) {
         if(entry.cached!=null) {
-            entry.cached.reservation.close();
+            entry.cached.close();
             entry.cached=null;
         }
+    }
+
+    private static void cancelCacheRead(Entry entry) {
+        discardCacheRead(entry);
+        entry.cacheAttempt=null;
+        if(entry.state==State.CACHE_LOADING)entry.state=State.MISSING;
     }
 
     private boolean usePool(Entry entry) {
@@ -665,7 +682,7 @@ public final class TileScheduler implements AutoCloseable {
             LodDiskCache.Hit diskHit=null;
             synchronized(publicationLock) {
                 if(entry.cached!=null && attempt!=null && attempt.token==diskCache.epoch() && Objects.equals(attempt.key,cacheKey))
-                    diskHit=entry.cached.hit;
+                    diskHit=entry.cached;
                 discardCacheRead(entry);
             }
             var persisted=diskHit==null?null:diskHit.data();
@@ -762,9 +779,10 @@ public final class TileScheduler implements AutoCloseable {
                             diskHit==null?Double.valueOf((finished-start)/1_000_000.0):diskHit.generationMs());
                     }
                     entry.state=State.UPLOAD_PENDING;
+                    if(diskHit!=null)diskCache.recordRebuild(finished-start);
                     profileScope.close();
                     long meshReady=profile==null?0:System.nanoTime();
-                    completed.add(new Completed(entry,mesh,reservation,finished-start,new Resident(entry.representation,entry.stepped,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,sampledSea,sampledMaximum,savedSurface),profile,meshReady));
+                    completed.add(new Completed(entry,mesh,reservation,finished-start,new Resident(entry.representation,entry.stepped,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,sampledSea,sampledMaximum,savedSurface),profile,meshReady,diskHit!=null));
                     savedSurface=null;
                     handedOff=true;
                 }
@@ -889,11 +907,12 @@ public final class TileScheduler implements AutoCloseable {
         private final Resident nextResident;
         private final WorldgenProfiler.Work profile;
         private final long meshReady;
+        private final boolean fromDisk;
         private boolean acknowledged;
         private boolean released;
-        private Completed(Entry entry,TileMesh mesh,ByteBudget.Reservation reservation,long generationNanos,Resident nextResident,WorldgenProfiler.Work profile,long meshReady) {
+        private Completed(Entry entry,TileMesh mesh,ByteBudget.Reservation reservation,long generationNanos,Resident nextResident,WorldgenProfiler.Work profile,long meshReady,boolean fromDisk) {
             this.entry=entry; this.mesh=mesh; this.reservation=reservation; this.generationNanos=generationNanos; this.nextResident=nextResident;
-            this.profile=profile; this.meshReady=meshReady;
+            this.profile=profile; this.meshReady=meshReady;this.fromDisk=fromDisk;
         }
         public TileMesh mesh() { return mesh; }
         public long generationNanos() { return generationNanos; }
@@ -902,7 +921,7 @@ public final class TileScheduler implements AutoCloseable {
         }
         public long revision() { return entry.revision; }
         public boolean isCurrent() { return !released && current(entry); }
-        public long uploadStarted() { return profile==null?0:System.nanoTime(); }
+        public long uploadStarted() { return profile==null && !fromDisk?0:System.nanoTime(); }
         public void uploaded(long uploadStart) {
             if(!isCurrent()) return;
             var old=entry.resident;
@@ -911,6 +930,7 @@ public final class TileScheduler implements AutoCloseable {
             entry.state=State.RESIDENT;
             acknowledged=true;
             if(profile!=null) profile.ready(meshReady,uploadStart);
+            if(fromDisk)diskCache.recordUpload(System.nanoTime()-uploadStart);
         }
         public void uploadFailed(Exception failure) {
             if(profile!=null) profile.failed();
@@ -981,7 +1001,6 @@ public final class TileScheduler implements AutoCloseable {
         public void close(){if(surface!=null)surface.close();}
     }
     private record CacheAttempt(LodDiskCache.Key key,long token) {}
-    private record Cached(LodDiskCache.Hit hit,ByteBudget.Reservation reservation) {}
 
     private static final class Entry {
         final TileKey key;
@@ -1001,8 +1020,8 @@ public final class TileScheduler implements AutoCloseable {
         final boolean opaqueLeaves=LodSettings.get().opaqueLeaves();
         final int threshold;
         volatile Resident resident;
-        CacheAttempt cacheAttempt;
-        Cached cached;
+        volatile CacheAttempt cacheAttempt;
+        volatile LodDiskCache.Hit cached;
         Entry(TileKey key,long revision) { this(key,revision,LodSettings.get().planeThreshold()); }
         Entry(TileKey key,long revision,int threshold) { this.key=key; this.revision=revision; this.threshold=threshold; }
     }

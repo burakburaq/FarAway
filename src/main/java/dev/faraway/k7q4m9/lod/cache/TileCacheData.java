@@ -24,6 +24,13 @@ public record TileCacheData(int seaLevel,int maximumY,SurfaceSample[] cells,Surf
             +(plane==null?0:plane.rgba().length)+(structures==null?0:96L*structures.size());
     }
 
+    /** Conservative decoded size from the v1 row header, without materializing its BLOB. */
+    static long estimatedHeapBytes(TileKey key,int rawBytes) {
+        long side=key.blocks()/key.spacing(),stride=side+2,cells=stride*stride;
+        long possibleStructures=Math.min(MAX_STRUCTURES,Math.max(0,rawBytes-24*cells)/10);
+        return 128+56*(cells+2*stride+1)+4*side*side+96*possibleStructures;
+    }
+
     byte[] encode() throws IOException {
         var bytes=new ByteArrayOutputStream();
         try(var out=new DataOutputStream(bytes)) {
