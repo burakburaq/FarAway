@@ -2,7 +2,7 @@ package dev.faraway.k7q4m9.diagnostics;
 
 import dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.Phase;
 import dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.Work;
-import dev.faraway.k7q4m9.worldgen.CachePause;
+import dev.faraway.k7q4m9.world.CachePause;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;

@@ -1,9 +1,14 @@
 package dev.faraway.k7q4m9.diagnostics;
 
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.commands.GpuQueryPool;
+import com.mojang.renderpearl.api.commands.RenderPass;
+import com.sun.management.GarbageCollectionNotificationInfo;
 import dev.faraway.k7q4m9.client.FarAwayClient;
 import java.lang.management.ManagementFactory;
 import java.util.Arrays;
 import java.util.HashMap;
+import javax.management.NotificationEmitter;
 
 /** Low-volume, bounded profiling. All mutations are on the render thread. No disk writes per frame. */
 public final class RenderProfile {
@@ -142,4 +147,115 @@ public final class RenderProfile {
         private record Line(String format,Object[] args) {}
     }
     private static final class Worst { long score,interval,cpu,allocated,frame,uploads,uploadBytes; int active,queue,buildQueue,inFlight; final long[] stages=new long[STAGES.length]; }
+
+    /** Timestamp one frame in eight; poll old queries without blocking or reusing pending slots. */
+    public static final class GpuPassProfile {
+        private GpuQueryPool pool;
+        private final boolean[] pending=new boolean[8];
+        private final long[] issued=new long[8],values=new long[8];
+        private long frame;
+        private int active=-1;
+        private final boolean[] written=new boolean[8];
+        private boolean unavailable;
+        public void begin(RenderPass pass) {
+            active=-1; frame++;
+            if(unavailable) return;
+            try {
+                if(pool==null) {
+                    pool=RenderSystem.getDevice().createTimestampQueryPool(64);
+                    FarAwayClient.LOGGER.info("FarAway GPU profiling enabled: timestamp sampling=1/8, slots=8, readback=nonblocking");
+                }
+                for(int slot=0;slot<8;slot++) if(pending[slot] && frame-issued[slot]>=4) {
+                    // A ready last timestamp does not imply all results are visible on every backend.
+                    var last=pool.getValue(slot*8+7); if(last.isEmpty()) continue;
+                    values[7]=last.getAsLong(); boolean ready=true;
+                    for(int i=0;i<7;i++) {
+                        var value=pool.getValue(slot*8+i);
+                        if(value.isEmpty()) { ready=false; break; }
+                        values[i]=value.getAsLong();
+                    }
+                    if(!ready) continue;
+                    for(int i=0;i<4;i++) RenderProfile.INSTANCE.gpu(i,values[i*2+1]-values[i*2]);
+                    pending[slot]=false;
+                }
+                if((frame&7)!=0) return;
+                for(int slot=0;slot<8;slot++) if(!pending[slot]) { active=slot; java.util.Arrays.fill(written,false); return; }
+                RenderProfile.INSTANCE.skippedGpu();
+            } catch(RuntimeException failure) { disable(failure); }
+        }
+        public void point(RenderPass pass,int index) {
+            if(active<0) return;
+            try { if(!written[index]) { pass.writeTimestamp(pool,active*8+index); written[index]=true; } }
+            catch(RuntimeException failure) { disable(failure); }
+        }
+        public void startStage(RenderPass pass,int stage) { point(pass,stage*2); }
+        public void endStage(RenderPass pass,int stage) { startStage(pass,stage); point(pass,stage*2+1); }
+        public void end(RenderPass pass) {
+            for(int i=0;i<8;i++) point(pass,i);
+            if(active>=0) { pending[active]=true; issued[active]=frame; active=-1; }
+        }
+        private void disable(RuntimeException failure) {
+            unavailable=true; active=-1;
+            FarAwayClient.LOGGER.warn("FarAway GPU timestamps unavailable; CPU profiling remains active",failure);
+            release();
+        }
+        private void release() { var old=pool; pool=null; if(old!=null) RenderSystem.queueFencedTask(old::close); }
+        public void reset() { release(); java.util.Arrays.fill(pending,false); active=-1; frame=0; unavailable=false; }
+    }
+
+    /** Asynchronous collector notifications, bounded event history, no JFR recording required. */
+    private static final class GcEventProfile {
+        private final java.util.ArrayList<Event> events=new java.util.ArrayList<>(16);
+        private boolean active,registered;
+        private long count,totalMs,maxMs,dropped;
+        synchronized void start() {
+            active=true;
+            if(registered) return;
+            registered=true;
+            for(var bean:ManagementFactory.getGarbageCollectorMXBeans()) if(bean instanceof NotificationEmitter emitter) {
+                try {
+                    emitter.addNotificationListener((notification,handback) -> {
+                        if(!GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION.equals(notification.getType())) return;
+                        var info=GarbageCollectionNotificationInfo.from((javax.management.openmbean.CompositeData)notification.getUserData());
+                        var gc=info.getGcInfo();
+                        synchronized(this) {
+                            if(!active) return;
+                            count++; totalMs+=gc.getDuration(); maxMs=Math.max(maxMs,gc.getDuration());
+                            var event=new Event(info.getGcName(),info.getGcAction(),info.getGcCause(),gc.getStartTime(),gc.getDuration());
+                            if(events.size()<16) events.add(event);
+                            else { dropped++; int smallest=0; for(int i=1;i<events.size();i++) if(events.get(i).durationMs()<events.get(smallest).durationMs()) smallest=i; if(event.durationMs()>events.get(smallest).durationMs()) events.set(smallest,event); }
+                        }
+                    },null,null);
+                } catch(RuntimeException failure) {
+                    dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("FarAway GC event notifications unavailable for {}",bean.getName(),failure);
+                }
+            }
+        }
+        synchronized Snapshot drain() {
+            var snapshot=new Snapshot(count,totalMs,maxMs,dropped,java.util.List.copyOf(events));
+            count=totalMs=maxMs=dropped=0; events.clear(); return snapshot;
+        }
+        synchronized void stop() { active=false; drain(); }
+        record Event(String collector,String action,String cause,long startUptimeMs,long durationMs) {}
+        record Snapshot(long count,long totalMs,long maxMs,long omitted,java.util.List<Event> events) {}
+    }
+
+    /** Bounded render-thread samples. Mean/max cover the whole window; percentiles cover retained samples. */
+    static final class TimingWindow {
+        private final long[] samples;
+        private int cursor,size;
+        private long count,sum,max;
+        public TimingWindow(int capacity) { if(capacity<1) throw new IllegalArgumentException("capacity"); samples=new long[capacity]; }
+        public void add(long ns) { ns=Math.max(0,ns); samples[cursor]=ns; cursor=(cursor+1)%samples.length; size=Math.min(size+1,samples.length); count++; sum+=ns; max=Math.max(max,ns); }
+        public Summary summary() {
+            long[] sorted=Arrays.copyOf(samples,size); Arrays.sort(sorted);
+            return new Summary(count,size,count==0?0:(double)sum/count,max,percentile(sorted,.5),percentile(sorted,.95),percentile(sorted,.99));
+        }
+        private static long percentile(long[] a,double p) { return a.length==0?0:a[(int)Math.ceil(a.length*p)-1]; }
+        public void clear() { cursor=size=0; count=sum=max=0; }
+        public record Summary(long count,int retained,double meanNs,long maxNs,long p50Ns,long p95Ns,long p99Ns) {
+            @Override public String toString() { return milliseconds(); }
+            public String milliseconds() { return String.format(java.util.Locale.ROOT,"n=%d retained=%d avg=%.3f p50=%.3f p95=%.3f p99=%.3f max=%.3fms",count,retained,meanNs/1e6,p50Ns/1e6,p95Ns/1e6,p99Ns/1e6,maxNs/1e6); }
+        }
+    }
 }

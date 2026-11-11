@@ -5,7 +5,7 @@ import com.mojang.blaze3d.pipeline.TextureTarget;
 import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.*;
 import com.mojang.renderpearl.backend.opengl.*;
-import dev.faraway.k7q4m9.streaming.ByteBudget;
+import dev.faraway.k7q4m9.lod.ByteBudget;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.phys.*;
 import org.joml.Matrix4f;
@@ -57,7 +57,8 @@ public final class HiZGpuCheck {
             public void close(){includes.values().forEach(CachedIncludeSource::close);}
         }) {
             for(String name:new String[]{"QUADS","QUADS_NO_CULL","QUADS_WIRE","QUADS_WIRE_NO_CULL","QUADS_PAINT","QUADS_PAINT_NO_CULL","VANILLA_SEAM","VANILLA_SEAM_CULL","FRUSTUM_EDGES_OVERLAY","FRUSTUM_ARROW"}) {
-                var field=renderer.getDeclaredField(name);field.setAccessible(true);
+                var owner=name.startsWith("FRUSTUM_")?DebugOverlayRenderer.class:renderer;
+                var field=owner.getDeclaredField(name);field.setAccessible(true);
                 var pipeline=(com.mojang.renderpearl.api.pipeline.RenderPipeline)field.get(null);
                 var pending=RenderSystem.getDevice().compilePipeline(pipeline,source,Runnable::run).join();
                 try(var compiled=pending.finishCompile()) {if(compiled==null)throw new AssertionError("Quad pipeline failed: "+name);if(name.equals("QUADS"))checkQuadDraw(compiled);}
@@ -70,16 +71,16 @@ public final class HiZGpuCheck {
         var load=settings.getDeclaredMethod("load");load.setAccessible(true);
         var previous=current.get(null);
         var arena=new GeometryArena(new ByteBudget(4*1024*1024));
-        var constructor=dev.faraway.k7q4m9.mesh.TileMesh.class.getDeclaredConstructor(
-            dev.faraway.k7q4m9.terrain.TileKey.class,byte[].class,byte[].class,byte[].class,int.class,int.class);
+        var constructor=dev.faraway.k7q4m9.lod.mesh.TileMesh.class.getDeclaredConstructor(
+            dev.faraway.k7q4m9.lod.tiles.TileKey.class,byte[].class,byte[].class,byte[].class,int.class,int.class);
         constructor.setAccessible(true);
         var vertices=ByteBuffer.allocate(96).order(ByteOrder.nativeOrder());
         for(int c:new int[]{0,1,2,2,1,3}) {
             vertices.putFloat(c&1).putFloat(c>>1).putFloat(16)
                 .put((byte)255).put((byte)255).put((byte)255).put((byte)8);
         }
-        var mesh=(dev.faraway.k7q4m9.mesh.TileMesh)constructor.newInstance(
-            new dev.faraway.k7q4m9.terrain.TileKey(0,0,2),vertices.array(),new byte[0],new byte[0],0,1);
+        var mesh=(dev.faraway.k7q4m9.lod.mesh.TileMesh)constructor.newInstance(
+            new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,2),vertices.array(),new byte[0],new byte[0],0,1);
         try(var regular=arena.upload(mesh,false);var packed=arena.uploadQuads(mesh.packQuads(()->false))) {
             regular.page.visible.add(regular);
             packed.page.visible.add(packed);
@@ -100,9 +101,9 @@ public final class HiZGpuCheck {
     }
 
     private static void checkFrustumOutline() throws Exception {
-        var mesh=new FrustumOutlineMesh(0,0,65);
-        mesh.add(new dev.faraway.k7q4m9.terrain.TileKey(0,0,1),null,64);
-        mesh.add(new dev.faraway.k7q4m9.terrain.TileKey(1,0,1),null,67);
+        var mesh=new TileOutlines.FrustumOutlineMesh(0,0,65);
+        mesh.add(new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,1),null,64);
+        mesh.add(new dev.faraway.k7q4m9.lod.tiles.TileKey(1,0,1),null,67);
         var data=mesh.finish().order(ByteOrder.nativeOrder());
         if(data.remaining()!=20*16) throw new AssertionError("Tiles should connect both shared corners at different heights");
         var uploader=Class.forName("dev.faraway.k7q4m9.render.PreviewRenderer$GpuTile")
@@ -152,11 +153,11 @@ public final class HiZGpuCheck {
         var buffers=new ArrayList<GpuBuffer>();var slots=new ArrayList<GeometryArena.Slot>();
         var sampler=RenderSystem.getDevice().createSampler(com.mojang.renderpearl.api.textures.AddressMode.CLAMP_TO_EDGE,com.mojang.renderpearl.api.textures.AddressMode.CLAMP_TO_EDGE,com.mojang.renderpearl.api.textures.FilterMode.NEAREST,com.mojang.renderpearl.api.textures.FilterMode.NEAREST,1,java.util.OptionalDouble.empty());
         try {
-            var constructor=dev.faraway.k7q4m9.mesh.TileMesh.class.getDeclaredConstructor(dev.faraway.k7q4m9.terrain.TileKey.class,byte[].class,byte[].class,byte[].class,int.class,int.class);constructor.setAccessible(true);
+            var constructor=dev.faraway.k7q4m9.lod.mesh.TileMesh.class.getDeclaredConstructor(dev.faraway.k7q4m9.lod.tiles.TileKey.class,byte[].class,byte[].class,byte[].class,int.class,int.class);constructor.setAccessible(true);
             for(int i=0;i<2;i++) {
                 var data=ByteBuffer.allocate(96).order(ByteOrder.nativeOrder());
                 for(int c:new int[]{0,1,2,2,1,3})data.putFloat((i==0?-.9f:.1f)+((c&1)==0?0:.8f)).putFloat((c&2)==0?-.8f:.8f).putFloat(16).putInt(i==0?0x010000ff:0x0000ff00);
-                var mesh=(dev.faraway.k7q4m9.mesh.TileMesh)constructor.newInstance(new dev.faraway.k7q4m9.terrain.TileKey(0,0,2),data.array(),new byte[0],new byte[0],-1,1);
+                var mesh=(dev.faraway.k7q4m9.lod.mesh.TileMesh)constructor.newInstance(new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,2),data.array(),new byte[0],new byte[0],-1,1);
                 mesh=mesh.packQuads(()->false).optimize(true,()->false);
                 if(mesh.quadCount()!=1 || mesh.triangleCount()!=2 || mesh.vertexCount()!=0)throw new AssertionError("Packed payload lost its triangles after optimize");
                 var slot=arena.uploadQuads(mesh);slots.add(slot);slot.page.visible.add(slot);
@@ -172,7 +173,7 @@ public final class HiZGpuCheck {
                 buffers.add(RenderSystem.getDevice().createBuffer(()->"Quad check randomized textures",GpuBuffer.USAGE_UNIFORM,dynamic));
             }finally{MemoryUtil.memFree(dynamic);MemoryUtil.memFree(projection);}
             var coverage=MemoryUtil.memCalloc(VanillaCoverage.BYTES).order(ByteOrder.nativeOrder());
-            var materials=MemoryUtil.memCalloc(dev.faraway.k7q4m9.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES).order(ByteOrder.nativeOrder());
+            var materials=MemoryUtil.memCalloc(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES).order(ByteOrder.nativeOrder());
             var texture=MemoryUtil.memAlloc(16*16*4);
             try {
                 // Material 0 uses a single mirrored variant on the south face.

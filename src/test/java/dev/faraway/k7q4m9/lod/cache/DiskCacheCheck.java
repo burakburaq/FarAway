@@ -1,0 +1,153 @@
+package dev.faraway.k7q4m9.lod.cache;
+
+import dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.Capacity;
+import dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.Codec;
+import dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.Profile;
+import dev.faraway.k7q4m9.lod.tiles.PlaneTile;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
+import dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Random;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.block.Blocks;
+
+/** Exercises real SQLite files without opening a game client. */
+public final class DiskCacheCheck {
+    private static final Profile NONE=new Profile(Codec.NONE,0);
+    private static final Profile LZ4=new Profile(Codec.LZ4,10);
+    private static final Profile ZSTD=new Profile(Codec.ZSTD,-10);
+
+    public static void main(String[] args) throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        var save=Files.createTempDirectory("faraway-cache-check-");
+        try {
+            checkMigrationAndClear(save);
+            checkQuotaShrink(save);
+            checkProfilePriorityAtQuota(save);
+            System.out.println("FarAway SQLite checks passed");
+        } finally {
+            try(var paths=Files.walk(save)) {
+                for(var path:paths.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(path);
+            }
+        }
+    }
+
+    private static void checkMigrationAndClear(Path save) throws Exception {
+        var settings=new AtomicReference<>(config(NONE,4));
+        var directory=save.resolve("faraway-cache");
+        var worldData=Files.writeString(save.resolve("level.dat"),"untouched");
+        var first=key(0);var second=key(1);
+        var original=payload(first.tile());
+        var writer=new LodDiskCache(save,settings::get);
+        writer.write(first,writer.epoch(),original,17.5);
+        writer.write(second,writer.epoch(),payload(second.tile()),5.0);
+        close(writer);
+
+        settings.set(config(LZ4,4));
+        var cache=new LodDiskCache(save,settings::get);
+        var hit=read(cache,first);
+        require(hit!=null && hit.generationMs().equals(17.5),"A hit must retain the first generation time");
+        require(Arrays.equals(hit.data().plane().rgba(),original.plane().rgba()),"Plane RGBA must round trip exactly");
+        require(Arrays.equals(hit.data().cells(),original.cells()),"Surface samples and material states must round trip");
+        require(Arrays.equals(hit.data().smoothHalo(),original.smoothHalo()),"Smooth heightmap halo must round trip");
+        require(hit.data().structures().equals(original.structures()),"Structure block states must round trip");
+        close(cache);
+        require(sql(directory.resolve(NONE.fileName()),"SELECT count(*) FROM tiles")==1,"Only the migrated row should leave the old profile");
+        require(sql(directory.resolve(NONE.fileName()),"PRAGMA freelist_count")>0,"Migrated SQLite pages should become reusable in the old profile");
+        require(sql(directory.resolve(LZ4.fileName()),"SELECT last_access FROM tiles")>0,"Successful read should carry its timestamp to the new profile");
+
+        settings.set(config(ZSTD,4));
+        cache=new LodDiskCache(save,settings::get);
+        require(read(cache,first)!=null && read(cache,second)!=null,"Reads must fall back to older profiles");
+        close(cache);
+        require(Files.notExists(directory.resolve(NONE.fileName())) && Files.notExists(directory.resolve(LZ4.fileName())),
+            "Empty old profile files should be removed");
+
+        cache=new LodDiskCache(save,settings::get);
+        require(read(cache,first)!=null && read(cache,second)!=null,"Zstd rows must reopen and decode");
+        long stale=cache.epoch();
+        cache.clear().get(5,TimeUnit.SECONDS);
+        cache.write(first,stale,original,7.0);
+        close(cache);
+        require(Files.notExists(directory.resolve(ZSTD.fileName())),"Clearing the disk cache must reject stale writes");
+        require("untouched".equals(Files.readString(worldData)),"The world save must remain intact");
+    }
+
+    private static void checkQuotaShrink(Path save) throws Exception {
+        var settings=new AtomicReference<>(config(NONE,4));
+        var file=save.resolve("faraway-cache").resolve(NONE.fileName());
+        var writer=new LodDiskCache(save,settings::get);
+        for(int i=0;i<5;i++)writer.write(key(i),writer.epoch(),payload(key(i).tile()),(double)(i+1)*100);
+        close(writer);
+        require(Files.size(file)>DiskCacheSettings.MIB,"Fixture must exceed the lowered cap");
+        settings.set(config(NONE,1));
+        var reader=new LodDiskCache(save,settings::get);
+        require(read(reader,key(4))!=null,"Most valuable tile must survive compaction");
+        close(reader);
+        require(Files.size(file)<=DiskCacheSettings.MIB-DiskCacheSettings.MIB/10,"Compacted file must meet the 90% target");
+        require(sql(file,"SELECT count(*) FROM tiles")>0,"Compaction should keep tiles when they fit");
+        require(sql(file,"SELECT count(*) FROM tiles WHERE generation_ms=500") == 1,"Balanced eviction must keep higher-value rows first");
+    }
+
+    private static void checkProfilePriorityAtQuota(Path save) throws Exception {
+        var settings=new AtomicReference<>(config(LZ4,1));
+        var directory=save.resolve("faraway-cache");
+        var cache=new LodDiskCache(save,settings::get);
+        for(int i=6;i<18;i++)cache.write(key(i),cache.epoch(),payload(key(i).tile()),5.0);
+        close(cache);
+        var active=directory.resolve(LZ4.fileName());
+        require(Files.notExists(directory.resolve(NONE.fileName())),"Quota pressure must evict the older profile first");
+        require(Files.size(active)<=DiskCacheSettings.MIB,"Routine writes must obey the physical quota");
+        require(sql(active,"SELECT count(*) FROM tiles")==12,"Evicting the old profile must preserve the new profile's tiles");
+    }
+
+    private static LodDiskCache.Key key(int x) { return new LodDiskCache.Key("test-world",new TileKey(x,0,1,4)); }
+    private static TileCacheData payload(TileKey key) {
+        int side=key.blocks()/key.spacing(),stride=side+2;
+        byte[] rgba=new byte[side*side*4];
+        new Random(key.x()).nextBytes(rgba);
+        var cells=new SurfaceSample[stride*stride];
+        var sample=new SurfaceSample((short)64,(short)63,0,0x667744,0x3344ff,true,false,0,0x115511,Blocks.GRANITE.defaultBlockState());
+        Arrays.fill(cells,sample);
+        var halo=new SurfaceSample[2*stride+1];
+        Arrays.fill(halo,sample);
+        return new TileCacheData(63,64,cells,halo,new PlaneTile(key,63,side,rgba),
+            java.util.Map.of(new BlockPos(key.originX(),65,0),Blocks.OAK_STAIRS.defaultBlockState()));
+    }
+
+    private static DiskCacheSettings config(Profile profile,long cap) {
+        return new DiskCacheSettings(true,profile,Capacity.CUSTOM,cap,DiskCacheSettings.DEFAULT.eviction());
+    }
+
+    private static LodDiskCache.Hit read(LodDiskCache cache,LodDiskCache.Key key) throws Exception {
+        var result=new CompletableFuture<LodDiskCache.Hit>();
+        require(cache.read(key,cache.epoch(),() -> true,result::complete),"Read queue should accept the test tile");
+        return result.get(10,TimeUnit.SECONDS);
+    }
+
+    private static void close(LodDiskCache cache) throws Exception {
+        cache.close();
+        cache.stopped().get(10,TimeUnit.SECONDS);
+    }
+
+    private static long sql(Path file,String sql) throws Exception {
+        try(var db=new org.sqlite.JDBC().connect("jdbc:sqlite:"+file,new java.util.Properties());
+            var query=db.createStatement();var rows=query.executeQuery(sql)) {
+            require(rows.next(),"Expected SQLite result");
+            return rows.getLong(1);
+        }
+    }
+
+    private static void require(boolean condition,String message) {
+        if(!condition)throw new AssertionError(message);
+    }
+}

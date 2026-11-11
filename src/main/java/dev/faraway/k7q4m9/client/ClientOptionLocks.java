@@ -1,11 +1,13 @@
 package dev.faraway.k7q4m9.client;
 
+import dev.faraway.k7q4m9.client.LodSettings.MipmapMode;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import net.minecraft.client.CloudStatus;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.OptionInstance;
 import net.minecraft.client.Options;
+import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.resources.Identifier;
 import com.mojang.renderpearl.api.textures.FilterMode;
 
@@ -55,7 +57,7 @@ public final class ClientOptionLocks {
     public static Object vanillaValue(Object option) {
         Object value=vanilla.get(option);
         if(value!=null && !enabled()) return null;
-        if(value==null && option==mipmapOption && MipmapOverride.global()) value=MipmapOverride.LEVEL;
+        if(value==null && option==mipmapOption && Mipmap.global()) value=Mipmap.LEVEL;
         return value!=null && OPTIONS_IO.get()==null?value:null;
     }
 
@@ -68,7 +70,7 @@ public final class ClientOptionLocks {
             case "quality.biome_blend" -> VANILLA_BIOME_BLEND;
             case "quality.ao" -> SMOOTH_LIGHTING;
             case "quality.fade_time" -> 0;
-            case "quality.mipmap_levels" -> MipmapOverride.global()?MipmapOverride.LEVEL:null;
+            case "quality.mipmap_levels" -> Mipmap.global()?Mipmap.LEVEL:null;
             case "performance.chunk_update_threads" -> SODIUM_THREADS;
             case "performance.use_block_face_culling" -> BLOCK_FACE_CULLING;
             case "performance.use_entity_culling" -> ENTITY_CULLING;
@@ -85,5 +87,41 @@ public final class ClientOptionLocks {
         OPTIONS_IO.set(true);
         try { action.run(); }
         finally { OPTIONS_IO.remove(); }
+    }
+
+    public interface SodiumOptionIdentity {
+        Identifier faraway$optionId();
+    }
+
+    /** Coordinates the optional global mipmap override with atlas reloads. */
+    public static final class Mipmap {
+        public static final int LEVEL=4;
+        private static volatile boolean resizedGlobalSprites;
+
+        private Mipmap() {}
+
+        public static MipmapMode effectiveMode(LodSettings.Values settings) {
+            var requested=settings.mipmapMode();
+            return requested==MipmapMode.GLOBAL && !settings.lockedOptions()?MipmapMode.LOD_ONLY:requested;
+        }
+
+        public static boolean global() { return effectiveMode(LodSettings.get())==MipmapMode.GLOBAL; }
+        public static int effective(int requested) { return global()?LEVEL:requested; }
+
+        public static void recordGlobalSpriteResize(boolean resized) { resizedGlobalSprites=resized; }
+
+        public static void settingsApplied(LodSettings.Values previous) {
+            if((effectiveMode(previous)==MipmapMode.GLOBAL)==global()) return;
+            var client=Minecraft.getInstance();
+            int mip=client.options.mipmapLevels().get();
+            var atlas=(TextureAtlas)client.getTextureManager().getTexture(TextureAtlas.LOCATION_BLOCKS);
+            client.updateMaxMipLevel(mip);
+            if(atlas.getTextureView().mipLevels()!=mip+1 || !global() && resizedGlobalSprites) {
+                client.delayTextureReload().exceptionally(failure -> {
+                    FarAwayClient.LOGGER.error("FarAway mipmap atlas reload failed",failure);
+                    return null;
+                });
+            }
+        }
     }
 }

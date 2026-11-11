@@ -1,19 +1,22 @@
 package dev.faraway.k7q4m9.mixin;
 
 import com.mojang.renderpearl.api.commands.RenderPass;
+import dev.faraway.k7q4m9.client.ClientOptionLocks;
 import dev.faraway.k7q4m9.client.FarAwayClient;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
-import net.minecraft.client.renderer.state.level.LevelRenderState;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
+import net.minecraft.client.renderer.state.level.LevelRenderState;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArgs;
 import org.spongepowered.asm.mixin.injection.ModifyVariable;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 
 /** Native 26.3 backend. Iris integration remains a separate adapter milestone. */
 @Mixin(LevelRenderer.class)
@@ -61,5 +64,13 @@ public abstract class LevelRendererMixin {
             }
             encoder.submit();
         }
+    }
+
+    @ModifyArgs(method="lambda$addMainPass$0",at=@At(value="INVOKE",
+        target="Lcom/mojang/renderpearl/api/device/GpuDevice;createSampler(Lcom/mojang/renderpearl/api/textures/AddressMode;Lcom/mojang/renderpearl/api/textures/AddressMode;Lcom/mojang/renderpearl/api/textures/FilterMode;Lcom/mojang/renderpearl/api/textures/FilterMode;ILjava/util/OptionalDouble;)Lcom/mojang/renderpearl/api/textures/GpuSampler;"))
+    private void faraway$useNearestTexels(Args args) {
+        if(!ClientOptionLocks.enabled()) return;
+        args.set(2,ClientOptionLocks.TEXEL_INTERPOLATION);
+        args.set(3,ClientOptionLocks.TEXEL_INTERPOLATION);
     }
 }

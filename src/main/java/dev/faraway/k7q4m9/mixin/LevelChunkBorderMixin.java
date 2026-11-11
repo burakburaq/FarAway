@@ -1,6 +1,6 @@
 package dev.faraway.k7q4m9.mixin;
 
-import dev.faraway.k7q4m9.render.ChunkBorderRevision;
+import dev.faraway.k7q4m9.render.VanillaCoverage.ChunkBorderRevision;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;

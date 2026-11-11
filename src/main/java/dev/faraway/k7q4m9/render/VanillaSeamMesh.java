@@ -1,8 +1,10 @@
 package dev.faraway.k7q4m9.render;
 
-import dev.faraway.k7q4m9.mesh.TextureMaterial;
-import dev.faraway.k7q4m9.mesh.VoxelSurface;
-import dev.faraway.k7q4m9.terrain.TileKey;
+import dev.faraway.k7q4m9.render.PreviewRenderer.LodColors;
+
+import dev.faraway.k7q4m9.lod.mesh.TextureMaterial;
+import dev.faraway.k7q4m9.lod.mesh.TileMesh.VoxelSurface;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import net.minecraft.world.level.ChunkPos;
 import java.io.ByteArrayOutputStream;

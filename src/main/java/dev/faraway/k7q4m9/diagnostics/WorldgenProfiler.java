@@ -1,7 +1,7 @@
 package dev.faraway.k7q4m9.diagnostics;
 
 import dev.faraway.k7q4m9.client.FarAwayClient;
-import dev.faraway.k7q4m9.terrain.TileKey;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
 import java.nio.file.Files;
 import java.time.Instant;
 import java.util.*;

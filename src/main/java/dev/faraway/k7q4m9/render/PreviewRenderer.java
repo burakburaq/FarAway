@@ -3,30 +3,31 @@ package dev.faraway.k7q4m9.render;
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.RenderPass;
-import net.minecraft.client.renderer.state.level.CameraRenderState;
 import com.mojang.renderpearl.api.pipeline.*;
-import dev.faraway.k7q4m9.mesh.TileMesh;
-import dev.faraway.k7q4m9.terrain.TileKey;
-import dev.faraway.k7q4m9.worldgen.WorldDefinition;
-import dev.faraway.k7q4m9.streaming.TileCoordinator;
-import dev.faraway.k7q4m9.streaming.LodTimingStats;
-import dev.faraway.k7q4m9.streaming.ByteBudget;
 import dev.faraway.k7q4m9.client.LodSettings;
+import dev.faraway.k7q4m9.diagnostics.RenderProfile.GpuPassProfile;
+import dev.faraway.k7q4m9.diagnostics.LodTimingStats;
+import dev.faraway.k7q4m9.diagnostics.RenderProfile;
+import dev.faraway.k7q4m9.lod.ByteBudget;
+import dev.faraway.k7q4m9.lod.generation.TileScheduler;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
+import dev.faraway.k7q4m9.lod.mesh.TileMesh;
+import dev.faraway.k7q4m9.world.WorldDefinition;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicReference;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
+import dev.faraway.k7q4m9.render.MipmappedBlockAtlas.BlockTextureFiltering;
+import net.minecraft.client.renderer.DynamicGpuData;
 import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.phys.AABB;
+import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
-import org.joml.Matrix4f;
 import org.lwjgl.system.MemoryUtil;
-import dev.faraway.k7q4m9.diagnostics.RenderProfile;
-import dev.faraway.k7q4m9.diagnostics.GpuPassProfile;
 import static dev.faraway.k7q4m9.diagnostics.RenderProfile.Stage.*;
 
 /** Fixed-spacing terrain preview and bounded M1 streaming renderer. */
@@ -86,24 +87,6 @@ public final class PreviewRenderer {
             .withPolygonMode(wire?PolygonMode.WIREFRAME:PolygonMode.FILL).withCull(cull)
             .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,depthWrite)).build());
     }
-    private static final RenderPipeline GEN_PREVIEW=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
-        .withLocation(Identifier.parse("faraway:pipeline/gen_preview"))
-        .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
-        .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
-        .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
-        .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,false)).build());
-    private static final RenderPipeline FRUSTUM_EDGES_OVERLAY=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
-        .withLocation(Identifier.parse("faraway:pipeline/frustum_edges_overlay"))
-        .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
-        .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
-        .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
-        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS,false)).build());
-    private static final RenderPipeline FRUSTUM_ARROW=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
-        .withLocation(Identifier.parse("faraway:pipeline/frustum_arrow"))
-        .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
-        .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
-        .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(false)
-        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS,false)).build());
     private static RenderPipeline pipeline(boolean wireframe,boolean water,boolean grid) {return pipeline(wireframe,water,grid,true);}
     private static RenderPipeline pipeline(boolean wireframe,boolean water,boolean grid,boolean cull) {return pipeline(wireframe,water,grid,cull,true);}
     private static RenderPipeline pipeline(boolean wireframe,boolean water,boolean grid,boolean cull,boolean depthWrite) {
@@ -141,7 +124,6 @@ public final class PreviewRenderer {
     private final java.util.ArrayDeque<Runnable> deferredPlaneRetirements=new java.util.ArrayDeque<>();
     private long nextWorkloadSample;
     private int sampledActiveWorkers,sampledUploadQueue,sampledBuildQueue,sampledInFlight;
-    private final AtomicReference<Pending> pending = new AtomicReference<>();
     private final List<GpuTile> tiles = new ArrayList<>();
     private final ArrayList<GpuTile> visibleScratch=new ArrayList<>();
     private boolean visibleCacheValid;
@@ -154,19 +136,22 @@ public final class PreviewRenderer {
     private long uploadedEpoch;
     private volatile String status = "preview disabled";
     private final ByteBudget gpuMemory = new ByteBudget(1024L*1024*1024);
+    private final DebugOverlayRenderer debugOverlay = new DebugOverlayRenderer(gpuMemory);
     private final GeometryArena geometryArena=new GeometryArena(gpuMemory);
     private final java.util.LinkedHashSet<GeometryArena.Page> geometryPages=new java.util.LinkedHashSet<>();
-    private volatile TileCoordinator streaming;
+    private volatile TileScheduler streaming;
     private volatile int radiusChunks=256;
-    private TileCoordinator.Completed heldUpload;
+    private TileScheduler.Completed heldUpload;
+    private long uploadRetryAt;
+    private long uploadBlockedBytes, uploadBlockedLimit;
     private volatile boolean resourceLimit;
     private final java.util.concurrent.atomic.AtomicLong retiringBytes=new java.util.concurrent.atomic.AtomicLong();
     private volatile int drawnTiles;
     private volatile int hudResidentTiles;
     private volatile long residentTriangles,drawnTriangles;
     private long activeTriangles,frustumTriangles,backfaceTriangles,frameDrawCalls,cachedActiveTriangles,cachedFrustumTriangles;
-    private final dev.faraway.k7q4m9.diagnostics.DrawCallWindow drawCallWindow=new dev.faraway.k7q4m9.diagnostics.DrawCallWindow();
-    private final dev.faraway.k7q4m9.diagnostics.DrawCallWindow drawCallWindow10=new dev.faraway.k7q4m9.diagnostics.DrawCallWindow(10_000_000_000L);
+    private final dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.DrawCallWindow drawCallWindow=new dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.DrawCallWindow();
+    private final dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.DrawCallWindow drawCallWindow10=new dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.DrawCallWindow(10_000_000_000L);
     public long drawCallsLast10Seconds() {return drawCallWindow10.sum(System.nanoTime());}
     public long drawCallsPerSecond() { return drawCallWindow.sum(System.nanoTime()); }
     private long prePlaneTiles,preVoxelTiles;
@@ -175,12 +160,12 @@ public final class PreviewRenderer {
     public record TriangleStages(long active,long frustum,long backface,long calls) {}
     public TriangleStages triangleStages() {return new TriangleStages(activeTriangles,frustumTriangles,backfaceTriangles,frameDrawCalls);}
     private volatile long residentSamples,displayedSamples,renderedSamples;
+    private volatile LodTimingStats.TypeSummary[] residentTypeTimings=new LodTimingStats.TypeSummary[0];
     private volatile LodTimingStats.Summary[] residentLodTimings=new LodTimingStats.Summary[0];
     private volatile long lastUploadNanos;
     private final VanillaCoverage vanillaCoverage=new VanillaCoverage();
     private CoverageBuffer coverageBuffer,emptyCoverageBuffer;
     private ByteBuffer lastCoverage;
-    private dev.faraway.k7q4m9.streaming.WorkingSetEstimate workingSet;
     private CoverageBuffer preparedCoverage;
     private VanillaSeam vanillaSeam;
     private it.unimi.dsi.fastutil.longs.LongOpenHashSet patchedSeamChunks=new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
@@ -192,22 +177,7 @@ public final class PreviewRenderer {
     private GpuBuffer materialBuffer;
     private final BlockTextureFiltering blockTextureFiltering=new BlockTextureFiltering();
     private final MipmappedBlockAtlas mipmappedBlockAtlas=new MipmappedBlockAtlas();
-    private GpuBuffer frustumEdgeLines;
-    private ByteBudget.Reservation frustumEdgeLease;
-    private final ArrayList<GpuTile> frustumEdgeSelection=new ArrayList<>();
-    private List<GpuTile> uploadedFrustumEdges=List.of();
-    private List<TileKey> frustumEdgeVisibleKeys=List.of();
-    private final ArrayList<TileKey> frustumEdgeVisibleScratch=new ArrayList<>();
-    private TileFootprintEdges frustumEdgeNeighbours;
-    private int frustumEdgeCount,uploadedFrustumEdgeSeaLevel;
-    private double frustumEdgeOriginX,frustumEdgeOriginZ;
-    private GpuBuffer previewLines;
-    private ByteBudget.Reservation previewLineLease;
-    private Object uploadedPreviewSquares,uploadedPreviewEdges;
-    private int uploadedPreviewMode=-1,uploadedPreviewMin=-1,uploadedPreviewMax=-1,previewLineCount;
-    private double previewAnchorX,previewAnchorZ;
     private GpuBuffer planeVertices;
-    private GpuBuffer frustumLines,frustumArrow;
     private net.minecraft.client.renderer.MappableRingBuffer planeBatches;
     private ByteBudget.Reservation planeBatchReservation;
     private boolean planeInstancingUnavailable;
@@ -216,23 +186,9 @@ public final class PreviewRenderer {
     private long planeLastUsed,planeUnderusedSince,planePipelineRetryAt,planeBufferRetryAt;
     private final java.util.IdentityHashMap<PlaneAtlas.Page,PlaneGroup> planeGroups=new java.util.IdentityHashMap<>();
     private final java.util.ArrayList<PlaneGroup> activePlaneGroups=new java.util.ArrayList<>();
-    private int frustumLineVertices,frustumFrameVertices;
-    private dev.faraway.k7q4m9.client.FreecamFrustum.Shape uploadedFrustum;
     private int previewSeaLevel=63;
-    private final dev.faraway.k7q4m9.streaming.CoveragePlanner previewCoverage=new dev.faraway.k7q4m9.streaming.CoveragePlanner();
-    private dev.faraway.k7q4m9.streaming.LodPlanningSession previewPlanning=new dev.faraway.k7q4m9.streaming.LodPlanningSession();
-    private Object previewAccepted;
-    private java.util.Set<TileKey> previewDisplayed=java.util.Set.of();
-    private dev.faraway.k7q4m9.streaming.GenPreviewPlanner previewPlanner=new dev.faraway.k7q4m9.streaming.GenPreviewPlanner();
-    private dev.faraway.k7q4m9.streaming.LodScatter.Config previewScatter;
-    private volatile java.util.List<dev.faraway.k7q4m9.streaming.GenPreviewPlanner.Square> previewSquares=java.util.List.of();
-    private volatile java.util.List<dev.faraway.k7q4m9.streaming.PreviewEdges.Edge> previewEdges=java.util.List.of();
-    private int previewWorldMax;
-    private int previewMode=-1,previewMinLod=-1,previewMaxLod=-1;
-    private boolean previewPlannedLods,uploadedPlannedLods;
-    private long nextPreviewPlanNanos,tickProfileStart,tickPlanNs,tickPlanMaxNs,tickPreviewNs,tickPreviewMaxNs,tickProfileCount;
-    private int previewX,previewY,previewZ,previewRadius,previewHeight,previewBudget;
-    private double previewFov,previewPixels;
+    private dev.faraway.k7q4m9.lod.planning.TileCoordinator previewPlanning=new dev.faraway.k7q4m9.lod.planning.TileCoordinator();
+    private long tickProfileStart,tickPlanNs,tickPlanMaxNs,tickPreviewNs,tickPreviewMaxNs,tickProfileCount;
     private com.mojang.renderpearl.api.textures.GpuTextureView materialAtlasView;
     private int materialRevision=-1;
     private long preparedEpoch;
@@ -246,15 +202,11 @@ public final class PreviewRenderer {
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
     }
     public long reset() {
-        releaseFrustumEdges();hiZ.counters.close();gpuProfile.reset(); nextWorkloadSample=0;
+        debugOverlay.reset();hiZ.counters.close();gpuProfile.reset(); nextWorkloadSample=0;
         for(var page:geometryPages)page.visible.clear();geometryPages.clear();visibleScratch.clear();
         retirePlaneBuffer(); planeGroups.clear(); activePlaneGroups.clear();
         planeInstancingUnavailable=false; planePipelineRetryAt=planeBufferRetryAt=0;
-        pending.set(null);
-        previewSquares=java.util.List.of();
-        previewEdges=java.util.List.of();
-        previewScatter=null;
-        nextPreviewPlanNanos=tickProfileStart=tickPlanNs=tickPlanMaxNs=tickPreviewNs=tickPreviewMaxNs=tickProfileCount=0;
+        tickProfileStart=tickPlanNs=tickPlanMaxNs=tickPreviewNs=tickPreviewMaxNs=tickProfileCount=0;
         nextTimingSnapshotNanos=renderProfileStart=profileFrames=profilePrepareFrames=profileCoverageNs=profileCoverageMaxNs=profileRenderNs=profileRenderMaxNs=profileUploadNs=profileUploadMaxNs=0;
         profileTerrainNs=profileTerrainMaxNs=profileWaterNs=profileWaterMaxNs=0;
         profilePlaneBuildNs=profilePlaneDrawNs=profilePlaneMaxNs=profilePlaneTiles=profilePlanePages=profilePlaneCalls=profilePlaneFallback=profilePlaneBytes=0;
@@ -263,31 +215,25 @@ public final class PreviewRenderer {
         drawCallWindow.clear();drawCallWindow10.clear();
         hudResidentTiles=0; residentTriangles=0; drawnTiles=0; drawnTriangles=0; residentSamples=displayedSamples=renderedSamples=0;
         residentLodTimings=new LodTimingStats.Summary[0];
+        residentTypeTimings=new LodTimingStats.TypeSummary[0];
         vanillaCoverage.reset(); lastCoverage=null; preparedCoverage=null;
         releaseVanillaSeam();
-        previewPlanning.close();previewPlanning=new dev.faraway.k7q4m9.streaming.LodPlanningSession();previewAccepted=null;
-        TileCoordinator old=streaming; streaming=null;
+        previewPlanning.close();previewPlanning=new dev.faraway.k7q4m9.lod.planning.TileCoordinator();
+        TileScheduler old=streaming; streaming=null;
         if(old!=null) old.close();
         if(heldUpload!=null) { heldUpload.close(); heldUpload=null; }
+        uploadRetryAt=0;
         retire(); // World exit must release meshes even if no further level frame is drawn.
         FarAwayView.distanceBlocks=0;
         resourceLimit=false; status = "preview disabled"; return ++epoch;
     }
-    public void startStreaming(WorldDefinition world,int radius) {
+    public void startStreaming(WorldDefinition world,int radius,dev.faraway.k7q4m9.lod.cache.LodDiskCache diskCache,
+                               java.util.concurrent.CompletableFuture<String> cacheIdentity) {
         if(radius<1) throw new IllegalArgumentException("Radius must be positive");
         reset(); setRadius(radius);
         gpuMemory.setLimit(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveVramGiB()));
-        try {
-            var camera=Minecraft.getInstance().gameRenderer.mainCamera().blockPosition();
-            workingSet=dev.faraway.k7q4m9.streaming.WorkingSetEstimate.plan(camera.getX(),camera.getZ(),radius,4096,gpuMemory.limit(),VanillaCoverage.BYTES*2L);
-            if(!workingSet.minimumFits()) throw new IllegalArgumentException("Required vertex buffers alone exceed GPU budget");
-        } catch(IllegalArgumentException rejected) {
-            resourceLimit=true; status="Preflight refused: "+rejected.getMessage();
-            dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("{}",status); return;
-        }
-        gpuMemory.resetPeak(); streaming=new TileCoordinator(world);
+        gpuMemory.resetPeak(); streaming=new TileScheduler(world,diskCache,cacheIdentity);
         previewSeaLevel=world.generator().getSeaLevel();
-        dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("Streaming working set estimate: {}",workingSet);
         FarAwayView.distanceBlocks=TileKey.WORLD ? 90_000_000 : Math.addExact(Math.multiplyExact(radius,16),512);
         status="streaming requested radiusChunks="+radius;
     }
@@ -297,21 +243,20 @@ public final class PreviewRenderer {
         dev.faraway.k7q4m9.client.LodSettings.setRenderDistance(radius);
     }
     public boolean isStreaming() { return streaming!=null; }
-    public boolean benchmarkCoverageReady() { var active=streaming; return active!=null && active.benchmarkCoverageReady(); }
     public void setPlaneThreshold(int threshold) { var active=streaming; if(active!=null) active.setPlaneThreshold(threshold); }
-    public int[] benchmarkBoundaryProgress() { var active=streaming; return active==null?new int[2]:active.benchmarkBoundaryProgress(); }
     public int activeWorkerLimit() { var active=streaming; return active==null?LodSettings.activeWorkers():active.activeWorkerLimit(); }
-    public TileCoordinator.PoolSnapshot tileGenPoolSnapshot() {
+    public TileScheduler.PoolSnapshot tileGenPoolSnapshot() {
         var active=streaming;
         if(active!=null) return active.poolSnapshot();
         var options=LodSettings.get().generation();
         long heap=LodSettings.toBytes(LodSettings.effectiveHeapGiB());
-        return new TileCoordinator.PoolSnapshot(0,LodSettings.activeWorkers()*options.poolMultiplier(),0,
+        return new TileScheduler.PoolSnapshot(0,LodSettings.activeWorkers()*options.poolMultiplier(),0,
             Math.min(options.effectivePoolBytes(heap),heap/2));
     }
-    public double benchmarkRemainingSeconds() { var active=streaming; return active==null?Double.NaN:active.benchmarkRemainingSeconds(); }
-    public boolean benchmarkPlanTooLarge() { var active=streaming; return active!=null && active.benchmarkPlanTooLarge(); }
-    public dev.faraway.k7q4m9.streaming.WorkingSetEstimate workingSet() { return workingSet; }
+    public dev.faraway.k7q4m9.lod.planning.CoveragePlanner.Estimate workingSet() {
+        var active=streaming;
+        return active==null?null:active.workingSet();
+    }
     public boolean prefetchReady() { var active=streaming; return active!=null && active.prefetchReady(); }
     private void tick(Minecraft client) {
         submitPlaneRetirements();
@@ -338,48 +283,35 @@ public final class PreviewRenderer {
         if(tickStart-tickProfileStart>=10_000_000_000L) {
             dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("FarAway tick CPU profile ticks={} coordinatorAvgMs={} coordinatorMaxMs={} previewAvgMs={} previewMaxMs={} camera={},{},{}",
                 tickProfileCount,tickPlanNs/1_000_000.0/tickProfileCount,tickPlanMaxNs/1_000_000.0,tickPreviewNs/1_000_000.0/tickProfileCount,tickPreviewMaxNs/1_000_000.0,camera.getX(),camera.getY(),camera.getZ());
-            dev.faraway.k7q4m9.diagnostics.TileLogSummary.flush();
+            dev.faraway.k7q4m9.diagnostics.LodTimingStats.TileLogSummary.flush();
             tickProfileStart=tickStart; tickPlanNs=tickPlanMaxNs=tickPreviewNs=tickPreviewMaxNs=tickProfileCount=0;
         }
     }
-    private void updateGenPreview(Minecraft client,TileCoordinator active) {
+    private void updateGenPreview(Minecraft client,TileScheduler active) {
         var settings=dev.faraway.k7q4m9.client.LodSettings.get();
-        if(!settings.genPreview() || client.level==null || client.player==null) { previewSquares=java.util.List.of(); previewEdges=java.util.List.of(); previewAccepted=null; nextPreviewPlanNanos=0; return; }
-        var scatter=new dev.faraway.k7q4m9.streaming.LodScatter.Config(settings.scatterStrength(),settings.scatterScale(),settings.scatterSeedOffset(),settings.noiseBottom(),settings.noiseTop(),settings.scatterMode(),settings.noiseEnabled());
-        if(!scatter.equals(previewScatter)) {
-            previewScatter=scatter;
-            previewPlanner=new dev.faraway.k7q4m9.streaming.GenPreviewPlanner(scatter);
-            nextPreviewPlanNanos=0;
-        }
+        if(!settings.genPreview() || client.level==null || client.player==null) { debugOverlay.clearPlan(); return; }
         var camera=dev.faraway.k7q4m9.client.Freecam.planPosition(client.gameRenderer.mainCamera().blockPosition());
-        int budget=(int)Math.min(Integer.MAX_VALUE,Math.min(dev.faraway.k7q4m9.client.LodSettings.toBytes(LodSettings.effectiveHeapGiB())/(64L*1024),dev.faraway.k7q4m9.client.LodSettings.toBytes(LodSettings.effectiveVramGiB())/dev.faraway.k7q4m9.streaming.WorkingSetEstimate.TERRAIN_BYTES));
-        long now=System.nanoTime(); int screenHeight=dev.faraway.k7q4m9.client.Freecam.planHeight(client.getWindow().getHeight()); double fov=dev.faraway.k7q4m9.client.Freecam.planFov(client.gameRenderer.mainCamera().getFov());
         try {
-            dev.faraway.k7q4m9.streaming.DirectLodPlanner.Plan shared;
+            dev.faraway.k7q4m9.lod.planning.DirectLodPlanner.Plan shared;
             if(active!=null) shared=active.acceptedPlan();
             else {
-                var roots=previewCoverage.update(camera.getX(),camera.getZ(),TileKey.WORLD?1:settings.renderDistance(),Math.max(64,budget));
-                var request=new dev.faraway.k7q4m9.streaming.LodPlanningSession.Request(roots,camera.getX(),camera.getY(),camera.getZ(),client.level.getMinY(),client.level.getMaxY(),screenHeight,fov,settings.samplePixels(),budget,settings.renderDistance()*16.0,scatter,settings.screenSpaceLod()?dev.faraway.k7q4m9.client.Freecam.lodProjection():null,settings.lodLowerTolerance(),settings.lodUpperTolerance());
-                shared=previewPlanning.update(request,settings.asyncLodPlanning(),settings.lodPlanHz(),false);
+                var scatter=new dev.faraway.k7q4m9.lod.planning.LodScatter.Config(settings.scatterStrength(),
+                    settings.scatterScale(),settings.scatterSeedOffset(),settings.noiseBottom(),settings.noiseTop(),
+                    settings.scatterMode(),settings.noiseEnabled());
+                int screenHeight=dev.faraway.k7q4m9.client.Freecam.planHeight(client.getWindow().getHeight());
+                double fov=dev.faraway.k7q4m9.client.Freecam.planFov(client.gameRenderer.mainCamera().getFov());
+                previewPlanning.setProjection(settings.screenSpaceLod()?dev.faraway.k7q4m9.client.Freecam.lodProjection():null);
+                shared=previewPlanning.update(camera.getX(),camera.getY(),camera.getZ(),client.level.getMinY(),
+                    client.level.getMaxY(),settings.renderDistance(),screenHeight,fov,settings.samplePixels(),
+                    settings,scatter);
             }
-            if(shared==null) { previewSquares=java.util.List.of();previewEdges=java.util.List.of();return; }
             var displayed=active==null?java.util.Set.<TileKey>of():active.displayedTiles();
-            if(shared==previewAccepted && (!settings.showPlannedLods() || displayed.equals(previewDisplayed)) && settings.showPlannedLods()==previewPlannedLods && settings.previewMode()==previewMode && settings.minLodVisible()==previewMinLod && settings.maxLodVisible()==previewMaxLod)return;
-            previewAccepted=shared;previewDisplayed=displayed;
-            var planned=shared.leaves().stream().map(key -> new dev.faraway.k7q4m9.streaming.GenPreviewPlanner.Square(key,Integer.numberOfTrailingZeros(key.spacing()))).toList();
-            previewSquares=!settings.showPlannedLods()?java.util.List.of():active!=null?dev.faraway.k7q4m9.streaming.GenPreviewPlanner.pendingOnly(planned,displayed):planned;
-            previewEdges=settings.previewMode()>=2?dev.faraway.k7q4m9.streaming.PreviewEdges.build(planned,settings.minLodVisible(),settings.maxLodVisible()):java.util.List.of();
-            previewPlannedLods=settings.showPlannedLods();previewMode=settings.previewMode(); previewMinLod=settings.minLodVisible(); previewMaxLod=settings.maxLodVisible(); previewWorldMax=client.level.getMaxY();
             previewSeaLevel=client.level.getSeaLevel();
-            previewX=camera.getX(); previewY=camera.getY(); previewZ=camera.getZ(); previewRadius=settings.renderDistance(); previewHeight=screenHeight; previewBudget=budget; previewFov=fov; previewPixels=settings.samplePixels();
-            nextPreviewPlanNanos=now+(long)(1_000_000_000.0/settings.lodPlanHz());
-        } catch(IllegalArgumentException invalid) { previewSquares=java.util.List.of(); previewEdges=java.util.List.of(); }
+            debugOverlay.updatePlan(shared,displayed,settings,camera.getX(),camera.getZ(),previewSeaLevel);
+        } catch(IllegalArgumentException invalid) { debugOverlay.clearPlan(); }
     }
     public long epoch() { return epoch; }
     public String status() { return status+" vanillaReadyColumns="+vanillaCoverage.readyColumns(); }
-    public void publish(long token, List<TileMesh> meshes) {
-        if (token == epoch) { pending.set(new Pending(token,List.copyOf(meshes))); status = "preview upload pending"; }
-    }
     public void prepareFrame() {
         long start=System.nanoTime();
         try { prepareFrameContents(); }
@@ -408,7 +340,7 @@ public final class PreviewRenderer {
         mipmappedBlockAtlas.update();
         geometryArena.beginFrame();
         submitPlaneRetirements();
-        preparePreviewLines();
+        debugOverlay.prepareFrame(LodSettings.get());
         if(planeBatches!=null && planeBatchesUsed) { planeBatches.rotate(); planeBatchesUsed=false; }
         if(planeBatches!=null && System.nanoTime()-planeLastUsed>=5_000_000_000L) retirePlaneBuffer();
         if(planeVertices==null && LodSettings.get().renderTiles()) {
@@ -417,22 +349,6 @@ public final class PreviewRenderer {
             data.flip(); planeVertices=GpuTile.upload(data,GpuBuffer.USAGE_VERTEX);
         }
         if (uploadedEpoch != epoch) { retire(); uploadedEpoch = epoch; }
-        Pending ready = pending.getAndSet(null);
-        if (ready != null && ready.epoch == epoch) {
-            retire();
-            seamDirty=true;
-            try {
-                for (TileMesh mesh : ready.meshes) {
-                    var lease=gpuMemory.tryReserve(1);
-                    if(lease==null) throw new IllegalStateException("GPU byte budget exhausted");
-                    tiles.add(new GpuTile(mesh,lease,-1,gpuMemory,geometryArena));
-                }
-                status = "preview resident=" + tiles.size() + " gpuBytes=" + tiles.stream().mapToLong(t -> t.bytes).sum();
-            } catch (RuntimeException failure) {
-                retire(); status = "preview upload failed: " + failure.getMessage();
-                dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.error("Preview upload failed", failure);
-            }
-        }
         var active=streaming;
         if(active!=null) {
             var removed=new ArrayList<GpuTile>();
@@ -458,7 +374,7 @@ public final class PreviewRenderer {
         for(var tile:tiles) {
             long samples=horizontalSamples(tile.key); residentSamples+=samples;
             if(timings!=null && tile.generationNanos>=0 && counted.add(tile.key))
-                timings.record(tile.key.spacing(),samples,tile.generationNanos);
+                timings.record(tile.key,tile.generationNanos,tile.representation);
             int lod=Integer.numberOfTrailingZeros(tile.key.spacing());
             if(lod>=sampleSettings.minLodVisible() && lod<=sampleSettings.maxLodVisible() && (streaming==null || streaming.drawable(tile.key))) displayedSamples+=samples;
         }
@@ -466,9 +382,11 @@ public final class PreviewRenderer {
             if(heldUpload!=null) heldUpload.recordLodTiming(timings,counted);
             if(active!=null) active.recordQueuedLodTimings(timings,counted);
             residentLodTimings=timings.snapshot();
+            residentTypeTimings=timings.snapshotByType();
             nextTimingSnapshotNanos=timingNow+1_000_000_000L;
         } else if(!sampleSettings.tileDetailHud() && residentLodTimings.length!=0) {
             residentLodTimings=new LodTimingStats.Summary[0];
+            residentTypeTimings=new LodTimingStats.TypeSummary[0];
             nextTimingSnapshotNanos=0;
         }
         activeTriangles=frustumTriangles=backfaceTriangles=frameDrawCalls=prePlaneTiles=preVoxelTiles=0;
@@ -583,56 +501,11 @@ public final class PreviewRenderer {
             }
         }
     }
-    /** Build outside a render pass, so buffer retirement can safely insert an engine fence. */
     private void renderFrustumCullingEdges(com.mojang.blaze3d.pipeline.RenderTarget target,CameraRenderState camera) {
-        var settings=LodSettings.get();
-        if(!settings.frustumCulling()||!settings.frustumCullingEdges()||!settings.renderTiles()||preparedEpoch!=epoch){releaseFrustumEdges();return;}
-        var eye=dev.faraway.k7q4m9.client.Freecam.anchorOr(camera.pos);
-        var clip=new Matrix4f(dev.faraway.k7q4m9.client.Freecam.projectionOr(camera.projectionMatrix)).mul(dev.faraway.k7q4m9.client.Freecam.viewOr(camera.viewRotationMatrix));
-        frustumEdgeVisibleScratch.clear();for(var tile:visibleScratch)frustumEdgeVisibleScratch.add(tile.key);
-        if(frustumEdgeNeighbours==null||!frustumEdgeVisibleKeys.equals(frustumEdgeVisibleScratch)){
-            frustumEdgeVisibleKeys=List.copyOf(frustumEdgeVisibleScratch);frustumEdgeNeighbours=new TileFootprintEdges(frustumEdgeVisibleKeys);
-        }
-        frustumEdgeSelection.clear();
-        for(var tile:visibleScratch){
-            int outward=TileVisibility.horizontalBoundaryDirections(tile.bounds,eye.x,eye.y,eye.z,clip);
-            if(outward!=0&&frustumEdgeNeighbours.hasExposedEdge(tile.key,outward))frustumEdgeSelection.add(tile);
-        }
-        if(frustumEdgeSelection.isEmpty()){releaseFrustumEdges();return;}
         var level=Minecraft.getInstance().level;
-        int seaLevel=level==null?previewSeaLevel:level.getSeaLevel();
-        if(frustumEdgeLines==null || uploadedFrustumEdgeSeaLevel!=seaLevel || !uploadedFrustumEdges.equals(frustumEdgeSelection)) {
-            int originX=(int)Math.floor(eye.x),originZ=(int)Math.floor(eye.z);
-            var contour=new FrustumOutlineMesh(originX,originZ,seaLevel);
-            for(var tile:frustumEdgeSelection) contour.add(tile.key,tile.perimeter,(float)tile.bounds.minY);
-            var data=contour.finish();
-            var lease=gpuMemory.tryReserve(data.remaining());
-            if(lease==null) return;
-            GpuBuffer replacement;
-            try { replacement=GpuTile.upload(data,GpuBuffer.USAGE_VERTEX); }
-            catch(RuntimeException failure) { lease.close();throw failure; }
-            releaseFrustumEdgeBuffer();
-            frustumEdgeLines=replacement;
-            frustumEdgeLease=lease;
-            frustumEdgeCount=data.remaining()/16;
-            uploadedFrustumEdges=List.copyOf(frustumEdgeSelection);
-            uploadedFrustumEdgeSeaLevel=seaLevel;
-            frustumEdgeOriginX=originX;frustumEdgeOriginZ=originZ;
-        }
-        var encoder=RenderSystem.getDevice().createCommandEncoder();
-        try(var pass=encoder.createRenderPass(()->"FarAway frustum culling edges",target.getColorTextureView(),java.util.Optional.empty(),target.getDepthTextureView(),java.util.OptionalDouble.empty())){
-            pass.setPipeline(RenderSystem.getCompiledPipeline(FRUSTUM_EDGES_OVERLAY));RenderSystem.bindDefaultUniforms(pass);
-            var model=new Matrix4f(camera.viewRotationMatrix).translate((float)(frustumEdgeOriginX-camera.pos.x),(float)-camera.pos.y,(float)(frustumEdgeOriginZ-camera.pos.z));
-            pass.setUniform("DynamicTransforms",profiledTransform(model,new Vector4f(1,1,1,1),new Vector3f(),new Matrix4f()));
-            pass.setVertexBuffer(0,frustumEdgeLines.slice());pass.draw(frustumEdgeCount,1,0,0);
-        }
-        encoder.submit();
+        debugOverlay.renderCullingEdges(target,camera,visibleScratch,LodSettings.get(),
+            level==null?previewSeaLevel:level.getSeaLevel(),preparedEpoch==epoch);
     }
-    private void releaseFrustumEdgeBuffer(){
-        var buffer=frustumEdgeLines;var lease=frustumEdgeLease;frustumEdgeLines=null;frustumEdgeLease=null;frustumEdgeCount=0;
-        if(buffer!=null)RenderSystem.queueFencedTask(()->{try{buffer.close();}finally{if(lease!=null)lease.close();}});
-    }
-    private void releaseFrustumEdges(){releaseFrustumEdgeBuffer();uploadedFrustumEdges=List.of();frustumEdgeSelection.clear();frustumEdgeVisibleKeys=List.of();frustumEdgeVisibleScratch.clear();frustumEdgeNeighbours=null;}
     private void ensureAnchorDepth(int w,int h) {
         if(anchorDepth!=null&&anchorDepth.getDepthTexture().getWidth(0)==w&&anchorDepth.getDepthTexture().getHeight(0)==h)return;
         releaseAnchorDepth();
@@ -667,14 +540,14 @@ public final class PreviewRenderer {
             var selectionPos=dev.faraway.k7q4m9.client.Freecam.anchorOr(camera.pos);
             var screenMatrix=new Matrix4f(dev.faraway.k7q4m9.client.Freecam.projectionOr(camera.projectionMatrix)).mul(selectionView);
             var atlas=blockAtlas();
-            int paletteRevision=dev.faraway.k7q4m9.mesh.TextureMaterial.revision();
+            int paletteRevision=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.revision();
             if(materialBuffer==null || materialAtlasView!=atlas.getTextureView() || materialRevision!=paletteRevision) {
-                var data=ByteBuffer.allocateDirect(dev.faraway.k7q4m9.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES).order(java.nio.ByteOrder.nativeOrder());
-                for(int i=0;i<dev.faraway.k7q4m9.mesh.TextureMaterial.SPRITES.length;i++) {
-                    var sprite=atlas.getSprite(dev.faraway.k7q4m9.mesh.TextureMaterial.sprite(i));
+                var data=ByteBuffer.allocateDirect(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES).order(java.nio.ByteOrder.nativeOrder());
+                for(int i=0;i<dev.faraway.k7q4m9.lod.mesh.TextureMaterial.SPRITES.length;i++) {
+                    var sprite=atlas.getSprite(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.sprite(i));
                     data.putFloat(sprite.getU0()).putFloat(sprite.getV0()).putFloat(sprite.getU1()).putFloat(sprite.getV1());
                 }
-                dev.faraway.k7q4m9.mesh.TextureMaterial.writeTextureVariants(data);
+                dev.faraway.k7q4m9.lod.mesh.TextureMaterial.writeTextureVariants(data);
                 data.flip();
                 var replacement=RenderSystem.getDevice().createBuffer(() -> "FarAway materials",GpuBuffer.USAGE_UNIFORM,data);
                 if(materialBuffer!=null) materialBuffer.close();
@@ -965,7 +838,7 @@ public final class PreviewRenderer {
         }
         return calls;
     }
-    private static com.mojang.renderpearl.api.buffers.GpuBufferSlice profiledTransform(Matrix4f model,Vector4f color,Vector3f offset,Matrix4f texture) {
+    static com.mojang.renderpearl.api.buffers.GpuBufferSlice profiledTransform(Matrix4f model,Vector4f color,Vector3f offset,Matrix4f texture) {
         long start=System.nanoTime();
         try { return RenderSystem.getDynamicUniforms().writeTransform(UniformTransforms.snapshot(model,color,offset,texture)); }
         finally { RenderProfile.INSTANCE.add(DYNAMIC_UNIFORMS,System.nanoTime()-start); }
@@ -974,102 +847,16 @@ public final class PreviewRenderer {
         if(deferOutlines)return;
         long start=System.nanoTime();
         gpuProfile.startStage(pass,3);
-        try { renderGenPreviewContents(pass,camera); }
+        try { debugOverlay.drawFreecamFrustum(pass,camera,false); }
         finally { gpuProfile.endStage(pass,3); RenderProfile.INSTANCE.add(DEBUG_SUBMIT,System.nanoTime()-start); }
     }
-    private void preparePreviewLines() {
-        var settings=LodSettings.get();
-        if(!settings.genPreview())return;
-        var squares=previewSquares;var edges=previewEdges;int mode=settings.previewMode();
-        if(previewLines!=null && uploadedPreviewMode==mode && uploadedPreviewMin==settings.minLodVisible() && uploadedPreviewMax==settings.maxLodVisible()
-            && uploadedPlannedLods==settings.showPlannedLods() && uploadedPreviewSquares==squares && uploadedPreviewEdges==edges)return;
-        int count=(settings.showPlannedLods()?squares.size()*8:0)+edges.size()*2;
-        if(count==0){previewLineCount=0;return;}
-        int bytes=Math.multiplyExact(count,16);var lease=gpuMemory.tryReserve(bytes);if(lease==null)return;
-        double anchorX=previewX,anchorZ=previewZ;
-        var data=MemoryUtil.memAlloc(bytes).order(java.nio.ByteOrder.nativeOrder());
-        GpuBuffer replacement;
-        try {
-            if(settings.showPlannedLods())for(var square:squares) {
-                if(square.lod()<settings.minLodVisible() || square.lod()>settings.maxLodVisible())continue;
-                var key=square.region();double inset=key.blocks()*.02;
-                double x=key.originX()+inset-anchorX,z=key.originZ()+inset-anchorZ,size=key.blocks()*.96;int color=LodColors.forSpacing(1<<square.lod());
-                previewPoint(data,x,previewSeaLevel,z,color);previewPoint(data,x+size,previewSeaLevel,z,color);
-                previewPoint(data,x+size,previewSeaLevel,z,color);previewPoint(data,x+size,previewSeaLevel,z+size,color);
-                previewPoint(data,x+size,previewSeaLevel,z+size,color);previewPoint(data,x,previewSeaLevel,z+size,color);
-                previewPoint(data,x,previewSeaLevel,z+size,color);previewPoint(data,x,previewSeaLevel,z,color);
-            }
-            if(mode>=2)for(var edge:edges) {
-                if(mode==2 && !edge.outer())continue;
-                int y=edge.outer()?0:previewSeaLevel,color=edge.outer()?0xff0000:0xff008c;
-                previewPoint(data,edge.x1()-anchorX,y,edge.z1()-anchorZ,color);previewPoint(data,edge.x2()-anchorX,y,edge.z2()-anchorZ,color);
-            }
-            data.flip();count=data.remaining()/16;
-            if(count==0){lease.close();previewLineCount=0;return;}
-            replacement=RenderSystem.getDevice().createBuffer(()->"FarAway batched preview",GpuBuffer.USAGE_VERTEX,data);
-        } catch(RuntimeException e){lease.close();throw e;} finally{MemoryUtil.memFree(data);}
-        var old=previewLines;var oldLease=previewLineLease;
-        if(old!=null)RenderSystem.queueFencedTask(()->{try{old.close();}finally{if(oldLease!=null)oldLease.close();}});
-        previewLines=replacement;previewLineLease=lease;previewLineCount=count;previewAnchorX=anchorX;previewAnchorZ=anchorZ;
-        uploadedPreviewSquares=squares;uploadedPreviewEdges=edges;uploadedPreviewMode=mode;uploadedPlannedLods=settings.showPlannedLods();uploadedPreviewMin=settings.minLodVisible();uploadedPreviewMax=settings.maxLodVisible();
-    }
-    private static void previewPoint(ByteBuffer data,double x,double y,double z,int color) {
-        data.putFloat((float)x).putFloat((float)y).putFloat((float)z).put((byte)(color>>16)).put((byte)(color>>8)).put((byte)color).put((byte)255);
-    }
-    private void renderGenPreviewContents(RenderPass pass,CameraRenderState camera) {
-        drawFreecamFrustum(pass,camera,false);
-    }
-    /** Executed after the complete world render, including transparency and Hi-Z paint. */
     public void renderPreviewOverlay(com.mojang.blaze3d.pipeline.RenderTarget target,CameraRenderState camera) {
-        long callTime=System.nanoTime();drawCallWindow.add(callTime,frameDrawCalls);drawCallWindow10.add(callTime,frameDrawCalls);
-        boolean plannedOutlines=LodSettings.get().genPreview() && previewLines!=null && previewLineCount>0;
-        boolean debugFrustum=dev.faraway.k7q4m9.client.Freecam.frustum()!=null;
-        if(!plannedOutlines && !debugFrustum)return;
-        var encoder=RenderSystem.getDevice().createCommandEncoder();
-        try(var pass=encoder.createRenderPass(()->"FarAway outline overlay",target.getColorTextureView(),java.util.Optional.empty(),target.getDepthTextureView(),java.util.OptionalDouble.empty())) {
-            if(plannedOutlines) {
-                pass.setPipeline(RenderSystem.getCompiledPipeline(FRUSTUM_EDGES_OVERLAY));RenderSystem.bindDefaultUniforms(pass);
-                var transform=new Matrix4f(camera.viewRotationMatrix).translate((float)(previewAnchorX-camera.pos.x),(float)-camera.pos.y,(float)(previewAnchorZ-camera.pos.z));
-                pass.setUniform("DynamicTransforms",profiledTransform(transform,new Vector4f(1,1,1,1),new Vector3f(),new Matrix4f()));
-                pass.setVertexBuffer(0,previewLines.slice());pass.draw(previewLineCount,1,0,0);
-            }
-            if(debugFrustum) drawFreecamFrustum(pass,camera,true);
-        }
-        encoder.submit();
+        long callTime=System.nanoTime();
+        drawCallWindow.add(callTime,frameDrawCalls);
+        drawCallWindow10.add(callTime,frameDrawCalls);
+        debugOverlay.renderOverlay(target,camera);
     }
-    private void drawFreecamFrustum(RenderPass pass,CameraRenderState camera,boolean overlay) {
-        var shape=dev.faraway.k7q4m9.client.Freecam.frustum();
-        if(shape==null) return;
-        if(uploadedFrustum!=shape) {
-            if(frustumLines!=null) frustumLines.close(); if(frustumArrow!=null) frustumArrow.close();
-            var geometry=dev.faraway.k7q4m9.client.Freecam.frustumGeometry();
-            var linePoints=geometry.wire();
-            frustumLineVertices=linePoints.size();
-            frustumFrameVertices=geometry.frameVertices();
-            var lines=ByteBuffer.allocateDirect(frustumLineVertices*16).order(java.nio.ByteOrder.nativeOrder());
-            for(var point:linePoints) frustumVertex(lines,point);
-            lines.flip(); frustumLines=RenderSystem.getDevice().createBuffer(() -> "FarAway frustum lines",GpuBuffer.USAGE_VERTEX,lines);
-            var arrow=ByteBuffer.allocateDirect(3*16).order(java.nio.ByteOrder.nativeOrder());
-            for(var point:shape.arrow()) frustumVertex(arrow,point);
-            arrow.flip(); frustumArrow=RenderSystem.getDevice().createBuffer(() -> "FarAway frustum arrow",GpuBuffer.USAGE_VERTEX,arrow);
-            uploadedFrustum=shape;
-        }
-        int first=overlay?0:frustumFrameVertices;
-        int count=overlay?frustumFrameVertices:frustumLineVertices-frustumFrameVertices;
-        if(count==0) return;
-        var origin=shape.origin();
-        var transform=new Matrix4f(camera.viewRotationMatrix).translate((float)(origin.x-camera.pos.x),(float)(origin.y-camera.pos.y),(float)(origin.z-camera.pos.z));
-        var uniform=profiledTransform(transform,new Vector4f(1,1,0,1),new Vector3f(),new Matrix4f());
-        pass.setPipeline(RenderSystem.getCompiledPipeline(overlay?FRUSTUM_EDGES_OVERLAY:GEN_PREVIEW)); RenderSystem.bindDefaultUniforms(pass);
-        pass.setUniform("DynamicTransforms",uniform); pass.setVertexBuffer(0,frustumLines.slice()); pass.draw(count,1,first,0);
-        if(overlay) {
-            pass.setPipeline(RenderSystem.getCompiledPipeline(FRUSTUM_ARROW)); RenderSystem.bindDefaultUniforms(pass);
-            pass.setUniform("DynamicTransforms",uniform); pass.setVertexBuffer(0,frustumArrow.slice()); pass.draw(3,1,0,0);
-        }
-    }
-    private static void frustumVertex(ByteBuffer buffer,net.minecraft.world.phys.Vec3 point) {
-        buffer.putFloat((float)point.x).putFloat((float)point.y).putFloat((float)point.z).putInt(-1);
-    }
+
     private void prepareVanillaSeam(LodSettings.Values settings) {
         if(tiles.isEmpty() || settings.wireframe() || vanillaCoverage.readyColumns()==0) {
             releaseVanillaSeam();
@@ -1193,44 +980,42 @@ public final class PreviewRenderer {
         public void close() { try { buffer.close(); } finally { memory.close(); } }
     }
 
-    private void uploadStreaming(TileCoordinator active) {
+    private void uploadStreaming(TileScheduler active) {
         long start=System.nanoTime(),uploaded=0;
         var newTiles=new java.util.LinkedHashMap<TileKey,GpuTile>();
-        long uploadBudget=dev.faraway.k7q4m9.client.FarAwayClient.benchmarkLocked()?4_000_000L:1_000_000L;
+        long uploadBudget=1_000_000L;
         while(System.nanoTime()-start<uploadBudget) {
             if(heldUpload==null) heldUpload=active.pollCompleted();
             if(heldUpload==null) break;
             if(!heldUpload.isCurrent()) { heldUpload.close(); heldUpload=null; continue; }
+            if(System.nanoTime()<uploadRetryAt && gpuMemory.used()==uploadBlockedBytes
+                && gpuMemory.limit()==uploadBlockedLimit) break;
             TileMesh mesh=heldUpload.mesh();
             if(uploaded>0 && uploaded+mesh.bytes()>4*1024*1024) break;
             var lease=gpuMemory.tryReserve(1);
             if(lease==null) {
-                // Drop idle/prefetch first; requested coverage and benchmark quality stay fixed.
-                if(active.trimToWanted()) {
-                    var idle=new ArrayList<GpuTile>();
-                    tiles.removeIf(tile -> { if(!active.retained(tile.key)) { idle.add(tile); return true; } return false; });
-                    retire(idle);
-                    if(!heldUpload.isCurrent()) { heldUpload.close(); heldUpload=null; }
-                    break;
-                }
-                // In-flight retirement is temporary backpressure, not a failed candidate.
-                if(retiringBytes.get()==0) { resourceLimit=true; status="Required GPU working set exceeds byte budget"; }
+                deferUpload(active);
                 break;
             }
+            boolean deferred=false;
             try {
                 long uploadStart=heldUpload.uploadStarted();
                 GpuTile gpu=new GpuTile(mesh,lease,heldUpload.generationNanos(),gpuMemory,geometryArena);
                 var duplicate=newTiles.put(mesh.key(),gpu);
                 if(duplicate!=null) retire(java.util.List.of(duplicate));
                 heldUpload.uploaded(uploadStart); uploaded+=mesh.bytes(); RenderProfile.INSTANCE.uploaded(mesh.bytes());
-                dev.faraway.k7q4m9.diagnostics.TileLogSummary.uploaded(Integer.numberOfTrailingZeros(mesh.key().spacing()),mesh.bytes());
+                dev.faraway.k7q4m9.diagnostics.LodTimingStats.TileLogSummary.uploaded(Integer.numberOfTrailingZeros(mesh.key().spacing()),mesh.bytes());
                 dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway GPU upload lod={} key={} bytes={} vertices={} triangles={} format={}",Integer.numberOfTrailingZeros(mesh.key().spacing()),mesh.key(),mesh.bytes(),mesh.vertexCount()+mesh.waterVertexCount(),mesh.triangleCount(),mesh.quadCount()>0?"quad40":mesh.vertexStride()==8?"grid8":"precise16");
             } catch(PlaneAtlas.BudgetUnavailable waiting) {
-                heldUpload.uploadDeferred(); status="Waiting for GPU memory for plane replacement";
+                deferred=true;
+                deferUpload(active);
             } catch(RuntimeException failure) {
                 heldUpload.uploadFailed(failure);
                 dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.error("Terrain upload failed",failure);
-            } finally { heldUpload.close(); heldUpload=null; }
+            } finally {
+                if(!deferred && heldUpload!=null) { heldUpload.close(); heldUpload=null; }
+            }
+            if(deferred) break;
         }
         if(!newTiles.isEmpty()) {
             // Trimming can invalidate work that was uploaded earlier in this same batch.
@@ -1246,20 +1031,40 @@ public final class PreviewRenderer {
         }
         lastUploadNanos=System.nanoTime()-start; RenderProfile.INSTANCE.add(UPLOAD,lastUploadNanos);
     }
+    /** Keep the finished CPU result while idle GPU pages retire or the limit changes. */
+    private void deferUpload(TileScheduler active) {
+        if(active.trimToWanted()) {
+            var idle=new ArrayList<GpuTile>();
+            tiles.removeIf(tile -> {
+                if(!active.retained(tile.key)) { idle.add(tile); return true; }
+                return false;
+            });
+            if(!idle.isEmpty()) visibleCacheValid=false;
+            retire(idle);
+        }
+        if(heldUpload!=null && !heldUpload.isCurrent()) {
+            heldUpload.close(); heldUpload=null;
+        }
+        uploadBlockedBytes=gpuMemory.used();
+        uploadBlockedLimit=gpuMemory.limit();
+        uploadRetryAt=System.nanoTime()+250_000_000L;
+        status="Waiting for GPU memory; completed tile retained";
+    }
+
     public Metrics metrics() {
         var active=streaming;
         return new Metrics(radiusChunks,active==null?0:active.wanted().size(),active==null?0:active.residentCount(),
             drawnTiles,gpuMemory.used(),active==null?0:active.pendingBytes(),active==null?0:active.oldestMissingNanos(),
             active==null?0:active.failures(),resourceLimit,lastUploadNanos,gpuMemory.peak(),active==null?0:active.pendingPeak(),prefetchReady(),vanillaCoverage.readyColumns());
     }
-    public HiZCounters.Snapshot hiZCounters(){return hiZ.counters.snapshot();}
+    public HiZ.Counters.Snapshot hiZCounters(){return hiZ.counters.snapshot();}
     public HudMetrics hudMetrics() {
         var active=streaming;
         long ramTriangles=active==null?0:active.queuedTriangles();
         if(heldUpload!=null && heldUpload.isCurrent()) ramTriangles+=heldUpload.mesh().triangleCount();
-        var waiting=pending.get(); if(waiting!=null && waiting.epoch==epoch) for(var mesh:waiting.meshes) ramTriangles+=mesh.triangleCount();
         return new HudMetrics(hudResidentTiles,drawnTiles,ramTriangles,residentTriangles,drawnTriangles,residentSamples,displayedSamples,renderedSamples);
     }
+    public LodTimingStats.TypeSummary[] representationTimingSnapshot() { return residentTypeTimings; }
     public LodTimingStats.Summary[] lodTimingSnapshot() {
         return residentLodTimings.clone();
     }
@@ -1298,41 +1103,40 @@ public final class PreviewRenderer {
         releaseHiZ();reset(); FarAwayView.distanceBlocks=0; retire();
         retireCoverage(coverageBuffer); retireCoverage(emptyCoverageBuffer);
         coverageBuffer=null; emptyCoverageBuffer=null;
-        if(previewLines!=null) { previewLines.close(); previewLines=null; }
-        if(previewLineLease!=null){previewLineLease.close();previewLineLease=null;}
-        previewLineCount=0;uploadedPreviewSquares=uploadedPreviewEdges=null;
         if(planeVertices!=null) { planeVertices.close(); planeVertices=null; }
-        if(frustumLines!=null) { frustumLines.close(); frustumLines=null; }
-        if(frustumArrow!=null) { frustumArrow.close(); frustumArrow=null; } uploadedFrustum=null;
         retirePlaneBuffer(); submitPlaneRetirements();
     }
-    private record Pending(long epoch,List<TileMesh> meshes) {}
 
-    private static final class GpuTile implements AutoCloseable {
+    private static final class GpuTile implements AutoCloseable,DebugOverlayRenderer.FrustumTile {
         double occluderDistance;
         final TileKey key;
-        final dev.faraway.k7q4m9.mesh.VoxelSurface voxelSurface;
-        final dev.faraway.k7q4m9.mesh.MeshPerimeter perimeter;
+        final dev.faraway.k7q4m9.lod.mesh.TileMesh.VoxelSurface voxelSurface;
+        final dev.faraway.k7q4m9.lod.mesh.TileMesh.MeshPerimeter perimeter;
         AABB bounds;
         final int indexCount, waterCount,terrainCount,indexStride,quadCount;
         final boolean grid;
         final long bytes;
         final long generationNanos;
+        final dev.faraway.k7q4m9.lod.tiles.TileRepresentationSelector.Type representation;
         final ByteBudget.Reservation memory;
         GpuBuffer vertices,indices,water;
         PlaneAtlas.Slot plane;
         GeometryArena.Slot sharedTerrain,sharedWater,sharedQuads;
+        @Override public TileKey key() { return key; }
+        @Override public AABB bounds() { return bounds; }
+        @Override public TileMesh.MeshPerimeter perimeter() { return perimeter; }
         long triangles() { return plane!=null?2:(indexCount>0?indexCount:terrainCount)/3L+waterCount/3L+quadCount*2L; }
         GpuTile(TileMesh mesh,ByteBudget.Reservation memory,long generationNanos,ByteBudget budget,GeometryArena arena) {
             this.memory=memory;
             this.generationNanos=generationNanos;
+            representation=mesh.representation();
             quadCount=mesh.quadCount();terrainCount=mesh.vertexCount(); grid=mesh.vertexStride()==8; indexStride=mesh.indexStride();
             key = mesh.key(); voxelSurface=mesh.voxelSurface(); perimeter=mesh.perimeter(); bytes=mesh.bytes(); indexCount=mesh.indexCount(); waterCount=mesh.waterVertexCount();
             bounds=new AABB(key.originX(),mesh.minY(),key.originZ(),key.originX()+key.blocks(),mesh.maxY()+1,key.originZ()+key.blocks());
             try {
-                if(mesh.farPlane()!=null) {
+                if(mesh.plane()!=null) {
                     long start=System.nanoTime();
-                    try { plane=PlaneAtlas.upload(mesh.farPlane(),budget); }
+                    try { plane=PlaneAtlas.upload(mesh.plane(),budget); }
                     finally { RenderProfile.INSTANCE.add(UPLOAD_TEXTURE,System.nanoTime()-start); }
                 }
                 long geometryStart=System.nanoTime();
@@ -1370,5 +1174,25 @@ public final class PreviewRenderer {
             if(water!=null) water.close();
             memory.close();
         }
+    }
+
+    /** Requested native-renderer range; no shader compatibility is implied. */
+    public static final class FarAwayView {
+        private FarAwayView() {}
+        public static volatile int distanceBlocks;
+    }
+
+    /** The engine retains the last Transform for equality checks; caller-owned mutable values must not escape. */
+    public static final class UniformTransforms {
+        private UniformTransforms() {}
+        public static DynamicGpuData.Transform snapshot(Matrix4f model,Vector4f color,Vector3f offset,Matrix4f texture) {
+            return new DynamicGpuData.Transform(new Matrix4f(model),new Vector4f(color),new Vector3f(offset),new Matrix4f(texture));
+        }
+    }
+
+    public static final class LodColors {
+        private static final int[] RGB={0x0000FF,0x00FFCC,0x00FF00,0xFFFF00,0xFF8000,0xFF0000,0x0000FF,0x00FFCC,0x00FF00,0xFFFF00,0xFF8000,0xFF0000,0x0000FF,0x00FFCC,0x00FF00,0xFFFF00,0xFF8000,0xFF0000,0x0000FF};
+        private LodColors() {}
+        public static int forSpacing(int spacing) { return RGB[Integer.numberOfTrailingZeros(spacing)]; }
     }
 }

@@ -9,6 +9,10 @@ repositories { mavenCentral() }
 
 dependencies {
     minecraft 'com.mojang:minecraft:26.3'
+    implementation 'org.xerial:sqlite-jdbc:3.53.1.0'
+    include 'org.xerial:sqlite-jdbc:3.53.1.0'
+    implementation 'com.github.luben:zstd-jni:1.5.7-7'
+    include 'com.github.luben:zstd-jni:1.5.7-7'
     implementation 'net.fabricmc:fabric-loader:0.20.1'
     implementation 'net.fabricmc.fabric-api:fabric-api:0.165.2+26.3'
 }
@@ -22,14 +26,11 @@ loom {
     runs {
         client {
             programArgs '--width', '1920', '--height', '1080'
-            if (project.hasProperty('farawayBenchmarkProbe')) vmArg '-Dfaraway.benchmarkProbe=true'
             if (project.hasProperty('farawayWorldGrid')) vmArg '-Dfaraway.worldGrid=true'
             if (project.hasProperty('farawayReferenceProfile')) vmArg '-Dfaraway.referenceProfile=true'
             if (project.hasProperty('farawayBatchProbe')) vmArg '-Dfaraway.batchProbe=true'
             if (project.hasProperty('farawayUncapped')) vmArg '-Dfaraway.uncapped=true'
-            if (project.hasProperty('farawaySmoke')) vmArg '-Dfaraway.smoke=true'
             if (project.hasProperty('farawayStreamingSmoke')) {
-                vmArg '-Dfaraway.smoke=true'
                 vmArg '-Dfaraway.streamingSmoke=true'
             }
             if (project.hasProperty('farawayWorld')) {
@@ -73,22 +74,22 @@ tasks.named('jar') {
 tasks.register('verifyCore', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
-    mainClass = 'dev.faraway.k7q4m9.diagnostics.FrameRecorderCheck'
+    mainClass = 'dev.faraway.k7q4m9.diagnostics.CoreCheck'
 }
 tasks.register('verifyStructureMeshes', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
-    mainClass = 'dev.faraway.k7q4m9.mesh.StructureMeshCheck'
+    mainClass = 'dev.faraway.k7q4m9.lod.mesh.StructureMeshCheck'
 }
 tasks.register('verifyVegetation', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
-    mainClass = 'dev.faraway.k7q4m9.mesh.VegetationCheck'
+    mainClass = 'dev.faraway.k7q4m9.lod.mesh.VegetationCheck'
 }
 tasks.register('verifyGpuSurface', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
-    mainClass = 'dev.faraway.k7q4m9.worldgen.GpuSurfaceCheck'
+    mainClass = 'dev.faraway.k7q4m9.world.GpuSurfaceCheck'
 }
 
 // Core acceptance checks are plain Java, executed above rather than discovered by JUnit.
@@ -104,4 +105,9 @@ tasks.register('verifyHiZ', JavaExec) {
     dependsOn testClasses
     classpath = sourceSets.test.runtimeClasspath
     mainClass = 'dev.faraway.k7q4m9.render.HiZGpuCheck'
+}
+tasks.register('verifyDiskCache', JavaExec) {
+    dependsOn testClasses
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'dev.faraway.k7q4m9.lod.cache.DiskCacheCheck'
 }

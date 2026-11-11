@@ -2,8 +2,8 @@ package dev.faraway.k7q4m9.render;
 
 import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.textures.*;
-import dev.faraway.k7q4m9.streaming.ByteBudget;
-import dev.faraway.k7q4m9.terrain.FarPlaneTile;
+import dev.faraway.k7q4m9.lod.ByteBudget;
+import dev.faraway.k7q4m9.lod.tiles.PlaneTile;
 import java.util.*;
 import org.lwjgl.system.MemoryUtil;
 
@@ -31,7 +31,7 @@ final class PlaneAtlas {
             catch(RuntimeException e) { if(allocated!=null) allocated.close(); memory.close(); throw e; }
         }
     }
-    static Slot upload(FarPlaneTile tile,ByteBudget budget) {
+    static Slot upload(PlaneTile tile,ByteBudget budget) {
         int slotSize=Math.max(32,tile.side());
         var candidates=available.get(slotSize);
         Page page=candidates==null?null:candidates.iterator().next();

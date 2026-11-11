@@ -1,0 +1,284 @@
+package dev.faraway.k7q4m9.lod.mesh;
+
+
+import java.io.ByteArrayOutputStream;
+import java.nio.*;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntBinaryOperator;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.EmptyBlockGetter;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.phys.AABB;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
+import dev.faraway.k7q4m9.world.*;
+import java.util.*;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.HashSet;
+
+/** Block shapes preserve stairs, slabs and fence silhouettes instead of drawing structure boxes. */
+public final class DecorationMeshBuilder {
+    public static boolean skipUnsupportedDecoration(BlockState state) {
+        var block=state.getBlock();
+        return block instanceof net.minecraft.world.level.block.WebBlock
+            || block instanceof net.minecraft.world.level.block.AbstractChestBlock<?>
+            || block instanceof net.minecraft.world.level.block.CropBlock
+            || block instanceof net.minecraft.world.level.block.StemBlock
+            || block instanceof net.minecraft.world.level.block.AttachedStemBlock
+            || block instanceof net.minecraft.world.level.block.FlowerBlock
+            || block instanceof net.minecraft.world.level.block.FlowerBedBlock
+            || block instanceof net.minecraft.world.level.block.CactusFlowerBlock
+            || block instanceof net.minecraft.world.level.block.TallGrassBlock
+            || block instanceof net.minecraft.world.level.block.DryVegetationBlock
+            || block instanceof net.minecraft.world.level.block.BushBlock
+            || block instanceof net.minecraft.world.level.block.DoublePlantBlock;
+    }
+    private static final int[][] D={{-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1}};
+    private static final int[][][] F={{{0,0,1},{0,1,1},{0,0,0},{0,1,0}},{{1,0,0},{1,1,0},{1,0,1},{1,1,1}},
+        {{0,0,0},{1,0,0},{0,0,1},{1,0,1}},{{0,1,1},{1,1,1},{0,1,0},{1,1,0}},
+        {{0,0,0},{0,1,0},{1,0,0},{1,1,0}},{{1,0,1},{1,1,1},{0,0,1},{0,1,1}}};
+    private static final int[] TRI={0,1,2,2,1,3};
+    public TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,BooleanSupplier cancelled) {
+        return buildDetailed(key,blocks,(x,z) -> 0x709050,cancelled);
+    }
+    public TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,BooleanSupplier cancelled) {
+        return buildDetailed(key,blocks,foliageColor,false,cancelled);
+    }
+    public TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled) {
+        var out=new ByteArrayOutputStream(); var v=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
+        var fullFaces=new GreedyFaceMesher(); var leafFaces=new GreedyFaceMesher();
+        int leafStep=Math.min(key.spacing(),4);
+        var leaves=new HashMap<BlockPos,BlockState>();
+        for(var entry:blocks.entrySet()) if(TextureMaterial.isLeaf(entry.getValue())) {
+            var p=entry.getKey();
+            var cell=new BlockPos(Math.floorDiv(p.getX(),leafStep)*leafStep,Math.floorDiv(p.getY(),leafStep)*leafStep,Math.floorDiv(p.getZ(),leafStep)*leafStep);
+            leaves.merge(cell,entry.getValue(),(a,b) -> a.getMapColor(EmptyBlockGetter.INSTANCE,cell).col<=b.getMapColor(EmptyBlockGetter.INSTANCE,cell).col?a:b);
+        }
+        int low=320,high=-64;
+        for(var e:blocks.entrySet()) {
+            if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            var p=e.getKey(); var state=e.getValue();
+            if(TextureMaterial.isLeaf(state) || skipUnsupportedDecoration(state)) continue;
+            low=Math.min(low,p.getY()); high=Math.max(high,p.getY()+1);
+            int color=state.getMapColor(EmptyBlockGetter.INSTANCE,p).col;
+            if(color==0) color=0x709050;
+            if(TextureMaterial.block(state)!=0 && TextureMaterial.block(state)!=7) color=0xffffff;
+            var boxes=fullBlock(state,key.spacing())?java.util.List.of(new AABB(0,0,0,1,1,1)):state.getShape(EmptyBlockGetter.INSTANCE,p).toAabbs();
+            if(boxes.isEmpty()) continue;
+            for(AABB box:boxes) for(int f=0;f<6;f++) {
+                int[] d=D[f]; var neighbor=blocks.get(p.offset(d[0],d[1],d[2]));
+                boolean onEdge=switch(f) {case 0 -> box.minX==0;case 1 -> box.maxX==1;case 2 -> box.minY==0;case 3 -> box.maxY==1;case 4 -> box.minZ==0;default -> box.maxZ==1;};
+                if(onEdge && neighbor!=null) {
+                    boolean occludes=TextureMaterial.isLeaf(neighbor)
+                        ?opaqueLeaves && leafStep==1:neighbor.isSolidRender() || fullBlock(neighbor,key.spacing());
+                    if(occludes) continue;
+                }
+                if(box.minX==0 && box.minY==0 && box.minZ==0 && box.maxX==1 && box.maxY==1 && box.maxZ==1) {
+                    fullFaces.add(p.getX(),p.getY(),p.getZ(),f,TextureMaterial.block(state,f)+1,color);
+                    continue;
+                }
+                float shade=f==3?1:f==2?.5f:f<2?.72f:.86f;
+                for(int corner:TRI) {
+                    var c=F[f][corner]; v.clear();
+                    v.putFloat((float)(p.getX()-key.originX()+(c[0]==0?box.minX:box.maxX)))
+                        .putFloat((float)(p.getY()+(c[1]==0?box.minY:box.maxY)))
+                        .putFloat((float)(p.getZ()-key.originZ()+(c[2]==0?box.minZ:box.maxZ)))
+                        .put((byte)Math.round((color>>16&255)*shade)).put((byte)Math.round((color>>8&255)*shade)).put((byte)Math.round((color&255)*shade)).put((byte)(TextureMaterial.block(state,f)+1));
+                    out.writeBytes(v.array());
+                }
+            }
+        }
+        for(var e:leaves.entrySet()) {
+            if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            var p=e.getKey(); int material=TextureMaterial.block(e.getValue());
+            int color=material==20?0x619961:material==21?0x80a755:material==26 || material==27?0xffffff:foliageColor.applyAsInt(p.getX(),p.getZ());
+            low=Math.min(low,p.getY()); high=Math.max(high,p.getY()+leafStep);
+            for(int f=0;f<6;f++) {
+                int[] d=D[f]; var adjacent=p.offset(d[0]*leafStep,d[1]*leafStep,d[2]*leafStep);
+                if(leaves.containsKey(adjacent)) continue;
+                var solid=leafStep==1?blocks.get(adjacent):null;
+                if(solid!=null && solid.isSolidRender()) continue;
+                leafFaces.add(Math.floorDiv(p.getX(),leafStep),Math.floorDiv(p.getY(),leafStep),Math.floorDiv(p.getZ(),leafStep),f,material+1,color);
+            }
+        }
+        fullFaces.emit(out,1,1,key.originX(),key.originZ(),cancelled);
+        leafFaces.emit(out,leafStep,leafStep,key.originX(),key.originZ(),cancelled);
+        return new TileMesh(key,out.toByteArray(),new byte[0],new byte[0],low<=high?low:0,low<=high?high:0);
+    }
+    private static boolean fullBlock(BlockState state,int spacing) {
+        return spacing>=2 && (state.getBlock() instanceof StairBlock || state.getBlock() instanceof SlabBlock);
+    }
+
+    /** Converts structure blocks into the tile LOD grid before building faces. */
+    public TileMesh buildGrid(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliage,BooleanSupplier cancelled) {
+        int step=key.spacing(),vertical=Math.min(step,4);
+        var cells=new HashMap<BlockPos,Map<BlockState,Integer>>();
+        for(var entry:blocks.entrySet()) {
+            if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            var p=entry.getKey(); var state=entry.getValue();
+            if(skipUnsupportedDecoration(state)) continue;
+            var cell=new BlockPos(Math.floorDiv(p.getX()-key.originX(),step),Math.floorDiv(p.getY(),vertical),Math.floorDiv(p.getZ()-key.originZ(),step));
+            if(cell.getX()<0 || cell.getX()>=key.blocks()/key.spacing() || cell.getZ()<0 || cell.getZ()>=key.blocks()/key.spacing()) continue;
+            cells.computeIfAbsent(cell,unused -> new HashMap<>()).merge(state,1,Integer::sum);
+        }
+        var faces=new GreedyFaceMesher(); int low=Integer.MAX_VALUE,high=Integer.MIN_VALUE;
+        for(var entry:cells.entrySet()) {
+            if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+            var p=entry.getKey();
+            var state=entry.getValue().entrySet().stream().sorted(java.util.Comparator
+                .<Map.Entry<BlockState,Integer>>comparingInt(Map.Entry::getValue).reversed()
+                .thenComparing(e -> e.getKey().toString())).findFirst().orElseThrow().getKey();
+            int material=TextureMaterial.block(state);
+            int color=state.is(net.minecraft.tags.BlockTags.LEAVES)?(material==20?0x619961:material==21?0x80a755:material==26 || material==27?0xffffff:foliage.applyAsInt(key.originX()+p.getX()*step,key.originZ()+p.getZ()*step)):
+                material!=0 && material!=7?0xffffff:state.getMapColor(EmptyBlockGetter.INSTANCE,BlockPos.ZERO).col;
+            if(color==0) color=0x709050;
+            low=Math.min(low,p.getY()*vertical); high=Math.max(high,(p.getY()+1)*vertical);
+            for(int f=0;f<6;f++) { var d=D[f]; if(!cells.containsKey(p.offset(d[0],d[1],d[2]))) faces.add(p.getX(),p.getY(),p.getZ(),f,TextureMaterial.block(state,f)+1,color); }
+        }
+        var out=new ByteArrayOutputStream(); faces.emit(out,step,vertical,0,0,cancelled);
+        return new TileMesh(key,out.toByteArray(),new byte[0],new byte[0],low<=high?low:0,low<=high?high:0);
+    }
+
+    /** Sparse LOD vegetation: shared world-space trees at LOD 1-3, canopy field at LOD 4+. */
+    public static final class ApproxTreeMeshBuilder {
+        private static final int[][] D={{-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1}};
+        private static final int[][][] F={{{0,0,1},{0,1,1},{0,0,0},{0,1,0}},{{1,0,0},{1,1,0},{1,0,1},{1,1,1}},
+            {{0,0,0},{1,0,0},{0,0,1},{1,0,1}},{{0,1,1},{1,1,1},{0,1,0},{1,1,0}},
+            {{0,0,0},{0,1,0},{1,0,0},{1,1,0}},{{1,0,1},{1,1,1},{0,0,1},{0,1,1}}};
+        private static final int[] TRI={0,1,2,2,1,3};
+        public record Stats(int candidates,int surfaceSamples,int voxels,int triangles,long generationNs,long meshNs) {}
+        private Stats stats;
+        public Stats stats() { return stats; }
+        public TileMesh build(TileKey key,WorldDefinition world,SurfaceGridSampler sampler,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled) {
+            return build(key,world.seed(),(x,z) -> {
+                var s=sampler.vegetationSurface(x,z,key.spacing());
+                var p=sampler.vegetationProfile(s.biomeId());
+                int foliage=VegetationField.foliageTint(p,s.foliageColor());
+                return new VegetationField.Surface(s.terrainTopY(),s.water() || !s.terrain(),p,foliage);
+            },cameraX,cameraZ,radius,cancelled);
+        }
+        public TileMesh build(TileKey key,long seed,VegetationField.Source source,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled) {
+            long start=System.nanoTime(); int s=key.spacing(),sy=Math.min(s,4),samples=0,candidates=0,side=key.blocks()/key.spacing();
+            var cells=new HashMap<Long,Integer>();
+            if(s<=8) {
+                // Fixed 8-block anchor grid for every near LOD, with a 24-block crown halo.
+                int minX=Math.floorDiv(key.originX()-24,8),maxX=Math.floorDiv(key.originX()+key.blocks()+24,8);
+                int minZ=Math.floorDiv(key.originZ()-24,8),maxZ=Math.floorDiv(key.originZ()+key.blocks()+24,8);
+                for(int az=minZ;az<=maxZ;az++) for(int ax=minX;ax<=maxX;ax++) {
+                    check(cancelled); long h=VegetationField.hash(seed,ax,az);
+                    int x=ax*8+1+(int)((h>>>8)&7),z=az*8+1+(int)((h>>>16)&7);
+                    if(!inside(x,z,24,cameraX,cameraZ,radius)) continue;
+                    var surface=source.sample(x,z); samples++;
+                    var p=surface.profile(); if(surface.wet() || VegetationField.unit(h)>=VegetationField.density(seed,x,z,p)) continue;
+                    candidates++; int height=VegetationField.height(seed,x,z,p),ground=surface.ground();
+                    int r=Math.min(12,p.radius()+((int)(h>>>24)&1));
+                    int crownBottom=ground+Math.max(2,height/3),top=ground+height;
+                    int color=((TextureMaterial.leafForLog(p.logMaterial())+1)<<24)|surface.foliageColor();
+                    for(int vz=Math.floorDiv(z-r-key.originZ(),s);vz<=Math.floorDiv(z+r-key.originZ(),s);vz++)
+                        for(int vx=Math.floorDiv(x-r-key.originX(),s);vx<=Math.floorDiv(x+r-key.originX(),s);vx++) {
+                            if(vx< -1 || vx>side || vz< -1 || vz>side) continue;
+                            double dx=Math.max(0,Math.abs(key.originX()+(vx+.5)*s-x)-s*.5);
+                            double dz=Math.max(0,Math.abs(key.originZ()+(vz+.5)*s-z)-s*.5);
+                            for(int vy=Math.floorDiv(crownBottom,sy);vy<=Math.floorDiv(top-1,sy);vy++) {
+                                double t=Math.max(0,Math.min(1,((vy+.5)*sy-crownBottom)/(top-crownBottom)));
+                                double shape=p.conifer()?1-t*.85:Math.sqrt(Math.max(.15,1-Math.pow(2*t-1,2)));
+                                if(dx*dx+dz*dz<=r*r*shape*shape) put(cells,vx,vy,vz,color,side);
+                            }
+                        }
+                    if(s<=4) for(int vy=Math.floorDiv(ground,sy);vy<Math.floorDiv(crownBottom,sy);vy++)
+                        put(cells,Math.floorDiv(x-key.originX(),s),vy,Math.floorDiv(z-key.originZ(),s),0x80000000|((p.logMaterial()+1)<<24)|0xffffff,side);
+                }
+            } else {
+                // No tree candidates: directly sample the same low-frequency forest field.
+                for(int z=-1;z<=side;z++) for(int x=-1;x<=side;x++) {
+                    check(cancelled); int wx=key.originX()+x*s,wz=key.originZ()+z*s;
+                    if(!inside(wx,wz,s,cameraX,cameraZ,radius)) continue;
+                    var surface=source.sample(wx,wz); samples++;
+                    var p=surface.profile(); if(surface.wet() || p.density()==0) continue;
+                    double coverage=0;
+                    for(int dz=0;dz<2;dz++) for(int dx=0;dx<2;dx++)
+                        coverage+=VegetationField.density(seed,wx+(dx+.5)*s/2,wz+(dz+.5)*s/2,p)*.25;
+                    if(coverage<.22) continue;
+                    int height=VegetationField.height(seed,wx,wz,p);
+                    int bottom=surface.ground()+Math.max(2,height/3),top=surface.ground()+height;
+                    int color=((TextureMaterial.leafForLog(p.logMaterial())+1)<<24)|surface.foliageColor();
+                    for(int y=Math.floorDiv(bottom,sy);y<=Math.floorDiv(top-1,sy);y++) put(cells,x,y,z,color,side);
+                }
+            }
+            long generated=System.nanoTime(); var out=new ByteArrayOutputStream(); var faces=new GreedyFaceMesher();
+            int low=Integer.MAX_VALUE,high=Integer.MIN_VALUE;
+            long[] keys=cells.keySet().stream().mapToLong(Long::longValue).sorted().toArray();
+            for(long packed:keys) {
+                check(cancelled); int x=(int)(packed&0xfffff)-1,z=(int)((packed>>>20)&0xfffff)-1,y=(int)(packed>>>40)-32768;
+                if(x<0 || x>=side || z<0 || z>=side) continue;
+                low=Math.min(low,y*sy);high=Math.max(high,(y+1)*sy); int color=cells.get(packed);
+                boolean trunk=(color&0x80000000)!=0;
+                int material=(color>>>24)&127;
+                color&=0xffffff;
+                if(trunk) color=0xffffff;
+                for(int f=0;f<6;f++) {
+                    var d=D[f]; if(cells.containsKey(pack(x+d[0],y+d[1],z+d[2]))) continue;
+                    faces.add(x,y,z,f,material,color);
+                }
+            }
+            faces.emit(out,s,sy,0,0,cancelled);
+            stats=new Stats(candidates,samples,cells.size(),out.size()/48,generated-start,System.nanoTime()-generated);
+            return new TileMesh(key,out.toByteArray(),new byte[0],new byte[0],low<=high?low:0,low<=high?high:0);
+        }
+        private static void put(Map<Long,Integer> cells,int x,int y,int z,int color,int side) {
+            if(x>=-1 && x<=side && z>=-1 && z<=side) cells.merge(pack(x,y,z),color,Math::min);
+        }
+        private static long pack(int x,int y,int z) { return ((long)(y+32768)<<40)|((long)(z+1)<<20)|(x+1); }
+        private static void check(BooleanSupplier c) { if(c.getAsBoolean()) throw new java.util.concurrent.CancellationException(); }
+        private static boolean inside(int x,int z,int pad,int cx,int cz,int radius) {
+            double dx=Math.max(0,Math.abs((double)x-cx)-pad),dz=Math.max(0,Math.abs((double)z-cz)-pad);
+            return dx*dx+dz*dz<=(double)radius*radius;
+        }
+
+    }
+
+    /** Merges coplanar, equally shaded voxel faces without changing their material. */
+    private static final class GreedyFaceMesher {
+        private static final int[][][] F={{{0,0,1},{0,1,1},{0,0,0},{0,1,0}},{{1,0,0},{1,1,0},{1,0,1},{1,1,1}},
+            {{0,0,0},{1,0,0},{0,0,1},{1,0,1}},{{0,1,1},{1,1,1},{0,1,0},{1,1,0}},
+            {{0,0,0},{0,1,0},{1,0,0},{1,1,0}},{{1,0,1},{1,1,1},{0,0,1},{0,1,1}}};
+        private static final int[] TRI={0,1,2,2,1,3};
+        private record Group(int face,int plane,int material,int color) {}
+        private final HashMap<Group,HashSet<Long>> groups=new HashMap<>();
+        void add(int x,int y,int z,int face,int material,int color) {
+            int plane=face<2?x:face<4?y:z;
+            int u=face<2?z:x, v=face<2 || face>=4?y:z;
+            groups.computeIfAbsent(new Group(face,plane,material,color),ignored -> new HashSet<>()).add(pack(u,v));
+        }
+        void emit(ByteArrayOutputStream out,int stepX,int stepY,int originX,int originZ,BooleanSupplier cancelled) {
+            var vertex=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
+            for(var entry:groups.entrySet()) {
+                var g=entry.getKey(); var cells=entry.getValue();
+                while(!cells.isEmpty()) {
+                    if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
+                    long first=cells.iterator().next(); int u=(int)(first>>32),v=(int)first,w=1,h=1;
+                    while(cells.contains(pack(u+w,v))) w++;
+                    outer:while(true) { for(int j=0;j<w;j++) if(!cells.contains(pack(u+j,v+h))) break outer; h++; }
+                    for(int j=0;j<h;j++) for(int i=0;i<w;i++) cells.remove(pack(u+i,v+j));
+                    int f=g.face(),x=f<2?g.plane():u,y=f<2 || f>=4?v:g.plane(),z=f<2?u:f>=4?g.plane():v;
+                    int dx=f<2?1:w,dy=f<2 || f>=4?h:1,dz=f<2?w:f>=4?1:h;
+                    float shade=f==3?1:f==2?.5f:f<2?.72f:.86f;
+                    int color=g.color();
+                    for(int corner:TRI) {
+                        var c=F[f][corner]; vertex.clear();
+                        vertex.putFloat((x+c[0]*dx)*(float)stepX-originX).putFloat((y+c[1]*dy)*(float)stepY)
+                            .putFloat((z+c[2]*dz)*(float)stepX-originZ)
+                            .put((byte)Math.round((color>>16&255)*shade)).put((byte)Math.round((color>>8&255)*shade))
+                            .put((byte)Math.round((color&255)*shade)).put((byte)g.material());
+                        out.writeBytes(vertex.array());
+                    }
+                }
+            }
+        }
+        private static long pack(int u,int v) { return ((long)u<<32)|(v&0xffffffffL); }
+    }
+}

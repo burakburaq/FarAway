@@ -1,5 +1,7 @@
 package dev.faraway.k7q4m9.diagnostics;
+
 import static org.lwjgl.opengl.GL33C.*;
+
 /** World-render timings. Pending timer queries are polled without waiting. */
 public final class AdvancedRenderTiming {
     private static final int[] queries=new int[8];
@@ -53,5 +55,38 @@ public final class AdvancedRenderTiming {
         cpuAverage10.clear();gpuAverage10.clear();submissionAverage10.clear();
         cpuAverage.clear();gpuAverage.clear();submissionAverage.clear();
         running=false;gpuNs=-1;lastRead=serial=cpuNs=submissionNs=0;
+    }
+
+    /** Arithmetic mean of samples observed in the configured trailing interval. Render thread only. */
+    static final class RollingTimingWindow {
+        private final long durationNs;
+        public RollingTimingWindow() { this(1_000_000_000L); }
+        public RollingTimingWindow(long durationNs) { if(durationNs<=0)throw new IllegalArgumentException("Invalid window duration");this.durationNs=durationNs; }
+        private long[] times=new long[256],values=new long[256];
+        private int head,size;private long sum;
+        public void add(long now,long value) {
+            expire(now);if(value<0)return;
+            if(size==times.length){var t=new long[size*2];var v=new long[size*2];for(int i=0;i<size;i++){int at=(head+i)%size;t[i]=times[at];v[i]=values[at];}times=t;values=v;head=0;}
+            int at=(head+size)%times.length;times[at]=now;values[at]=value;size++;sum+=value;
+        }
+        private void expire(long now){while(size>0&&now-times[head]>=durationNs){sum-=values[head];head=(head+1)%times.length;size--;}}
+        public double average(long now){expire(now);return size==0?Double.NaN:(double)sum/size;}
+        public void clear(){head=size=0;sum=0;}
+    }
+
+    /** Exact trailing-window total, stored without per-frame allocations. Render thread only. */
+    public static final class DrawCallWindow {
+        private final long durationNs;
+        public DrawCallWindow() { this(1_000_000_000L); }
+        public DrawCallWindow(long durationNs) { if(durationNs<=0)throw new IllegalArgumentException("Invalid window duration");this.durationNs=durationNs; }
+        private long[] times=new long[256],counts=new long[256];
+        private int head,size;private long total;
+        public void add(long now,long calls) {
+            sum(now);if(calls<=0)return;
+            if(size==times.length) {var t=new long[size*2];var c=new long[size*2];for(int i=0;i<size;i++){int at=(head+i)%size;t[i]=times[at];c[i]=counts[at];}times=t;counts=c;head=0;}
+            int at=(head+size)%times.length;times[at]=now;counts[at]=calls;size++;total+=calls;
+        }
+        public long sum(long now) {while(size>0&&now-times[head]>=durationNs){total-=counts[head];head=(head+1)%times.length;size--;}return total;}
+        public void clear(){head=size=0;total=0;}
     }
 }
