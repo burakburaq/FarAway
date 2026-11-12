@@ -91,6 +91,38 @@ public final class TileGenerator implements AutoCloseable {
         return new TerrainResult(mesh,TileRepresentationSelector.Type.HEIGHTMAP,halo);
     }
 
+    public dev.faraway.k7q4m9.lod.cache.TileCacheData captureCacheTile(Request request,LodSettings.GenerationOptions options,
+                                                                     boolean adapted,boolean captureStructures,
+                                                                     dev.faraway.k7q4m9.lod.cache.TileCacheData cached) {
+        var sampler=sampler();
+        sampler.prepare(adapted,options);
+        var samples=cached==null?Columns.sampleSurface(request.key,sampler,request.cancelled):cached.cells();
+        int sea=sampler.seaLevel();
+        int maxY=cached==null?PlaneTile.maxSurfaceY(request.key,sea,samples):cached.maximumY();
+        var type=TileRepresentationSelector.select(request.key,sea,maxY,request.threshold,request.planes,
+            request.heightmaps,request.voxels,false,false);
+        if(type==TileRepresentationSelector.Type.NONE)throw new CancellationException();
+        if(type==TileRepresentationSelector.Type.PLANE) {
+            var plane=cached!=null && cached.plane()!=null?cached.plane():
+                PlaneTile.fromSamples(request.key,sampler,samples,request.generateTrees,request.cancelled);
+            return new dev.faraway.k7q4m9.lod.cache.TileCacheData(sea,maxY,samples,null,plane,null);
+        }
+        SurfaceSample[] halo=null;
+        if(type==TileRepresentationSelector.Type.HEIGHTMAP && !request.stepped) {
+            if(cached!=null && cached.smoothHalo()!=null)halo=cached.smoothHalo();
+            else if(request.voxels && request.key.spacing()<=2 && request.key.blocks()/request.key.spacing()<=64)
+                halo=terrain(request,sampler,samples,maxY,null).smoothHalo;
+            else halo=HeightmapTile.sampleExtraHalo(request.key,sampler,request.cancelled);
+        }
+        Map<BlockPos,BlockState> blocks=captureStructures && cached!=null?cached.structures():null;
+        if(captureStructures && blocks==null) {
+            var structures=new java.util.concurrent.atomic.AtomicReference<Map<BlockPos,BlockState>>();
+            decorations(request,sampler,false,null,structures::set,true);
+            blocks=structures.get();
+        }
+        return new dev.faraway.k7q4m9.lod.cache.TileCacheData(sea,maxY,samples,halo,null,blocks);
+    }
+
     public TileMesh optimize(Request request,TileMesh mesh,boolean packed,TileRepresentationSelector.Type type) {
         boolean grid=type==TileRepresentationSelector.Type.VOXEL || request.stepped;
         if(grid && packed)mesh=mesh.packQuads(request.cancelled);
@@ -99,6 +131,12 @@ public final class TileGenerator implements AutoCloseable {
 
     public TileMesh decorations(Request entry,WorldTerrainSampler terrain,boolean resumable,
                                 Map<BlockPos,BlockState> cachedStructures,Consumer<Map<BlockPos,BlockState>> retainStructures) {
+        return decorations(entry,terrain,resumable,cachedStructures,retainStructures,false);
+    }
+
+    private TileMesh decorations(Request entry,WorldTerrainSampler terrain,boolean resumable,
+                                 Map<BlockPos,BlockState> cachedStructures,Consumer<Map<BlockPos,BlockState>> retainStructures,
+                                 boolean payloadOnly) {
         long decorationStart=System.nanoTime();
         boolean includeStructures=entry.generateStructures && supportsStructures(entry.key);
         boolean exactTrees=entry.generateTrees && entry.key.spacing()==1;
@@ -158,6 +196,7 @@ public final class TileGenerator implements AutoCloseable {
         }
         if(cachedStructures!=null)blocks.putAll(cachedStructures);
         else if(includeStructures && retainStructures!=null)retainStructures.accept(Map.copyOf(blocks));
+        if(payloadOnly)return null;
         if(exactTrees) {
             long vegetationStart=System.nanoTime();
             try(var phase=WorldgenProfiler.scope(Phase.TREES)) {

@@ -110,7 +110,8 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
 
     public static final class Shared {
         private final SurfaceSampleCache sparse=new SurfaceSampleCache();
-        private final int blendMaxLod=LodSettings.get().biomeBlendMaxLod();
+        private final int blendMaxLod;
+        private final BooleanSupplier gpuSampling;
         private final ChunkCache<Surface[]> dense=new ChunkCache<>(Kind.DENSE_SURFACE,256);
         private final ChunkCache<Surface[]> selected=new ChunkCache<>(Kind.SELECTED_SURFACE,256);
         private final Supplier<Boolean> selectedSurfaceSupported;
@@ -121,6 +122,16 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         private final Supplier<List<FeatureSorter.StepFeatureData>> features;
 
         public Shared(WorldDefinition world,BooleanSupplier closed) {
+            this(world,closed,LodSettings.get().biomeBlendMaxLod(),() -> LodSettings.get().gpuSurfaceSampling());
+        }
+
+        public Shared(WorldDefinition world,BooleanSupplier closed,int blendMaxLod,boolean gpuSampling) {
+            this(world,closed,blendMaxLod,() -> gpuSampling);
+        }
+
+        private Shared(WorldDefinition world,BooleanSupplier closed,int blendMaxLod,BooleanSupplier gpuSampling) {
+            this.blendMaxLod=blendMaxLod;
+            this.gpuSampling=gpuSampling;
             selectedSurfaceSupported=com.google.common.base.Suppliers.memoize(world::stockOverworld);
             structureIndex=world.detachedDecorations()?new StructureIndex(world,closed):null;
             containers=world.detachedDecorations()?PalettedContainerFactory.create(world.registries()):null;
@@ -244,7 +255,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             Arrays.fill(result,flat.sample());
             return result;
         }
-        if(spacing>=2 && world.gpuSamplingCompatible() && LodSettings.get().gpuSurfaceSampling()
+        if(spacing>=2 && world.gpuSamplingCompatible() && shared.gpuSampling.getAsBoolean()
             && sampleGpu(result,ox,oz,width,depth,spacing,cancelled)) return result;
 
         boolean batched=spacing>FULL_SURFACE_SPACING && spacing<=16;
