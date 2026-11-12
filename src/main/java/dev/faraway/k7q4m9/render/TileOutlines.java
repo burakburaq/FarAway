@@ -28,6 +28,14 @@ public final class TileOutlines {
             .toList();
     }
 
+    /** Two GPU words containing signed 23-bit chunk coordinates, then 5-bit SOT and LOD levels. */
+    public static long packPreviewTile(Square square) {
+        var key=square.region();
+        long x=(key.originX()>>4)&0x7fffffL,z=(key.originZ()>>4)&0x7fffffL;
+        int sot=Integer.numberOfTrailingZeros(key.sizeSpacing());
+        return x | (z<<23) | ((long)sot<<46) | ((long)square.lod()<<51);
+    }
+
     /** Hide regions fully displayed at their target LOD, independent of tile sizes. */
     public static List<Square> pendingOnly(List<Square> squares, Set<TileKey> displayed) {
         var coveredArea = new HashMap<TileKey, Long>();

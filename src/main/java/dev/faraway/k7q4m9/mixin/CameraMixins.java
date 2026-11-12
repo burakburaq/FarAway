@@ -3,6 +3,7 @@ package dev.faraway.k7q4m9.mixin;
 import com.mojang.blaze3d.systems.RenderSystem;
 import dev.faraway.k7q4m9.client.FarAwayClient.KeyBindings;
 import dev.faraway.k7q4m9.client.Freecam;
+import dev.faraway.k7q4m9.client.CompressionTest;
 import dev.faraway.k7q4m9.render.PreviewRenderer.FarAwayView;
 import net.minecraft.client.Camera;
 import net.minecraft.client.DeltaTracker;
@@ -32,7 +33,11 @@ abstract class CameraMixin {
     @Unique private final Projection farawayProjection=new Projection();
     @Inject(method="update",at=@At(value="INVOKE",target="Lnet/minecraft/client/Camera;prepareCullFrustum(Lorg/joml/Matrix4fc;Lorg/joml/Matrix4f;Lnet/minecraft/world/phys/Vec3;)V"))
     private void farawayFreeCamera(DeltaTracker delta,CallbackInfo ci) {
-        if(dev.faraway.k7q4m9.client.Freecam.active()) {
+        var locked=CompressionTest.camera();
+        if(locked!=null) {
+            setPosition(locked.position());
+            setRotation(locked.yaw(),locked.pitch());
+        } else if(dev.faraway.k7q4m9.client.Freecam.active()) {
             dev.faraway.k7q4m9.client.Freecam.frame();
             setPosition(dev.faraway.k7q4m9.client.Freecam.position());
             setRotation(dev.faraway.k7q4m9.client.Freecam.yaw(),dev.faraway.k7q4m9.client.Freecam.pitch());
@@ -71,7 +76,7 @@ abstract class CameraMixin {
 abstract class FreecamInputMixin extends ClientInput {
     @Inject(method="tick",at=@At("TAIL"))
     private void farawayLockMovement(CallbackInfo ci) {
-        if(Freecam.active()) { keyPresses=Input.EMPTY; moveVector=Vec2.ZERO; }
+        if(Freecam.active() || CompressionTest.camera()!=null) { keyPresses=Input.EMPTY; moveVector=Vec2.ZERO; }
     }
 }
 
@@ -82,7 +87,10 @@ abstract class FreecamMouseMixin {
     @org.spongepowered.asm.mixin.Shadow @org.spongepowered.asm.mixin.Final private net.minecraft.client.Minecraft minecraft;
     @Inject(method="turnPlayer",at=@At("HEAD"),cancellable=true)
     private void farawayLockCamera(double delta,CallbackInfo ci) {
-        if(Freecam.active()) {
+        if(CompressionTest.camera()!=null) {
+            accumulatedDX=accumulatedDY=0;
+            ci.cancel();
+        } else if(Freecam.active()) {
             double s=minecraft.options.sensitivity().get()*0.6+0.2, factor=s*s*s*8;
             Freecam.turn(accumulatedDX*factor*(minecraft.options.invertMouseX().get()?-1:1),accumulatedDY*factor*(minecraft.options.invertMouseY().get()?-1:1));
             ci.cancel();
@@ -90,7 +98,7 @@ abstract class FreecamMouseMixin {
     }
     @Inject(method="onScroll",at=@At("HEAD"),cancellable=true)
     private void farawayScroll(long handle,double x,double y,CallbackInfo ci) {
-        if(Freecam.active() && minecraft.gui.screen()==null && handle==minecraft.getWindow().handle()) {
+        if(CompressionTest.camera()==null && Freecam.active() && minecraft.gui.screen()==null && handle==minecraft.getWindow().handle()) {
             Freecam.scroll(y); ci.cancel();
         }
     }

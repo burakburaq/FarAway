@@ -4,6 +4,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.*;
+import dev.faraway.k7q4m9.client.Freecam;
 import dev.faraway.k7q4m9.client.LodSettings;
 import dev.faraway.k7q4m9.diagnostics.RenderProfile.GpuPassProfile;
 import dev.faraway.k7q4m9.diagnostics.LodTimingStats;
@@ -257,6 +258,29 @@ public final class PreviewRenderer {
         var active=streaming;
         return active==null?null:active.workingSet();
     }
+    public TileScheduler.CompressionScene compressionScene() {
+        var active=streaming;
+        var client=Minecraft.getInstance();
+        if(active==null || client.level==null)return null;
+        var view=Freecam.selectionView();
+        if(view==null)return null;
+        var boundsByKey=new java.util.HashMap<TileKey,AABB>();
+        for(var tile:tiles)boundsByKey.put(tile.key,tile.bounds);
+        int minY=client.level.getMinY(),maxY=client.level.getMaxY()+1;
+        return active.compressionScene(key -> {
+            var bounds=boundsByKey.get(key);
+            return inSelectionView(bounds==null?tileBounds(key,minY,maxY):bounds,view);
+        });
+    }
+    private static AABB tileBounds(TileKey key,int minY,int maxY) {
+        int x=key.originX(),z=key.originZ(),size=key.blocks();
+        return new AABB(x,minY,z,x+size,maxY,z+size);
+    }
+    private static boolean inSelectionView(AABB bounds,Freecam.SelectionView view) {
+        var position=view.position();
+        return !TileVisibility.entirelyBehind(bounds,position.x,position.y,position.z,view.rotation())
+            && TileVisibility.intersectsScreen(bounds,position.x,position.y,position.z,view.clip());
+    }
     public boolean prefetchReady() { var active=streaming; return active!=null && active.prefetchReady(); }
     private void tick(Minecraft client) {
         submitPlaneRetirements();
@@ -264,6 +288,7 @@ public final class PreviewRenderer {
         gpuMemory.setLimit(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveVramGiB()));
         var active=streaming;
         if(active==null || client.level==null || client.player==null) {updateGenPreview(client,null);FarAwayView.distanceBlocks=settings.genPreview()&&client.level!=null?90_000_000:0;return;}
+        if(dev.faraway.k7q4m9.client.CompressionTest.camera()!=null)return;
         radiusChunks=dev.faraway.k7q4m9.client.LodSettings.get().renderDistance();
         var camera=dev.faraway.k7q4m9.client.Freecam.planPosition(client.gameRenderer.mainCamera().blockPosition());
         active.setProjection(LodSettings.get().screenSpaceLod()?dev.faraway.k7q4m9.client.Freecam.lodProjection():null);
@@ -271,8 +296,11 @@ public final class PreviewRenderer {
         long tickStart=System.nanoTime();
         // The coordinator can change drawable transition coverage on every tick.
         visibleCacheValid=false;
+        var generationView=settings.generation().priority()==LodSettings.GenerationPriority.VIEW_FIRST?Freecam.selectionView():null;
+        int minY=client.level.getMinY(),maxY=client.level.getMaxY()+1;
         try { active.update(camera.getX(),camera.getY(),camera.getZ(),radiusChunks,4096,client.getFps(),
-            dev.faraway.k7q4m9.client.Freecam.planHeight(client.getWindow().getHeight()),dev.faraway.k7q4m9.client.Freecam.planFov(client.gameRenderer.mainCamera().getFov()),dev.faraway.k7q4m9.client.LodSettings.get().samplePixels()); }
+            Freecam.planHeight(client.getWindow().getHeight()),Freecam.planFov(client.gameRenderer.mainCamera().getFov()),settings.samplePixels(),
+            generationView==null?null:key -> inSelectionView(tileBounds(key,minY,maxY),generationView)); }
         catch(IllegalArgumentException limit) { resourceLimit=true; status=limit.getMessage(); }
         long planElapsed=System.nanoTime()-tickStart;
         updateGenPreview(client,active);

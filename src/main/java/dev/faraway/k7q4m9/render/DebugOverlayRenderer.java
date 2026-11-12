@@ -2,12 +2,16 @@ package dev.faraway.k7q4m9.render;
 
 import com.mojang.blaze3d.pipeline.RenderTarget;
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.RenderPass;
+import com.mojang.renderpearl.api.pipeline.BindGroupLayout;
 import com.mojang.renderpearl.api.pipeline.CompareOp;
 import com.mojang.renderpearl.api.pipeline.DepthStencilState;
 import com.mojang.renderpearl.api.pipeline.PrimitiveTopology;
 import com.mojang.renderpearl.api.pipeline.RenderPipeline;
+import com.mojang.renderpearl.api.pipeline.UniformType;
+import com.mojang.renderpearl.api.vertex.VertexFormat;
 import dev.faraway.k7q4m9.client.Freecam;
 import dev.faraway.k7q4m9.client.LodSettings;
 import dev.faraway.k7q4m9.diagnostics.RenderProfile;
@@ -29,6 +33,7 @@ import org.joml.Matrix4f;
 import org.joml.Vector3f;
 import org.joml.Vector4f;
 import org.lwjgl.system.MemoryUtil;
+import org.lwjgl.system.MemoryStack;
 
 import static dev.faraway.k7q4m9.render.PreviewRenderer.profiledTransform;
 
@@ -44,6 +49,15 @@ final class DebugOverlayRenderer {
         .withLocation(Identifier.parse("faraway:pipeline/frustum_edges_overlay"))
         .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
         .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
+        .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
+        .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS,false)).build());
+    private static final RenderPipeline PLANNED_LODS=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+        .withLocation(Identifier.parse("faraway:pipeline/planned_lods"))
+        .withVertexShader(Identifier.parse("faraway:core/planned_lods"))
+        .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
+        .withBindGroupLayout(BindGroupLayout.builder().withUniform("FarAwayLodColors",UniformType.UNIFORM_BUFFER).build())
+        .withVertexBinding(0,VertexFormat.builder(1).addAttribute("PackedLow",GpuFormat.R32_UINT)
+            .addAttribute("PackedHigh",GpuFormat.R32_UINT).build())
         .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
         .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS,false)).build());
     private static final RenderPipeline FRUSTUM_ARROW=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
@@ -64,9 +78,13 @@ final class DebugOverlayRenderer {
     private double frustumEdgeOriginX,frustumEdgeOriginZ;
     private GpuBuffer previewLines;
     private ByteBudget.Reservation previewLineLease;
+    private GpuBuffer previewTiles,previewPalette;
+    private ByteBudget.Reservation previewTileLease;
     private List<TileOutlines.Square> uploadedPreviewSquares;
     private List<TileOutlines.Edge> uploadedPreviewEdges;
-    private int uploadedPreviewMode=-1,uploadedPreviewMin=-1,uploadedPreviewMax=-1,previewLineCount;
+    private int uploadedPreviewMode=-1,previewLineCount;
+    private int uploadedPreviewMin=-1,uploadedPreviewMax=-1,previewTileCount;
+    private int previewChunkX,previewChunkZ,previewSeaLevel;
     private double previewAnchorX,previewAnchorZ;
     private GpuBuffer frustumLines,frustumArrow;
     private int frustumLineVertices,frustumFrameVertices;
@@ -87,7 +105,7 @@ final class DebugOverlayRenderer {
     private volatile PlannedOutlines plannedOutlines=PlannedOutlines.EMPTY;
     private Plan acceptedPlan;
     private Set<TileKey> displayedTiles=Set.of();
-    private boolean showPlannedLods,uploadedPlannedLods;
+    private boolean showPlannedLods;
     private int outlineMode=-1,minLod=-1,maxLod=-1;
 
     DebugOverlayRenderer(ByteBudget gpuMemory) {
@@ -105,7 +123,8 @@ final class DebugOverlayRenderer {
             && mode==outlineMode && min==minLod && max==maxLod) return;
         var planned=TileOutlines.squares(plan.leaves());
         var squares=!show?List.<TileOutlines.Square>of():displayed.isEmpty()?planned:TileOutlines.pendingOnly(planned,displayed);
-        var edges=mode>=2?TileOutlines.build(planned,min,max):List.<TileOutlines.Edge>of();
+        var edges=plan==acceptedPlan && mode==outlineMode && min==minLod && max==maxLod
+            ?plannedOutlines.edges():mode>=2?TileOutlines.build(planned,min,max):List.<TileOutlines.Edge>of();
         plannedOutlines=new PlannedOutlines(squares,edges,x,z,seaLevel);
         acceptedPlan=plan;
         displayedTiles=displayed;
@@ -122,7 +141,9 @@ final class DebugOverlayRenderer {
     }
 
     void prepareFrame(LodSettings.Values settings) {
-        preparePreviewLines(settings);
+        var plan=plannedOutlines;
+        preparePreviewTiles(plan,settings);
+        preparePreviewLines(plan,settings.previewMode());
         prepareFreecamFrustum();
     }
 
@@ -192,12 +213,10 @@ final class DebugOverlayRenderer {
         clearPlan();
         releaseFrustumEdges();
         releaseFreecamFrustum();
-        retire(previewLines,previewLineLease);
-        previewLines=null;
-        previewLineLease=null;
-        previewLineCount=0;
-        uploadedPreviewSquares=null;
-        uploadedPreviewEdges=null;
+        releasePreviewLines();
+        releasePreviewTiles();
+        retire(previewPalette,null);
+        previewPalette=null;
     }
 
     /** Build outside a render pass, so buffer retirement can safely insert an engine fence. */
@@ -249,39 +268,71 @@ final class DebugOverlayRenderer {
     }
     private void releaseFrustumEdges(){releaseFrustumEdgeBuffer();uploadedFrustumEdges=List.of();frustumEdgeSelection.clear();frustumEdgeVisibleKeys=List.of();frustumEdgeVisibleScratch.clear();frustumEdgeNeighbours=null;}
 
-    private void preparePreviewLines(LodSettings.Values settings) {
-        if(!settings.genPreview()) { previewLineCount=0; return; }
-        var plan=plannedOutlines;var squares=plan.squares();var edges=plan.edges();int mode=settings.previewMode();
-        if(previewLines!=null && uploadedPreviewMode==mode && uploadedPreviewMin==settings.minLodVisible() && uploadedPreviewMax==settings.maxLodVisible()
-            && uploadedPlannedLods==settings.showPlannedLods() && uploadedPreviewSquares==squares && uploadedPreviewEdges==edges)return;
-        int count=(settings.showPlannedLods()?squares.size()*8:0)+edges.size()*2;
-        if(count==0){previewLineCount=0;return;}
+    private void preparePreviewTiles(PlannedOutlines plan,LodSettings.Values settings) {
+        var squares=plan.squares();
+        if(!settings.showPlannedLods() || squares.isEmpty()) {releasePreviewTiles();return;}
+        int min=settings.minLodVisible(),max=settings.maxLodVisible();
+        if(previewTiles!=null && uploadedPreviewSquares==squares && uploadedPreviewMin==min && uploadedPreviewMax==max)return;
+        int count=0;
+        for(var square:squares)if(square.lod()>=min && square.lod()<=max)count++;
+        if(count==0) {releasePreviewTiles();return;}
+        int bytes=Math.multiplyExact(count,2*Integer.BYTES);
+        var lease=gpuMemory.tryReserve(bytes);
+        if(lease==null) {releasePreviewTiles();return;}
+        var data=MemoryUtil.memAlloc(bytes).order(java.nio.ByteOrder.nativeOrder());
+        GpuBuffer replacement;
+        try {
+            if(previewPalette==null)try(var stack=MemoryStack.stackPush()) {
+                var colors=stack.malloc(20*Integer.BYTES);
+                for(int lod=0;lod<19;lod++)colors.putInt(LodColors.forSpacing(1<<lod));
+                colors.putInt(0).flip();
+                previewPalette=RenderSystem.getDevice().createBuffer(()->"FarAway LOD preview colors",GpuBuffer.USAGE_UNIFORM,colors);
+            }
+            for(var square:squares) {
+                if(square.lod()<min || square.lod()>max)continue;
+                long packed=TileOutlines.packPreviewTile(square);
+                data.putInt((int)packed).putInt((int)(packed>>>32));
+            }
+            data.flip();
+            replacement=RenderSystem.getDevice().createBuffer(()->"FarAway planned LOD tiles",GpuBuffer.USAGE_VERTEX,data);
+        } catch(RuntimeException e){lease.close();throw e;} finally{MemoryUtil.memFree(data);}
+        releasePreviewTiles();
+        previewTiles=replacement;previewTileLease=lease;previewTileCount=count;
+        uploadedPreviewSquares=squares;uploadedPreviewMin=min;uploadedPreviewMax=max;
+        previewChunkX=plan.x()>>4;previewChunkZ=plan.z()>>4;previewSeaLevel=plan.seaLevel();
+    }
+
+    private void releasePreviewTiles() {
+        retire(previewTiles,previewTileLease);
+        previewTiles=null;previewTileLease=null;previewTileCount=0;uploadedPreviewSquares=null;
+    }
+
+    private void preparePreviewLines(PlannedOutlines plan,int mode) {
+        var edges=plan.edges();
+        if(mode<2 || edges.isEmpty()) {releasePreviewLines();return;}
+        if(previewLines!=null && uploadedPreviewMode==mode && uploadedPreviewEdges==edges)return;
+        int count=edges.size()*2;
         int bytes=Math.multiplyExact(count,16);var lease=gpuMemory.tryReserve(bytes);if(lease==null)return;
         double anchorX=plan.x(),anchorZ=plan.z();int seaLevel=plan.seaLevel();
         var data=MemoryUtil.memAlloc(bytes).order(java.nio.ByteOrder.nativeOrder());
         GpuBuffer replacement;
         try {
-            if(settings.showPlannedLods())for(var square:squares) {
-                if(square.lod()<settings.minLodVisible() || square.lod()>settings.maxLodVisible())continue;
-                var key=square.region();double inset=key.blocks()*.02;
-                double x=key.originX()+inset-anchorX,z=key.originZ()+inset-anchorZ,size=key.blocks()*.96;int color=LodColors.forSpacing(1<<square.lod());
-                previewPoint(data,x,seaLevel,z,color);previewPoint(data,x+size,seaLevel,z,color);
-                previewPoint(data,x+size,seaLevel,z,color);previewPoint(data,x+size,seaLevel,z+size,color);
-                previewPoint(data,x+size,seaLevel,z+size,color);previewPoint(data,x,seaLevel,z+size,color);
-                previewPoint(data,x,seaLevel,z+size,color);previewPoint(data,x,seaLevel,z,color);
-            }
-            if(mode>=2)for(var edge:edges) {
+            for(var edge:edges) {
                 if(mode==2 && !edge.outer())continue;
                 int y=edge.outer()?0:seaLevel,color=edge.outer()?0xff0000:0xff008c;
                 previewPoint(data,edge.x1()-anchorX,y,edge.z1()-anchorZ,color);previewPoint(data,edge.x2()-anchorX,y,edge.z2()-anchorZ,color);
             }
             data.flip();count=data.remaining()/16;
-            if(count==0){lease.close();previewLineCount=0;return;}
+            if(count==0){lease.close();releasePreviewLines();return;}
             replacement=RenderSystem.getDevice().createBuffer(()->"FarAway batched preview",GpuBuffer.USAGE_VERTEX,data);
         } catch(RuntimeException e){lease.close();throw e;} finally{MemoryUtil.memFree(data);}
-        retire(previewLines,previewLineLease);
+        releasePreviewLines();
         previewLines=replacement;previewLineLease=lease;previewLineCount=count;previewAnchorX=anchorX;previewAnchorZ=anchorZ;
-        uploadedPreviewSquares=squares;uploadedPreviewEdges=edges;uploadedPreviewMode=mode;uploadedPlannedLods=settings.showPlannedLods();uploadedPreviewMin=settings.minLodVisible();uploadedPreviewMax=settings.maxLodVisible();
+        uploadedPreviewEdges=edges;uploadedPreviewMode=mode;
+    }
+    private void releasePreviewLines() {
+        retire(previewLines,previewLineLease);
+        previewLines=null;previewLineLease=null;previewLineCount=0;uploadedPreviewEdges=null;
     }
     private static void previewPoint(ByteBuffer data,double x,double y,double z,int color) {
         data.putFloat((float)x).putFloat((float)y).putFloat((float)z).put((byte)(color>>16)).put((byte)(color>>8)).put((byte)color).put((byte)255);
@@ -289,12 +340,23 @@ final class DebugOverlayRenderer {
 
     /** Executed after the complete world render, including transparency and Hi-Z paint. */
     void renderOverlay(RenderTarget target,CameraRenderState camera) {
-        boolean plannedOutlines=LodSettings.get().genPreview() && previewLines!=null && previewLineCount>0;
+        var settings=LodSettings.get();
+        boolean plannedTiles=settings.showPlannedLods() && previewTiles!=null && previewTileCount>0;
+        boolean plannedEdges=settings.previewMode()>=2 && previewLines!=null && previewLineCount>0;
         boolean debugFrustum=uploadedFrustum!=null && uploadedFrustum==Freecam.frustum();
-        if(!plannedOutlines && !debugFrustum)return;
+        if(!plannedTiles && !plannedEdges && !debugFrustum)return;
         var encoder=RenderSystem.getDevice().createCommandEncoder();
         try(var pass=encoder.createRenderPass(()->"FarAway outline overlay",target.getColorTextureView(),java.util.Optional.empty(),target.getDepthTextureView(),java.util.OptionalDouble.empty())) {
-            if(plannedOutlines) {
+            if(plannedTiles) {
+                pass.setPipeline(RenderSystem.getCompiledPipeline(PLANNED_LODS));RenderSystem.bindDefaultUniforms(pass);
+                var transform=new Matrix4f(camera.viewRotationMatrix).translate((float)(16.0*previewChunkX-camera.pos.x),
+                    (float)(previewSeaLevel-camera.pos.y),(float)(16.0*previewChunkZ-camera.pos.z));
+                var anchor=new Matrix4f().setColumn(0,new Vector4f(previewChunkX,previewChunkZ,0,0));
+                pass.setUniform("DynamicTransforms",profiledTransform(transform,new Vector4f(1),new Vector3f(),anchor));
+                pass.setUniform("FarAwayLodColors",previewPalette);
+                pass.setVertexBuffer(0,previewTiles.slice());pass.draw(4,previewTileCount,0,0);
+            }
+            if(plannedEdges) {
                 pass.setPipeline(RenderSystem.getCompiledPipeline(FRUSTUM_EDGES_OVERLAY));RenderSystem.bindDefaultUniforms(pass);
                 var transform=new Matrix4f(camera.viewRotationMatrix).translate((float)(previewAnchorX-camera.pos.x),(float)-camera.pos.y,(float)(previewAnchorZ-camera.pos.z));
                 pass.setUniform("DynamicTransforms",profiledTransform(transform,new Vector4f(1,1,1,1),new Vector3f(),new Matrix4f()));

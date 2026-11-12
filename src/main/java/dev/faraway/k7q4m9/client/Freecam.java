@@ -25,7 +25,9 @@ public final class Freecam {
     public static void disable() { active=false; debugCam=false; motion=null; anchorView=null; anchorProjection=null; frustum=null; frustumGeometry=null; }
     public static boolean toggle() { return toggleMode(true); }
     public static boolean toggleFreecam() { return toggleMode(false); }
+    static void resetFrameClock() { lastFrame=System.nanoTime(); }
     private static boolean toggleMode(boolean debug) {
+        if(CompressionTest.camera()!=null)return active;
         if(active && debugCam==debug) { disable(); return false; }
         var mc=Minecraft.getInstance();
         if(mc.player==null || mc.level==null) return false;
@@ -51,6 +53,13 @@ public final class Freecam {
     public static BlockPos planPosition(BlockPos fallback) { return active?BlockPos.containing(debugCam?anchor:position):fallback; }
     public static float planFov(float fallback) { return debugCamActive()?anchorFov:fallback; }
     public static int planHeight(int fallback) { return debugCamActive()?anchorHeight:fallback; }
+    public record SelectionView(Vec3 position,Matrix4f rotation,Matrix4f clip) {}
+    public static SelectionView selectionView() {
+        if(liveProjection==null)return null;
+        var camera=Minecraft.getInstance().gameRenderer.mainCamera();
+        var rotation=debugCamActive()?new Matrix4f(viewOr(liveView)):new Matrix4f().rotation(camera.rotation()).invert();
+        return new SelectionView(anchorOr(camera.position()),rotation,new Matrix4f(projectionOr(liveProjection)).mul(rotation));
+    }
     public static dev.faraway.k7q4m9.lod.planning.methods.ScreenSpaceLod lodProjection() {
         var mc=Minecraft.getInstance();var camera=mc.gameRenderer.mainCamera();
         if(mc.level==null || liveProjection==null)return null;

@@ -6,6 +6,7 @@ import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.*;
 import com.mojang.renderpearl.backend.opengl.*;
 import dev.faraway.k7q4m9.lod.ByteBudget;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.world.phys.*;
 import org.joml.Matrix4f;
@@ -56,14 +57,79 @@ public final class HiZGpuCheck {
             public CachedIncludeSource getInclude(net.minecraft.resources.Identifier id) {return includes.computeIfAbsent(id,k->CachedIncludeSource.create(k,read("assets/"+k.getNamespace()+"/shaders/include/"+k.getPath())));}
             public void close(){includes.values().forEach(CachedIncludeSource::close);}
         }) {
-            for(String name:new String[]{"QUADS","QUADS_NO_CULL","QUADS_WIRE","QUADS_WIRE_NO_CULL","QUADS_PAINT","QUADS_PAINT_NO_CULL","VANILLA_SEAM","VANILLA_SEAM_CULL","FRUSTUM_EDGES_OVERLAY","FRUSTUM_ARROW"}) {
-                var owner=name.startsWith("FRUSTUM_")?DebugOverlayRenderer.class:renderer;
+            for(String name:new String[]{"QUADS","QUADS_NO_CULL","QUADS_WIRE","QUADS_WIRE_NO_CULL","QUADS_PAINT","QUADS_PAINT_NO_CULL","VANILLA_SEAM","VANILLA_SEAM_CULL","FRUSTUM_EDGES_OVERLAY","FRUSTUM_ARROW","PLANNED_LODS"}) {
+                var owner=name.startsWith("FRUSTUM_") || name.equals("PLANNED_LODS")?DebugOverlayRenderer.class:renderer;
                 var field=owner.getDeclaredField(name);field.setAccessible(true);
                 var pipeline=(com.mojang.renderpearl.api.pipeline.RenderPipeline)field.get(null);
                 var pending=RenderSystem.getDevice().compilePipeline(pipeline,source,Runnable::run).join();
-                try(var compiled=pending.finishCompile()) {if(compiled==null)throw new AssertionError("Quad pipeline failed: "+name);if(name.equals("QUADS"))checkQuadDraw(compiled);}
+                try(var compiled=pending.finishCompile()) {
+                    if(compiled==null)throw new AssertionError("Pipeline failed: "+name);
+                    if(name.equals("QUADS"))checkQuadDraw(compiled);
+                    if(name.equals("PLANNED_LODS")) {
+                        var binding=pipeline.getVertexFormatBinding(0);
+                        if(binding.getVertexSize()!=8 || binding.getStepRate()!=1)
+                            throw new AssertionError("Planned LODs must use one 8-byte record per instance");
+                        checkPlannedLodDraw(compiled);
+                    }
+                }
             }
         }
+    }
+
+    private static void checkPlannedLodDraw(com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline pipeline) {
+        var device=RenderSystem.getDevice();
+        var target=new TextureTarget("Planned LOD check",64,64,GpuFormat.RGBA8_UNORM,GpuFormat.D32_FLOAT);
+        try(var stack=org.lwjgl.system.MemoryStack.stackPush()) {
+            var first=new TileKey(-937500,937498,1,1);
+            var second=new TileKey(-468749,468749,8,2);
+            var data=stack.malloc(16);
+            for(var square:List.of(new TileOutlines.Square(first,0),new TileOutlines.Square(second,3))) {
+                long packed=TileOutlines.packPreviewTile(square);
+                data.putInt((int)packed).putInt((int)(packed>>>32));
+            }
+            data.flip();
+            var dynamic=stack.calloc(160);
+            new Matrix4f().zero().m00(1f/64).m21(1f/32).m30(-1).m31(-1).m33(1).get(0,dynamic);
+            new Matrix4f().setColumn(0,new org.joml.Vector4f(first.originX()>>4,first.originZ()>>4,0,0)).get(64,dynamic);
+            for(int i=0;i<4;i++)dynamic.putFloat(128+i*4,1);
+            var projection=stack.malloc(64);
+            new Matrix4f().get(0,projection);
+            var colors=stack.calloc(80).putInt(0,0x0000ff).putInt(12,0xffff00);
+            try(var records=device.createBuffer(()->"Preview records",GpuBuffer.USAGE_VERTEX,data);
+                var transform=device.createBuffer(()->"Preview transform",GpuBuffer.USAGE_UNIFORM,dynamic);
+                var projectionBuffer=device.createBuffer(()->"Preview projection",GpuBuffer.USAGE_UNIFORM,projection);
+                var palette=device.createBuffer(()->"Preview palette",GpuBuffer.USAGE_UNIFORM,colors)) {
+                var encoder=device.createCommandEncoder();
+                try(var pass=encoder.createRenderPass(()->"Preview instance check",target.getColorTextureView(),
+                        Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))) {
+                    pass.setPipeline(pipeline);
+                    pass.setUniform("DynamicTransforms",transform);
+                    pass.setUniform("Projection",projectionBuffer);
+                    pass.setUniform("FarAwayLodColors",palette);
+                    pass.setVertexBuffer(0,records.slice());
+                    pass.draw(4,2,0,0);
+                }
+                encoder.submit();
+                var pixels=stack.malloc(64*64*4);
+                int previous=glGetInteger(GL_TEXTURE_BINDING_2D);
+                try {
+                    glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getColorTexture()).glId());
+                    glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+                } finally { glBindTexture(GL_TEXTURE_2D,previous); }
+                if(!hasPreviewColor(pixels,8,16,0x0000ff) || !hasPreviewColor(pixels,48,32,0xffff00))
+                    throw new AssertionError("Packed preview instances must draw their own colored diagonals near the world edge");
+            }
+        } finally { target.destroyBuffers(); }
+    }
+
+    private static boolean hasPreviewColor(ByteBuffer pixels,int x,int y,int rgb) {
+        for(int row=y-2;row<=y+2;row++)for(int column=x-2;column<=x+2;column++) {
+            int i=(row*64+column)*4;
+            int value=(Byte.toUnsignedInt(pixels.get(i))<<16) | (Byte.toUnsignedInt(pixels.get(i+1))<<8)
+                | Byte.toUnsignedInt(pixels.get(i+2));
+            if(value==rgb && Byte.toUnsignedInt(pixels.get(i+3))==255)return true;
+        }
+        return false;
     }
     private static void checkLeafBackface(Path config) throws Exception {
         var settings=dev.faraway.k7q4m9.client.LodSettings.class;
