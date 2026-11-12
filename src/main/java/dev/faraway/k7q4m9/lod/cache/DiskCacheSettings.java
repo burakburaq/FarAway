@@ -2,25 +2,30 @@ package dev.faraway.k7q4m9.lod.cache;
 
 import java.util.Properties;
 
-public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capacity, long customMiB, Eviction eviction, Workers workers) {
+public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capacity, long customMiB, Eviction eviction, Workers workers, boolean detailsHud, String compressionTestProfiles) {
+    public static final String DEFAULT_COMPRESSION_TEST_PROFILES="none, lz4-hc-1, zstd-4";
     public static final long MIB=1024L*1024;
-    public static final DiskCacheSettings DEFAULT=new DiskCacheSettings(true,new Profile(Codec.LZ4,0),
-        Capacity.BALANCED,4096,new Eviction(72,10,20,4,.5),Workers.DEFAULT);
+    public static final DiskCacheSettings DEFAULT=new DiskCacheSettings(true,Profile.defaults(Codec.ZSTD),
+        Capacity.BALANCED,4096,new Eviction(72,10,20,4,.5),Workers.DEFAULT,false,DEFAULT_COMPRESSION_TEST_PROFILES);
 
-    public record Workers(int read,int write,int decode,int readQueueMiB) {
-        public static final Workers DEFAULT=new Workers(1,1,2,32);
+    public record Workers(int read,int write,int decode,int readQueueMiB,int writeQueueMiB) {
+        public static final Workers DEFAULT=new Workers(1,1,1,32,64);
         public Workers {
-            if(read<1 || read>4 || write<1 || write>4 || decode<1 || decode>4 || readQueueMiB<16 || readQueueMiB>256)
-                throw new IllegalArgumentException("Invalid cache worker count or read queue budget");
+            if(read<1 || read>4 || write<1 || write>4 || decode<1 || decode>4)
+                throw new IllegalArgumentException("Cache worker counts must be between 1 and 4");
+            if(readQueueMiB<16 || readQueueMiB>256 || writeQueueMiB<16 || writeQueueMiB>256)
+                throw new IllegalArgumentException("Cache queue budgets must be between 16 and 256 MiB");
         }
         public long readQueueBytes() { return readQueueMiB*MIB; }
+        public long writeQueueBytes() { return writeQueueMiB*MIB; }
 
         static Workers load(Properties p) {
             try {
                 return new Workers(Integer.parseInt(p.getProperty("diskCache.readWorkers","1")),
                     Integer.parseInt(p.getProperty("diskCache.writeWorkers","1")),
-                    Integer.parseInt(p.getProperty("diskCache.decodeWorkers","2")),
-                    Integer.parseInt(p.getProperty("diskCache.readQueueMiB","32")));
+                    Integer.parseInt(p.getProperty("diskCache.decodeWorkers",Integer.toString(DEFAULT.decode()))),
+                    Integer.parseInt(p.getProperty("diskCache.readQueueMiB",Integer.toString(DEFAULT.readQueueMiB()))),
+                    Integer.parseInt(p.getProperty("diskCache.writeQueueMiB",Integer.toString(DEFAULT.writeQueueMiB()))));
             } catch(IllegalArgumentException invalid) { return DEFAULT; }
         }
         void save(Properties p) {
@@ -28,6 +33,7 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
             p.setProperty("diskCache.writeWorkers",Integer.toString(write));
             p.setProperty("diskCache.decodeWorkers",Integer.toString(decode));
             p.setProperty("diskCache.readQueueMiB",Integer.toString(readQueueMiB));
+            p.setProperty("diskCache.writeQueueMiB",Integer.toString(writeQueueMiB));
         }
     }
 
@@ -46,7 +52,9 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
             if(switch(codec) { case NONE -> level!=0; case LZ4 -> level<0 || level>17;
                 case ZSTD -> level==0 || level< -20 || level>22; }) throw new IllegalArgumentException("Invalid cache compression level");
         }
-        public static Profile defaults(Codec codec) { return new Profile(codec,codec==Codec.ZSTD?3:0); }
+        public static Profile defaults(Codec codec) {
+            return new Profile(codec,switch(codec) { case NONE -> 0; case LZ4 -> 1; case ZSTD -> 4; });
+        }
         public String levelLabel() {
             if(codec==Codec.NONE) return "None";
             if(codec==Codec.LZ4) return level==0?"Fast":"HC "+level;
@@ -95,6 +103,10 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
         this(enabled,profile,capacity,customMiB,eviction,Workers.DEFAULT);
     }
 
+    public DiskCacheSettings(boolean enabled,Profile profile,Capacity capacity,long customMiB,Eviction eviction,Workers workers) {
+        this(enabled,profile,capacity,customMiB,eviction,workers,DEFAULT.detailsHud,DEFAULT_COMPRESSION_TEST_PROFILES);
+    }
+
     public DiskCacheSettings {
         if(customMiB<=0 || customMiB>Long.MAX_VALUE/MIB) throw new IllegalArgumentException("Invalid disk cache capacity");
     }
@@ -104,12 +116,16 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
     public static DiskCacheSettings load(Properties p) {
         var d=DEFAULT;
         try {
+            var codec=Codec.valueOf(p.getProperty("diskCache.codec",d.profile.codec.name()));
+            int level=Integer.parseInt(p.getProperty("diskCache.level",Integer.toString(Profile.defaults(codec).level())));
             return new DiskCacheSettings(Boolean.parseBoolean(p.getProperty("diskCache.enabled","true")),
-                new Profile(Codec.valueOf(p.getProperty("diskCache.codec","LZ4")),Integer.parseInt(p.getProperty("diskCache.level","0"))),
+                new Profile(codec,level),
                 Capacity.valueOf(p.getProperty("diskCache.capacity","BALANCED")),Long.parseLong(p.getProperty("diskCache.customMiB","4096")),
                 new Eviction(number(p,"halfLife",d.eviction.halfLifeHours),number(p,"minGeneration",d.eviction.minGenerationMs),
                     number(p,"lodAdvantage",d.eviction.lodAdvantagePercent),number(p,"minSize",d.eviction.minTileKiB),
-                    number(p,"sizeExponent",d.eviction.sizeExponent)),Workers.load(p));
+                    number(p,"sizeExponent",d.eviction.sizeExponent)),Workers.load(p),
+                Boolean.parseBoolean(p.getProperty("diskCache.detailsHud",Boolean.toString(d.detailsHud))),
+                p.getProperty("diskCache.compressionTestProfiles",DEFAULT_COMPRESSION_TEST_PROFILES));
         } catch(IllegalArgumentException invalid) { return d; }
     }
     private static double number(Properties p,String key,double fallback) {
@@ -117,6 +133,8 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
     }
     public void save(Properties p) {
         workers.save(p);
+        p.setProperty("diskCache.compressionTestProfiles",compressionTestProfiles);
+        p.setProperty("diskCache.detailsHud",Boolean.toString(detailsHud));
         p.setProperty("diskCache.enabled",Boolean.toString(enabled));
         p.setProperty("diskCache.codec",profile.codec.name());
         p.setProperty("diskCache.level",Integer.toString(profile.level));

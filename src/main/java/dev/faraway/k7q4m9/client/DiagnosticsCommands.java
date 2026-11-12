@@ -70,6 +70,59 @@ public final class DiagnosticsCommands {
         previousHudFrame=now;
     }
 
+    private long nextCacheHudUpdate;
+    private java.util.List<String> cacheHudLines=java.util.List.of();
+
+    private java.util.List<String> diskCacheHudLines(long now) {
+        if(nextCacheHudUpdate!=0 && now-nextCacheHudUpdate<0)return cacheHudLines;
+        nextCacheHudUpdate=now+1_000_000_000L;
+        var config=LodSettings.diskCache();
+        if(!config.enabled())return cacheHudLines=java.util.List.of("Persistent Cache: Off");
+        var hud=session.diskCacheHudStats();
+        if(hud==null)return cacheHudLines=java.util.List.of("Persistent Cache: Unavailable");
+        var disk=hud.disk();
+        var read=hud.read();
+        long requests=hud.hits()+hud.misses();
+        String hitRate=requests==0?"--":String.format(java.util.Locale.ROOT,"%.1f%%",100.0*hud.hits()/requests);
+        String quota=config.limitBytes()==Long.MAX_VALUE?"Unlimited":cacheSize(config.limitBytes());
+        return cacheHudLines=java.util.List.of(
+            "Persistent Cache (5s I/O)",
+            "Disk: "+cacheSize(disk.databaseFileBytes()+disk.walBytes()+disk.shmBytes())+
+                " | DB quota: "+cacheSize(disk.physicalBytes())+" / "+quota,
+            "WAL: "+cacheSize(disk.walBytes())+" | SHM: "+cacheSize(disk.shmBytes())+" | Reusable: "+cacheSize(disk.reusableBytes()),
+            cacheRate("Read",hud.reads()),cacheRate("Write",hud.writes()),cacheRate("Migration",hud.migrations()),
+            "Hit: "+groupDigits(hud.hits())+" | Miss: "+groupDigits(hud.misses())+" | "+hitRate,
+            cacheQueue("Read queue",hud.pendingReads(),read.queueBytes(),read.budgetBytes()),
+            cacheQueue("Write queue",hud.pendingWrites(),hud.writeQueueBytes(),hud.writeBudgetBytes()),
+            String.format(java.util.Locale.ROOT,"Wait %.2f | SQL %.2f | Decode %.2f ms",read.queueMs(),read.queryBatchMs(),read.decodeMs()),
+            String.format(java.util.Locale.ROOT,"Encode %.2f | Commit %.2f ms",hud.encodeMs(),hud.commitBatchMs()));
+    }
+
+    private static int drawRightHud(net.minecraft.client.gui.GuiGraphicsExtractor graphics,Minecraft client,
+                                    java.util.List<String> lines,int right,int y) {
+        for(var line:lines) {
+            graphics.text(client.font,line,right-client.font.width(line),y,0xffffffff,true);
+            y+=10;
+        }
+        return y;
+    }
+
+    private static String cacheSize(long bytes) {
+        long mib=dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.MIB;
+        if(bytes<1024)return bytes+" B";
+        if(bytes<mib)return String.format(java.util.Locale.ROOT,"%.1f KiB",bytes/1024.0);
+        if(bytes<1024*mib)return String.format(java.util.Locale.ROOT,"%.1f MiB",bytes/(double)mib);
+        return String.format(java.util.Locale.ROOT,"%.2f GiB",bytes/(1024.0*mib));
+    }
+
+    private static String cacheRate(String name,dev.faraway.k7q4m9.lod.cache.LodDiskCache.Rate rate) {
+        return String.format(java.util.Locale.ROOT,"%s: %.1f tile/s | %.2f MiB/s",name,rate.tilesPerSecond(),rate.bytesPerSecond()/1048576.0);
+    }
+
+    private static String cacheQueue(String name,int count,long used,long budget) {
+        return String.format(java.util.Locale.ROOT,"%s: %d | %.1f / %.0f MiB",name,count,used/1048576.0,budget/1048576.0);
+    }
+
     public void register() {
         KeyBindings.register();
         net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry.addLast(
@@ -84,7 +137,9 @@ public final class DiagnosticsCommands {
                 if(client.level==null) return;
                 var settings=LodSettings.get();
                 var preview=session.renderer();
-                 if(settings.advancedHud() || settings.hiZDetailsHud()) {
+                 boolean showCacheHud=LodSettings.diskCache().detailsHud();
+                 if(!showCacheHud)nextCacheHudUpdate=0;
+                 if(settings.advancedHud() || settings.hiZDetailsHud() || showCacheHud) {
                      var lines=new java.util.ArrayList<String>();
                      if(settings.advancedHud()) {
                          double cpuAvg=dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.cpuAverageNs(),gpuAvg=dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.gpuAverageNs(),submissionAvg=dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.submissionAverageNs();
@@ -108,10 +163,20 @@ public final class DiagnosticsCommands {
                          java.util.Collections.addAll(lines,"","Waiting Tiles: "+pool.waiting()+"/"+pool.limit(),
                              String.format(java.util.Locale.ROOT,"Waiting Tile Memory: %.1f/%d MiB",pool.bytes()/1048576.0,pool.byteLimit()/1048576));
                      }
-                     int timingY=5;
-                     for(String line:lines) {
-                         graphics.text(client.font,line,graphics.guiWidth()-5-client.font.width(line),timingY,0xffffffff,true);
-                         timingY+=10;
+                     var cacheLines=showCacheHud?diskCacheHudLines(System.nanoTime()):java.util.List.<String>of();
+                     int right=graphics.guiWidth()-5;
+                     int timingY=drawRightHud(graphics,client,lines,right,5);
+                     if(showCacheHud) {
+                         int cacheRight=right,cacheY=lines.isEmpty()?5:timingY+10;
+                         if(!lines.isEmpty() && cacheY+cacheLines.size()*10>graphics.guiHeight()) {
+                             int mainWidth=lines.stream().mapToInt(client.font::width).max().orElse(0);
+                             int cacheWidth=cacheLines.stream().mapToInt(client.font::width).max().orElse(0);
+                             if(mainWidth+cacheWidth+20<=graphics.guiWidth()) {
+                                 cacheRight=right-mainWidth-10;
+                                 cacheY=5;
+                             }
+                         }
+                         drawRightHud(graphics,client,cacheLines,cacheRight,cacheY);
                      }
                  }
                 int y=5;
@@ -244,12 +309,28 @@ public final class DiagnosticsCommands {
                     }));
                     return 1;
                 })))
+                .then(literal("test")
+                    .then(literal("compression")
+                        .executes(c -> startCompression(c.getSource(),false))
+                        .then(literal("write-only").executes(c -> startCompression(c.getSource(),true))))
+                    .then(literal("cancel").executes(c -> {
+                        if(!CompressionTest.cancel()) {
+                            c.getSource().sendError(Component.literal("No FarAway test is running."));
+                            return 0;
+                        }
+                        c.getSource().sendFeedback(Component.literal("FarAway test cancellation requested."));
+                        return 1;
+                    })))
                 .then(literal("status").executes(c -> {
                     c.getSource().sendFeedback(Component.literal("FarAway 26.3: " + session.renderer().status() + session.diskCacheStatus()));
                     return 1;
                 })));
             dispatcher.register(literal("fa").redirect(faraway));
         });
+    }
+    private int startCompression(FabricClientCommandSource source,boolean writeOnly) {
+        return CompressionTest.start(Minecraft.getInstance(),session,writeOnly,
+            source::sendFeedback,text -> source.sendError(Component.literal(text)));
     }
     private static String timingLabel(String name,double ns) {
         return name+": "+(!Double.isFinite(ns)||ns<0?"--":String.format(java.util.Locale.ROOT,"%.3f",ns/1e6));
@@ -264,6 +345,7 @@ public final class DiagnosticsCommands {
     }
 
     void onLevelChanged(Minecraft client) {
+        nextCacheHudUpdate=0;
         if(recorder.active()) save(client,recorder.stop(),"interrupted-level-change");
     }
 

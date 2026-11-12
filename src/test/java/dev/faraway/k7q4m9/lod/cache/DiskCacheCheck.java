@@ -34,6 +34,8 @@ public final class DiskCacheCheck {
             checkQuotaShrink(save);
             checkProfilePriorityAtQuota(save);
             checkParallelReadBackpressure(Files.createDirectory(save.resolve("parallel")));
+            checkWriteQueueBudget(Files.createDirectory(save.resolve("write-queue")));
+            checkCompressionBenchmark(Files.createDirectory(save.resolve("benchmark")));
             System.out.println("FarAway SQLite checks passed");
         } finally {
             try(var paths=Files.walk(save)) {
@@ -55,6 +57,9 @@ public final class DiskCacheCheck {
 
         settings.set(config(LZ4,4));
         var cache=new LodDiskCache(save,settings::get);
+        var benchmarkHit=cache.readForBenchmark(second,() -> true).get(5,java.util.concurrent.TimeUnit.SECONDS);
+        require(benchmarkHit!=null && Arrays.equals(benchmarkHit.cells(),payload(second.tile()).cells()),
+            "The benchmark must be able to reuse a tile from an older disk profile");
         var hit=read(cache,first);
         require(hit!=null && hit.generationMs().equals(17.5),"A hit must retain the first generation time");
         require(Arrays.equals(hit.data().plane().rgba(),original.plane().rgba()),"Plane RGBA must round trip exactly");
@@ -62,7 +67,8 @@ public final class DiskCacheCheck {
         require(Arrays.equals(hit.data().smoothHalo(),original.smoothHalo()),"Smooth heightmap halo must round trip");
         require(hit.data().structures().equals(original.structures()),"Structure block states must round trip");
         close(cache);
-        require(sql(directory.resolve(NONE.fileName()),"SELECT count(*) FROM tiles")==1,"Only the migrated row should leave the old profile");
+        require(sql(directory.resolve(NONE.fileName()),"SELECT count(*) FROM tiles")==1,
+            "The benchmark read must leave its tile in the old profile while the normal read migrates");
         require(sql(directory.resolve(NONE.fileName()),"PRAGMA freelist_count")>0,"Migrated SQLite pages should become reusable in the old profile");
         require(sql(directory.resolve(LZ4.fileName()),"SELECT last_access FROM tiles")>0,"Successful read should carry its timestamp to the new profile");
 
@@ -115,7 +121,7 @@ public final class DiskCacheCheck {
     private static void checkParallelReadBackpressure(Path save) throws Exception {
         var base=config(LZ4,16);
         var settings=new AtomicReference<>(new DiskCacheSettings(base.enabled(),base.profile(),base.capacity(),
-            base.customMiB(),base.eviction(),new DiskCacheSettings.Workers(4,4,4,16)));
+            base.customMiB(),base.eviction(),new DiskCacheSettings.Workers(4,4,4,16,64)));
         var writer=new LodDiskCache(save,settings::get);
         for(int i=0;i<24;i++)writer.write(key(i),writer.epoch(),payload(key(i).tile()),5.0);
         close(writer);
@@ -133,7 +139,7 @@ public final class DiskCacheCheck {
             require(cache.readStats().queueBytes()<=16*DiskCacheSettings.MIB,"Regular reads must stay within the configured queue budget");
             require(results.stream().anyMatch(result -> !result.isDone()),"The full batch must wait for queue capacity");
             settings.set(new DiskCacheSettings(base.enabled(),base.profile(),base.capacity(),
-                base.customMiB(),base.eviction(),new DiskCacheSettings.Workers(1,1,1,32)));
+                base.customMiB(),base.eviction(),new DiskCacheSettings.Workers(1,1,1,32,64)));
             CompletableFuture.allOf(results.toArray(CompletableFuture[]::new)).get(10,TimeUnit.SECONDS);
             require(cache.readStats().budgetBytes()==32*DiskCacheSettings.MIB,"The live budget change must be applied");
             for(var result:results)require(result.join()!=null,"Backpressure must preserve every cache hit");
@@ -141,6 +147,63 @@ public final class DiskCacheCheck {
             for(var result:results)result.thenAccept(hit -> { if(hit!=null)hit.close(); });
             close(cache);
         }
+    }
+
+    private static void checkWriteQueueBudget(Path save) throws Exception {
+        var properties=new java.util.Properties();
+        config(LZ4,16).save(properties);
+        properties.setProperty("diskCache.writeQueueMiB","16");
+        var settings=new AtomicReference<>(DiskCacheSettings.load(properties));
+        var ready=new CompletableFuture<Void>();
+        var cache=new LodDiskCache(save,settings::get,ready);
+        try {
+            var tile=new TileKey(0,0,1,16);
+            var data=payload(tile);
+            long bytes=data.heapBytes();
+            for(int i=0;i<2;i++)cache.write(new LodDiskCache.Key("test",tile),cache.epoch(),data,null);
+            var limited=cache.hudStats();
+            require(limited.pendingWrites()==1 && limited.writeQueueBytes()==bytes
+                && limited.writeBudgetBytes()==16*DiskCacheSettings.MIB,"Write admission and HUD must use the configured limit");
+
+            properties.setProperty("diskCache.writeQueueMiB","32");
+            settings.set(DiskCacheSettings.load(properties));
+            cache.write(new LodDiskCache.Key("test",tile),cache.epoch(),data,null);
+            require(cache.hudStats().writeQueueBytes()==2*bytes,"Raising the limit must admit another write without a restart");
+        } finally {
+            cache.clear();
+            ready.complete(null);
+            close(cache);
+        }
+    }
+
+    private static void checkCompressionBenchmark(Path directory) throws Exception {
+        var profiles=CompressionBenchmark.parseProfiles(" NONE, lz4-fast, lz4-hc-10, zstd-fast-10 ");
+        require(profiles.equals(java.util.List.of(NONE,new Profile(Codec.LZ4,0),LZ4,ZSTD)),"Profile aliases must keep their order");
+        var keys=java.util.List.of(key(0),key(1),key(2));
+        var generated=new java.util.concurrent.atomic.AtomicInteger();
+        var raw=directory.resolve("tiles.raw");
+        var corpus=CompressionBenchmark.capture(raw,keys,tile -> { generated.incrementAndGet();return payload(tile); },() -> false);
+        var workers=new DiskCacheSettings.Workers(2,2,2,16,64);
+        var report=CompressionBenchmark.runProfiles(directory,corpus,profiles,workers,false,() -> false,ignored -> {});
+        require(generated.get()==keys.size() && report.tiles()==keys.size(),"Every profile must use the same once-generated corpus");
+        require(Files.isRegularFile(raw),"The benchmark must keep the raw corpus");
+        require(report.profiles().stream().map(CompressionBenchmark.Result::profile).toList().equals(profiles),
+            "Profiles must be reported in the selected order");
+        for(var result:report.profiles()) {
+            var file=directory.resolve(result.profile().fileName());
+            require(Files.size(file)==result.databaseBytes() && sql(file,"SELECT count(*) FROM tiles")==keys.size(),
+                "Every benchmark database must be retained and contain the full corpus");
+        }
+        var writeOnlyDirectory=Files.createDirectory(directory.resolve("write-only"));
+        var messages=new java.util.ArrayList<String>();
+        var writeOnly=CompressionBenchmark.runProfiles(writeOnlyDirectory,corpus,java.util.List.of(LZ4),workers,true,
+            () -> false,message -> messages.add(message.getString()));
+        var result=writeOnly.profiles().getFirst();
+        require(result.writeNanos()>0 && result.readNanos()==0 && result.decodeP95Nanos()==0
+            && messages.size()==2 && messages.getFirst().startsWith("Writing ")
+            && messages.getLast().startsWith("Completed "), "Write-only must finish without a read phase");
+        require(sql(writeOnlyDirectory.resolve(LZ4.fileName()),"SELECT count(*) FROM tiles")==keys.size(),
+            "Write-only must retain its completed database");
     }
 
     private static LodDiskCache.Key key(int x) { return new LodDiskCache.Key("test-world",new TileKey(x,0,1,4)); }

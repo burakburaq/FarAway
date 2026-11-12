@@ -67,7 +67,6 @@ final class ClientSession implements AutoCloseable {
         worldSession++;
         if(next==null) {
             closeDiskCache();
-            LodSettingsScreen.resetRememberedTab();
             RenderProfile.INSTANCE.reset();
         }
         Freecam.disable();
@@ -76,6 +75,7 @@ final class ClientSession implements AutoCloseable {
     }
 
     void clearTiles() {
+        CompressionTest.cancel();
         preview.reset();
         autoStarted=false;
     }
@@ -107,6 +107,8 @@ final class ClientSession implements AutoCloseable {
         var cache=localCache(client);
         return cache==null?CompletableFuture.failedFuture(new IllegalStateException("A local world is required")):cache.clear();
     }
+
+    LodDiskCache.HudStats diskCacheHudStats() { return diskCache==null?null:diskCache.hudStats(); }
 
     String diskCacheStatus() {
         if(diskCache==null)return "";
@@ -140,6 +142,7 @@ final class ClientSession implements AutoCloseable {
             worldResources=null;
             clearTiles();
         }
+        if(CompressionTest.camera()!=null)return;
         var settings=LodSettings.get();
         if(observedBlendMaxLod!=settings.biomeBlendMaxLod()) {
             observedBlendMaxLod=settings.biomeBlendMaxLod();
@@ -202,6 +205,7 @@ final class ClientSession implements AutoCloseable {
     }
 
     @Override public void close() {
+        CompressionTest.cancel();
         closed=true;
         level=null;
         try { preview.close(); }

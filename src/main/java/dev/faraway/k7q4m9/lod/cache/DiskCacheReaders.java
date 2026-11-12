@@ -21,10 +21,11 @@ final class DiskCacheReaders implements AutoCloseable {
     record Source(Profile profile,Path path,long revision) {}
     record Repair(Profile profile,long crc) {}
     record Access(LodDiskCache.Key key,long token,Source source,Double generationMs,long createdAt,long accessedAt,
-                  long crc,byte[] migrationBytes,Repair repair) {}
+                  long crc,int compressedBytes,byte[] migrationBytes,Repair repair) {}
     record Metrics(long queuedBytes,long budgetBytes,double queueMs,double queryMs,double decodeMs) {}
 
-    private final ThreadPoolExecutor readers=workerPool("read",1),decoders=workerPool("decode",2);
+    private final ThreadPoolExecutor readers=workerPool("read",DiskCacheSettings.Workers.DEFAULT.read()),
+        decoders=workerPool("decode",DiskCacheSettings.Workers.DEFAULT.decode());
     private final ConcurrentLinkedDeque<Request> queue=new ConcurrentLinkedDeque<>();
     private final ConcurrentLinkedQueue<Deferred> deferred=new ConcurrentLinkedQueue<>();
     private final ConcurrentLinkedQueue<Map<Source,Connection>> idleConnections=new ConcurrentLinkedQueue<>();
@@ -44,9 +45,9 @@ final class DiskCacheReaders implements AutoCloseable {
         this.valid=valid;this.accessed=accessed;this.warn=warn;this.wake=wake;
     }
 
-    boolean enqueue(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result) {
+    boolean enqueue(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,boolean trackAccess) {
         if(pending.incrementAndGet()>MAX_REQUESTS) { pending.decrementAndGet();return false; }
-        queue.add(new Request(key,token,current,result,System.nanoTime(),new HashMap<>()));
+        queue.add(new Request(key,token,current,result,trackAccess,System.nanoTime(),new HashMap<>()));
         wake.run();
         return true;
     }
@@ -58,7 +59,8 @@ final class DiskCacheReaders implements AutoCloseable {
         budget.setLimit(config.readQueueBytes());
     }
 
-    boolean hasPending() { return pending.get()!=0; }
+    int pendingRequests() { return pending.get(); }
+    boolean hasPending() { return pendingRequests()!=0; }
 
     void dispatch(List<Source> sources,Profile selected) {
         long version=budget.version();
@@ -195,10 +197,12 @@ final class DiskCacheReaders implements AutoCloseable {
             var data=TileCacheData.decode(request.key.tile(),raw);
             if(!allowed(request))return;
             lease.reduce(data.heapBytes());
-            var repair=request.rejected.entrySet().stream().filter(entry -> entry.getKey().profile.equals(selected))
-                .findFirst().map(entry -> new Repair(selected,entry.getValue())).orElse(null);
-            accessed.accept(new Access(request.key,request.token,row.source,row.generationMs,row.createdAt,
-                Instant.now().getEpochSecond(),row.crc,row.source.profile.equals(selected)?null:raw,repair));
+            if(request.trackAccess) {
+                var repair=request.rejected.entrySet().stream().filter(entry -> entry.getKey().profile.equals(selected))
+                    .findFirst().map(entry -> new Repair(selected,entry.getValue())).orElse(null);
+                accessed.accept(new Access(request.key,request.token,row.source,row.generationMs,row.createdAt,
+                    Instant.now().getEpochSecond(),row.crc,row.blob.length,row.source.profile.equals(selected)?null:raw,repair));
+            }
             hit=new LodDiskCache.Hit(data,row.generationMs,lease::close);
         } catch(IOException | RuntimeException | LinkageError error) {
             warn.accept("Unreadable cached tile "+request.key.id(),error);
@@ -269,7 +273,8 @@ final class DiskCacheReaders implements AutoCloseable {
         });
     }
 
-    private record Request(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,long enqueued,Map<Source,Long> rejected) {}
+    private record Request(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,
+                           boolean trackAccess,long enqueued,Map<Source,Long> rejected) {}
     private record Deferred(Request request,long version) {}
     private record EncodedRead(Source source,Double generationMs,long createdAt,int rawSize,long crc,byte[] blob) {}
 
