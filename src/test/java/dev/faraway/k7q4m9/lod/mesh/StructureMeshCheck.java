@@ -49,6 +49,7 @@ public final class StructureMeshCheck {
         var netherrack = textureVariants("netherrack", "");
         check(netherrack.faceMask() == 63 && netherrack.choices().size() == 16, "Netherrack must support its full set of X/Y rotations");
         var builder=new DecorationMeshBuilder(); var pos=new BlockPos(0,0,0);
+        checkTreeRegionViews(builder);
         for(var plant:new net.minecraft.world.level.block.Block[]{Blocks.WHEAT,Blocks.CARROTS,Blocks.SHORT_GRASS,Blocks.TALL_GRASS,Blocks.POPPY,Blocks.SUNFLOWER,Blocks.PUMPKIN_STEM})
             check(!builder.buildDetailed(new TileKey(0,0,1),Map.of(pos,plant.defaultBlockState()),() -> false).vertices().hasRemaining(),"Crops, grass and flowers must not create LOD geometry");
         check(builder.buildDetailed(new TileKey(0,0,1),Map.of(pos,Blocks.FARMLAND.defaultBlockState()),() -> false).vertices().hasRemaining(),"Farmland must remain visible");
@@ -69,7 +70,7 @@ public final class StructureMeshCheck {
             check(Math.abs(volume(exact)-expected)<.0001,"LOD 0 must preserve the actual slab/stair volume");
             for(int spacing:new int[]{2,4,64}) {
                 var full=builder.buildDetailed(new TileKey(0,0,spacing),blocks,() -> false);
-                check(full.vertices().remaining()==36*16 && Math.abs(volume(full)-1)<.0001,"LOD 1+ must render stairs/slabs as full cubes");
+                check(full.vertexCount()==24 && full.indexCount()==36 && Math.abs(volume(full)-1)<.0001,"LOD 1+ must render stairs/slabs as full cubes");
             }
         }
         var neighbors=Map.of(pos,Blocks.OAK_LOG.defaultBlockState(),pos.east(),Blocks.OAK_LEAVES.defaultBlockState());
@@ -77,8 +78,23 @@ public final class StructureMeshCheck {
         var cutout=builder.buildDetailed(leafKey,neighbors,(x,z)->0x709050,false,()->false);
         var opaque=builder.buildDetailed(leafKey,neighbors,(x,z)->0x709050,true,()->false);
         check(cutout.triangleCount()-opaque.triangleCount()==2,"Opaque leaves must remove the shared log face: cutout="+cutout.triangleCount()+", opaque="+opaque.triangleCount());
+        // Terrain LOD and coordinate-frame changes must not move or inflate a tree's blocks.
+        var tree=new java.util.HashMap<BlockPos,net.minecraft.world.level.block.state.BlockState>();
+        for(int y=64;y<68;y++)tree.put(new BlockPos(-129,y,-129),Blocks.OAK_LOG.defaultBlockState());
+        tree.put(new BlockPos(-129,68,-129),Blocks.OAK_LEAVES.defaultBlockState());
+        tree.put(new BlockPos(-128,68,-129),Blocks.OAK_LEAVES.defaultBlockState());
+        tree.put(new BlockPos(-130,69,-128),Blocks.OAK_LEAVES.defaultBlockState());
+        for(boolean solid:new boolean[]{false,true}) {
+            var reference=builder.buildDetailed(new TileKey(-1,-1,1,8),tree,(x,z)->0x709050,solid,()->false);
+            for(int spacing:new int[]{1,2,4,8})for(boolean binary:new boolean[]{false,true})for(var format:TileMesh.Format.values()) {
+                var key=new TileKey(-1,-1,spacing,8);
+                var actual=builder.buildTrees(key,tree,(x,z)->0x709050,solid,()->false,binary,format);
+                check(actual.key().equals(key),"Detailed trees must retain the owning terrain TileKey");
+                dev.faraway.k7q4m9.lod.tiles.VoxelGeometryCheck.sameSurface(reference,actual,"Tree geometry/materials must match LOD 0 through LOD 3: spacing="+spacing+", format="+format);
+            }
+        }
         var pair=builder.buildDetailed(new TileKey(0,0,2),Map.of(pos,Blocks.OAK_SLAB.defaultBlockState(),pos.east(),Blocks.OAK_STAIRS.defaultBlockState()),() -> false);
-        check(pair.vertices().remaining()==36*16 && Math.abs(volume(pair)-2)<.0001,
+        check(pair.vertexCount()==24 && pair.indexCount()==36 && Math.abs(volume(pair)-2)<.0001,
             "Simplified neighbors must remove their shared face and merge matching exterior faces");
         var grid=builder.buildGrid(new TileKey(0,0,2),Map.of(pos,Blocks.OAK_SLAB.defaultBlockState(),pos.east(),Blocks.OAK_STAIRS.defaultBlockState()),(x,z) -> 0x709050,() -> false);
         check(grid.triangleCount()==12 && Math.abs(volume(grid)-8)<.0001,"Structure blocks in one LOD cell must form one grid voxel");
@@ -103,8 +119,13 @@ public final class StructureMeshCheck {
         var terrain=new TileMesh(key,vertices,indices,new byte[96],-10,10);
         check(terrain.triangleCount()==3,"CPU triangle count must include indexed terrain and water");
         var combined=terrain.append(pair);
-        check(combined.indexCount()==0 && combined.vertices().remaining()==48+pair.vertices().remaining(),"Terrain and structures must form one draw payload");
-        check(combined.vertices().get(0)==30 && combined.vertices().get(16)==10 && combined.vertices().get(32)==20,"Indexed terrain order must survive atomic mesh composition");
+        check(combined.indexCount()==terrain.indexCount()+pair.indexCount() && combined.vertexCount()==terrain.vertexCount()+pair.vertexCount(),"Composition must preserve shared vertices and concatenate references");
+        check(combined.vertices().get(0)==10 && combined.vertices().get(16)==20 && combined.vertices().get(32)==30,"Composition must not expand or reorder vertex arrays");
+        var refs=combined.indices().order(ByteOrder.nativeOrder());
+        check(Short.toUnsignedInt(refs.getShort(0))==2 && Short.toUnsignedInt(refs.getShort(6))==3,"Structure indices must be offset beyond the terrain vertex array");
+        var largeJoined=large.append(builder.buildDetailed(large.key(),Map.of(pos,Blocks.STONE.defaultBlockState()),() -> false));
+        check(largeJoined.indexStride()==4 && largeJoined.indices().order(ByteOrder.nativeOrder()).getInt(large.indexCount()*4)==large.vertexCount(),"Composition across 65535 vertices must preserve 32-bit index offsets");
+        check(largeJoined.optimize(false,() -> false).triangleCount()==largeJoined.triangleCount(),"Optimization must accept 32-bit indexed input");
         check(combined.waterVertices().remaining()==96,"Atomic mesh composition must preserve water");
         System.out.println("Structure LOD shapes and combined tile payload checks passed");
     }
@@ -150,8 +171,26 @@ public final class StructureMeshCheck {
         }
     }
 
+    private static void checkTreeRegionViews(DecorationMeshBuilder builder) {
+        var blocks=Map.of(new BlockPos(-33,64,-33),Blocks.OAK_LOG.defaultBlockState(),
+            new BlockPos(-32,65,-32),Blocks.OAK_LEAVES.defaultBlockState(),new BlockPos(-31,65,-32),Blocks.OAK_LEAVES.defaultBlockState());
+        var key=new TileKey(-1,-1,1,2);
+        var region=builder.buildTrees(key,blocks,(x,z)->0x709050,true,()->false,true,TileMesh.Format.PACKED_QUADS);
+        for(var target:java.util.List.of(new TileKey(-1,-1,2,4),new TileKey(-1,-1,1,1),new TileKey(-2,-2,1,1))){
+            var expected=builder.buildTrees(target,blocks,(x,z)->0x709050,true,()->false,true,TileMesh.Format.PACKED_QUADS);
+            var view=region.regionView(target);
+            dev.faraway.k7q4m9.lod.tiles.VoxelGeometryCheck.sameSurface(expected,view,"Tree region clipping/rebasing must preserve owned geometry and materials at negative coordinates");
+            if(target.blocks()>64)check(region.packed().getFirst().records()==view.packed().getFirst().records(),"Whole-region views must share immutable packed records");
+        }
+        var encoder=new QuadEncoder(new TileKey(0,0,1));
+        float low=(float)DecorationMeshBuilder.packedCoordinate(.4),high=(float)DecorationMeshBuilder.packedCoordinate(.6);
+        encoder.quad(3,low,64,low,high-low,1,high-low,encoder.color(0xffffff,1,3));
+        check(encoder.finish(new TileKey(0,0,1),new byte[0],new byte[0],64,65).quadCount()>0,"Decimal decoration boxes must encode without precision failures");
+        check(Math.abs(low-.4)<=1.0/512&&Math.abs(high-.6)<=1.0/512,"Packed endpoint snapping must stay within half a 1/256 block cell");
+    }
+
     private static double volume(TileMesh mesh) {
-        var b=mesh.vertices().order(ByteOrder.nativeOrder()); double value=0;
+        var b=dev.faraway.k7q4m9.lod.tiles.VoxelGeometryCheck.triangleVertices(mesh); double value=0;
         for(int i=0;i<b.remaining();i+=48) {
             double ax=b.getFloat(i),ay=b.getFloat(i+4),az=b.getFloat(i+8),bx=b.getFloat(i+16),by=b.getFloat(i+20),bz=b.getFloat(i+24),cx=b.getFloat(i+32),cy=b.getFloat(i+36),cz=b.getFloat(i+40);
             value+=(ax*(by*cz-bz*cy)+ay*(bz*cx-bx*cz)+az*(bx*cy-by*cx))/6;

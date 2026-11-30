@@ -18,14 +18,18 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 @Mixin(LevelChunk.class)
 public abstract class LevelChunkBorderMixin implements ChunkBorderRevision {
     @Unique private long faraway$revision;
+    @Unique private long faraway$trees;
 
     @Shadow public abstract Level getLevel();
 
     @Override public long faraway$borderRevision() { return faraway$revision; }
+    @Override public long faraway$treeRevision() {return faraway$trees;}
 
     @Inject(method="setBlockState",at=@At("RETURN"))
     private void faraway$blockChanged(BlockPos pos,BlockState state,int flags,CallbackInfoReturnable<BlockState> result) {
-        if(result.getReturnValue()==null || !(getLevel() instanceof ClientLevel)) return;
+        var old=result.getReturnValue();
+        if(old!=null&&old!=state&&(old.is(net.minecraft.tags.BlockTags.LOGS)||old.is(net.minecraft.tags.BlockTags.LEAVES)||state.is(net.minecraft.tags.BlockTags.LOGS)||state.is(net.minecraft.tags.BlockTags.LEAVES))){faraway$trees++;dev.faraway.k7q4m9.world.ExistingTreeBlocks.changed(getLevel(),pos,old,state);}
+        if(old==null || !(getLevel() instanceof ClientLevel)) return;
         int x=pos.getX()&15,z=pos.getZ()&15;
         if(x==0 || x==15 || z==0 || z==15) faraway$revision++;
     }

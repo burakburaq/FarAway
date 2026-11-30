@@ -12,6 +12,7 @@ public final class VegetationCheck {
     private static final VegetationField.Profile EMPTY=new VegetationField.Profile(0,0,0,0,false);
     private static final VegetationField.Source SOURCE=(x,z) -> new VegetationField.Surface(64,false,FOREST);
     public static void main(String[] args) {
+        checkArgbFoliageMaterials();
         for(int lod=1;lod<=5;lod++) {
             int spacing=1<<lod; var key=new TileKey(-1,0,spacing); var builder=new ApproxTreeMeshBuilder();
             var first=builder.build(key,123,SOURCE,0,0,100000,() -> false);
@@ -62,12 +63,31 @@ public final class VegetationCheck {
         System.out.println("Vegetation determinism, borders, biome transitions and LOD checks passed");
     }
     private static byte[] bytes(TileMesh m) { var b=m.vertices();var a=new byte[b.remaining()];b.get(a);return a; }
+    private static void checkArgbFoliageMaterials() {
+        for(int lod:new int[]{4,2})for(int log:new int[]{6,15})for(var format:TileMesh.Format.values()) {
+            var profile=new VegetationField.Profile(.9,13,6,0x456b32,false,log);
+            var key=new TileKey(0,0,1<<lod);var builder=new ApproxTreeMeshBuilder();
+            var reference=builder.build(key,123,(x,z)->new VegetationField.Surface(64,false,profile,0x456b32),0,0,100000,()->false,false,format);
+            check(reference.triangleCount()>0,"Foliage material regression must contain forest geometry");
+            for(int alpha:new int[]{0x01000000,0xff000000}) {
+                var argb=builder.build(key,123,(x,z)->new VegetationField.Surface(64,false,profile,alpha|0x456b32),0,0,100000,()->false,false,format);
+                if(format==TileMesh.Format.INDEXED)check(Arrays.equals(bytes(reference),bytes(argb)),"ARGB foliage alpha must not alter canopy material, tint or geometry at LOD "+lod);
+                else {
+                    check(reference.packed().size()==argb.packed().size(),"ARGB foliage must retain its coordinate frames");
+                    for(int i=0;i<reference.packed().size();i++){
+                        var a=reference.packed().get(i);var b=argb.packed().get(i);
+                        check(Arrays.equals(a.records(),b.records())&&a.appearances().equals(b.appearances()),"Packed foliage must retain its leaf material and RGB tint at LOD "+lod);
+                    }
+                }
+            }
+        }
+    }
     private static void bounds(TileMesh mesh) {
         var b=mesh.vertices().order(ByteOrder.nativeOrder());
         for(int i=0;i<b.remaining();i+=16) check(b.getFloat(i)>=0 && b.getFloat(i)<=mesh.key().blocks() && b.getFloat(i+8)>=0 && b.getFloat(i+8)<=mesh.key().blocks(),"A tile must own only its part of a crossing crown");
     }
     private static Set<String> boundary(TileMesh mesh,boolean east) {
-        var result=new HashSet<String>();var b=mesh.vertices().order(ByteOrder.nativeOrder());float edge=east?mesh.key().blocks():0;
+        var result=new HashSet<String>();var b=dev.faraway.k7q4m9.lod.tiles.VoxelGeometryCheck.triangleVertices(mesh);float edge=east?mesh.key().blocks():0;
         for(int i=0;i<b.remaining();i+=48) if(b.getFloat(i)==edge && b.getFloat(i+16)==edge && b.getFloat(i+32)==edge) {
             var points=new ArrayList<String>();
             for(int j=0;j<3;j++) points.add(b.getFloat(i+j*16+4)+":"+(mesh.key().originZ()+b.getFloat(i+j*16+8)));

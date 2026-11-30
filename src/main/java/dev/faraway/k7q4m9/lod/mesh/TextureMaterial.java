@@ -20,8 +20,18 @@ import net.minecraft.world.level.block.state.BlockState;
 /** Compact approximate materials; 255 denotes an untextured legacy vertex. */
 public final class TextureMaterial {
     public static final int UNKNOWN=80;
-    private static final int LAVA_SURFACE=81;
+    private static final int LAVA_SURFACE=81,LAVA_FLOW=82;
     private static final Identifier LAVA_SPRITE=Identifier.withDefaultNamespace("block/lava_still");
+    private static final Identifier LAVA_FLOW_SPRITE=Identifier.withDefaultNamespace("block/lava_flow");
+    private static final String[] NETHER_SPRITES={
+        "netherrack","bedrock","basalt_top","basalt_side","polished_basalt_top","polished_basalt_side","blackstone","blackstone_top","gravel",
+        "soul_sand","soul_soil","crimson_nylium","crimson_nylium_side","warped_nylium","warped_nylium_side",
+        "nether_wart_block","warped_wart_block","magma","obsidian","crying_obsidian","glowstone","shroomlight",
+        "nether_bricks","red_nether_bricks","chiseled_nether_bricks","cracked_nether_bricks",
+        "gilded_blackstone","polished_blackstone","polished_blackstone_bricks","cracked_polished_blackstone_bricks",
+        "chiseled_polished_blackstone","crimson_stem","crimson_stem_top","warped_stem","warped_stem_top",
+        "crimson_fungus","warped_fungus","nether_quartz_ore","nether_gold_ore","ancient_debris_top","ancient_debris_side"
+    };
     private static final String[] WOODS={"oak","spruce","birch","jungle","acacia","dark_oak","mangrove","cherry","pale_oak","bamboo","crimson","warped","poplar"};
     public static final String[] SPRITES=new String[254];
     public static final int MATERIAL_UNIFORM_BYTES = (SPRITES.length * 2 + TextureVariantRules.VARIANT_CAPACITY) * 16;
@@ -32,8 +42,17 @@ public final class TextureMaterial {
     private static final java.util.Map<Identifier,Integer> SPRITE_INDICES=new java.util.HashMap<>();
     private static final java.util.Set<String> MODEL_WARNINGS=new java.util.HashSet<>();
     private static final java.util.Map<BlockState,int[]> MODEL_STATES=new java.util.HashMap<>();
+    private static final java.util.Map<BlockState,Boolean> PLANE_TINTS=new java.util.HashMap<>();
     private static final net.minecraft.resources.Identifier[] MODEL_SPRITES=new net.minecraft.resources.Identifier[254];
-    private static int nextModel=LAVA_SURFACE+1,revision;
+    private static int nextModel=LAVA_FLOW+1,revision;
+    private static volatile boolean netherMaterials;
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<BlockState> REPRESENTATIVES=new java.util.concurrent.atomic.AtomicReferenceArray<>(254);
+    public static synchronized BlockState stateForMaterial(int material) {
+        if(material<0||material>=REPRESENTATIVES.length())return null;
+        if(REPRESENTATIVES.get(material)!=null)return REPRESENTATIVES.get(material);
+        if(material==254 || material==UNKNOWN)return null;
+        return switch(material){case 0->net.minecraft.world.level.block.Blocks.GRASS_BLOCK.defaultBlockState();case 1->net.minecraft.world.level.block.Blocks.SAND.defaultBlockState();case 2->net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();case 3->net.minecraft.world.level.block.Blocks.SNOW_BLOCK.defaultBlockState();case 4->net.minecraft.world.level.block.Blocks.TERRACOTTA.defaultBlockState();case 81,82->net.minecraft.world.level.block.Blocks.LAVA.defaultBlockState();default->{String name=SPRITES[material];var block=BuiltInRegistries.BLOCK.getValue(Identifier.withDefaultNamespace(name));yield block==null||block==net.minecraft.world.level.block.Blocks.AIR?null:block.defaultBlockState();}};
+    }
     static {
         var names=new java.util.ArrayList<String>(java.util.List.of("grass_block_top","sand","stone","snow","terracotta","oak_planks","oak_log","oak_leaves","cobblestone","dirt","sandstone","bricks","spruce_log","birch_log","jungle_log","acacia_log","dark_oak_log","mangrove_log","cherry_log","pale_oak_log","spruce_leaves","birch_leaves","jungle_leaves","acacia_leaves","dark_oak_leaves","mangrove_leaves","cherry_leaves","pale_oak_leaves"));
         for(String wood:WOODS) if(!wood.equals("oak")) names.add(wood+"_planks");
@@ -44,13 +63,17 @@ public final class TextureMaterial {
         if(names.size()>80) throw new IllegalStateException("Texture material palette exhausted");
         java.util.Arrays.fill(SPRITES,"stone");
         for(int i=0;i<names.size();i++) { SPRITES[i]=names.get(i); INDICES.put(names.get(i),i); SPRITE_INDICES.put(Identifier.withDefaultNamespace("block/"+names.get(i)),i); }
+        SPRITE_INDICES.put(LAVA_SPRITE,LAVA_SURFACE);
+        SPRITE_INDICES.put(LAVA_FLOW_SPRITE,LAVA_FLOW);
     }
     private TextureMaterial() {}
     public static int terrain(int color) {
         return switch(color) { case 0xd8c38a -> 1; case 0x92928c -> 2; case 0xe7edf0 -> 3; case 0xb86b40 -> 4; default -> 0; };
     }
     public static int block(BlockState state) { return block(state,3); }
-    public static int block(BlockState state,int face) {
+    public static int block(BlockState state,int face) {int material=resolveBlock(state,face);if(material>=0&&material<REPRESENTATIVES.length()&&REPRESENTATIVES.get(material)==null)REPRESENTATIVES.compareAndSet(material,null,state);return material;}
+    private static int resolveBlock(BlockState state,int face) {
+        if(state.is(net.minecraft.world.level.block.Blocks.LAVA))return lavaFace(face,state.getFluidState().isSource());
         var client=net.minecraft.client.Minecraft.getInstance();
         if(client!=null && client.level!=null && !state.is(net.minecraft.tags.BlockTags.LEAVES)) {
             synchronized(TextureMaterial.class) {
@@ -61,6 +84,21 @@ public final class TextureMaterial {
     }
     private static int fallbackBlock(BlockState state,int face) {
         String name=BuiltInRegistries.BLOCK.getKey(state.getBlock()).getPath();
+        if(netherMaterials) {
+            boolean cap=face==2 || face==3;
+            String sprite=switch(name) {
+                case "basalt","polished_basalt","ancient_debris" -> name+(cap?"_top":"_side");
+                case "crimson_stem","warped_stem" -> cap?name+"_top":name;
+                case "blackstone" -> cap?"blackstone_top":name;
+                case "crimson_nylium","warped_nylium" -> face==2?"netherrack":face==3?name:name+"_side";
+                case "magma_block" -> "magma";
+                default -> name;
+            };
+            synchronized(TextureMaterial.class) {
+                Integer known=SPRITE_INDICES.get(Identifier.withDefaultNamespace("block/"+sprite));
+                if(known!=null)return known;
+            }
+        }
         if(state.getBlock() instanceof net.minecraft.world.level.block.FarmlandBlock) {
             if(face!=3) return 9;
             return INDICES.get(state.getValue(net.minecraft.world.level.block.FarmlandBlock.MOISTURE)>0?"farmland_moist":"farmland");
@@ -92,6 +130,7 @@ public final class TextureMaterial {
         var model=models.get(state);
         if(model==models.missingModel()) {
             warnMaterial(state,-1,"missing block model");
+            if(netherMaterials)for(int face=0;face<result.length;face++)result[face]=fallbackBlock(state,face);
             return result;
         }
         var faces=TextureVariantRules.quads(model);
@@ -103,6 +142,7 @@ public final class TextureMaterial {
             if(!usableSprite(sprite)) sprite=fallback;
             if(!usableSprite(sprite)) {
                 warnMaterial(state,face,"no usable block-atlas sprite");
+                if(netherMaterials)result[face]=fallbackBlock(state,face);
                 continue;
             }
             int material=registerModelSprite(sprite,rule.forSprite(sprite,faces));
@@ -115,7 +155,7 @@ public final class TextureMaterial {
                     material=bark!=null?bark:fallbackBlock(state,face);
                 }
             }
-            result[face]=material;
+            result[face]=material==UNKNOWN && netherMaterials?fallbackBlock(state,face):material;
         }
         return result;
     }
@@ -132,6 +172,29 @@ public final class TextureMaterial {
     }
 
     public static int lavaSurface() { return LAVA_SURFACE; }
+    public static synchronized int planeWater() {
+        int material=registerModelSprite(Identifier.withDefaultNamespace("block/water_still"),TextureVariantRules.Rule.NONE);
+        return material==UNKNOWN?0:material|(3<<8);
+    }
+    /** Mode 0: baked fallback, 1: untinted, 2: tinted cutout, 3: opaque LOD water. */
+    public static synchronized int planeSurface(BlockState state,int fallback) {
+        if(state==null) {
+            if(fallback==UNKNOWN || fallback<0 || fallback>=SPRITES.length)return 0;
+            return fallback|((fallback==0?2:1)<<8);
+        }
+        int material=block(state,3);
+        if(material==UNKNOWN)return 0;
+        if(state.is(net.minecraft.world.level.block.Blocks.GRASS_BLOCK))return material|(2<<8);
+        // Non-grass tinted models need a dedicated tint source, not their map color.
+        boolean tinted=PLANE_TINTS.computeIfAbsent(state,s -> {
+            var client=net.minecraft.client.Minecraft.getInstance();
+            if(client==null || client.level==null)return isLeaf(s);
+            var faces=TextureVariantRules.quads(client.getModelManager().getBlockStateModelSet().get(s));
+            return faces[3]!=null && faces[3].materialInfo().tintIndex()>=0;
+        });
+        return tinted?0:material|(1<<8);
+    }
+    public static int lavaFace(int face,boolean source) { return face==3 && source?LAVA_SURFACE:LAVA_FLOW; }
 
     private static int registerModelSprite(Identifier name,TextureVariantRules.Rule variants) {
         var key=new ModelMaterial(name,variants);
@@ -191,11 +254,22 @@ public final class TextureMaterial {
     public static synchronized int revision() { return revision; }
     public static synchronized net.minecraft.resources.Identifier sprite(int index) {
         if(index==LAVA_SURFACE) return LAVA_SPRITE;
+        if(index==LAVA_FLOW) return LAVA_FLOW_SPRITE;
         return MODEL_SPRITES[index]!=null?MODEL_SPRITES[index]:net.minecraft.resources.Identifier.withDefaultNamespace("block/"+SPRITES[index]);
     }
+    public static synchronized void beginWorld(boolean nether) {
+        netherMaterials=nether;
+        resetModels();
+    }
+
     public static synchronized void resetModels() {
-        MODEL_STATES.clear(); MODEL_INDICES.clear(); MODEL_WARNINGS.clear();
-        SPRITE_INDICES.values().removeIf(index -> index>=UNKNOWN); java.util.Arrays.fill(VARIANTS,null); java.util.Arrays.fill(MODEL_SPRITES,null); nextModel=LAVA_SURFACE+1; revision++;
+        MODEL_STATES.clear(); PLANE_TINTS.clear(); MODEL_INDICES.clear(); MODEL_WARNINGS.clear();for(int i=0;i<REPRESENTATIVES.length();i++)REPRESENTATIVES.set(i,null);
+        SPRITE_INDICES.values().removeIf(index -> index>LAVA_FLOW);
+        java.util.Arrays.fill(VARIANTS,null); java.util.Arrays.fill(MODEL_SPRITES,null);
+        nextModel=LAVA_FLOW+1;
+        if(netherMaterials)for(String sprite:NETHER_SPRITES)
+            registerModelSprite(Identifier.withDefaultNamespace("block/"+sprite),TextureVariantRules.Rule.NONE);
+        revision++;
     }
     public static int logType(String name) {
         if(name.contains("cherry")) return 18;

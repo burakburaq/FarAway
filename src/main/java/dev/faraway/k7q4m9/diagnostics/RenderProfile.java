@@ -44,6 +44,7 @@ public final class RenderProfile {
         } catch(RuntimeException unavailable) { FarAwayClient.LOGGER.warn("FarAway allocation/thread CPU profiling partially unavailable",unavailable); }
     }
     public void begin() {
+        if(!Diagnostics.enabled()||!Boolean.getBoolean("faraway.verboseFrameProfile")){inside=false;return;}
         long now=System.nanoTime();
         if(windowStart==0) { windowStart=now; gcCount=gcCount(); gcMs=gcMs(); workerSnapshot(); renderThreadAllocationBaseline=allocated(); gcEvents.start(); }
         Arrays.fill(stages,0); frameUploads=frameUploadBytes=0; start=now; inside=true; allocatedStart=allocated();
@@ -58,9 +59,9 @@ public final class RenderProfile {
         queueMax=Math.max(queueMax,queue); queueBytesMax=Math.max(queueBytesMax,bytes); buildQueueMax=Math.max(buildQueueMax,buildQueue); inFlightMax=Math.max(inFlightMax,inFlight);
     }
     public void visibility(long total,long level,long coverage,long behind,long screen,long frustum,long visible) {
-        considered+=total; rejectedLevel+=level; rejectedCoverage+=coverage; rejectedBehind+=behind; rejectedScreen+=screen; rejectedFrustum+=frustum; drawn+=visible;
+        if(!inside)return;considered+=total; rejectedLevel+=level; rejectedCoverage+=coverage; rejectedBehind+=behind; rejectedScreen+=screen; rejectedFrustum+=frustum; drawn+=visible;
     }
-    public void draws(int calls,int changes) { drawCalls+=calls; pipelineChanges+=changes; }
+    public void draws(int calls,int changes) { if(!inside)return;drawCalls+=calls; pipelineChanges+=changes; }
     public void gpu(int stage,long ns) { if(ns>=0) gpu[stage].add(ns); else gpuInvalid++; }
     public void skippedGpu() { gpuSkipped++; }
     public void end() {
@@ -152,13 +153,14 @@ public final class RenderProfile {
     public static final class GpuPassProfile {
         private GpuQueryPool pool;
         private final boolean[] pending=new boolean[8];
-        private final long[] issued=new long[8],values=new long[8];
+        private final long[] issued=new long[8],values=new long[8],epochs=new long[8];
         private long frame;
         private int active=-1;
         private final boolean[] written=new boolean[8];
         private boolean unavailable;
         public void begin(RenderPass pass) {
             active=-1; frame++;
+            if(!Diagnostics.enabled()){if(pool!=null)reset();return;}
             if(unavailable) return;
             try {
                 if(pool==null) {
@@ -175,11 +177,13 @@ public final class RenderProfile {
                         values[i]=value.getAsLong();
                     }
                     if(!ready) continue;
-                    for(int i=0;i<4;i++) RenderProfile.INSTANCE.gpu(i,values[i*2+1]-values[i*2]);
+                    if(epochs[slot]!=Diagnostics.epoch()){pending[slot]=false;continue;}
+                    for(int i=0;i<4;i++) if(Boolean.getBoolean("faraway.verboseFrameProfile"))RenderProfile.INSTANCE.gpu(i,values[i*2+1]-values[i*2]);
+                    Diagnostics.record(Diagnostics.Metric.OPAQUE,values[1]-values[0]);
                     pending[slot]=false;
                 }
-                if((frame&7)!=0) return;
-                for(int slot=0;slot<8;slot++) if(!pending[slot]) { active=slot; java.util.Arrays.fill(written,false); return; }
+
+                for(int slot=0;slot<8;slot++) if(!pending[slot]) { active=slot;epochs[slot]=Diagnostics.epoch();java.util.Arrays.fill(written,false); return; }
                 RenderProfile.INSTANCE.skippedGpu();
             } catch(RuntimeException failure) { disable(failure); }
         }
@@ -246,16 +250,72 @@ public final class RenderProfile {
         private int cursor,size;
         private long count,sum,max;
         public TimingWindow(int capacity) { if(capacity<1) throw new IllegalArgumentException("capacity"); samples=new long[capacity]; }
-        public void add(long ns) { ns=Math.max(0,ns); samples[cursor]=ns; cursor=(cursor+1)%samples.length; size=Math.min(size+1,samples.length); count++; sum+=ns; max=Math.max(max,ns); }
+        public void add(long ns) { ns=Math.max(0,ns); if(size==samples.length)sum-=samples[cursor];samples[cursor]=ns; cursor=(cursor+1)%samples.length; size=Math.min(size+1,samples.length); count++; sum+=ns; max=Math.max(max,ns); }
         public Summary summary() {
             long[] sorted=Arrays.copyOf(samples,size); Arrays.sort(sorted);
-            return new Summary(count,size,count==0?0:(double)sum/count,max,percentile(sorted,.5),percentile(sorted,.95),percentile(sorted,.99));
+            return new Summary(count,size,size==0?0:(double)sum/size,size==0?0:sorted[size-1],percentile(sorted,.5),percentile(sorted,.95),percentile(sorted,.99),percentile(sorted,.999));
         }
         private static long percentile(long[] a,double p) { return a.length==0?0:a[(int)Math.ceil(a.length*p)-1]; }
         public void clear() { cursor=size=0; count=sum=max=0; }
-        public record Summary(long count,int retained,double meanNs,long maxNs,long p50Ns,long p95Ns,long p99Ns) {
+        public record Summary(long count,int retained,double meanNs,long maxNs,long p50Ns,long p95Ns,long p99Ns,long p999Ns) {
             @Override public String toString() { return milliseconds(); }
-            public String milliseconds() { return String.format(java.util.Locale.ROOT,"n=%d retained=%d avg=%.3f p50=%.3f p95=%.3f p99=%.3f max=%.3fms",count,retained,meanNs/1e6,p50Ns/1e6,p95Ns/1e6,p99Ns/1e6,maxNs/1e6); }
+            public String milliseconds() { return String.format(java.util.Locale.ROOT,"n=%d retained=%d avg=%.3f p50=%.3f p95=%.3f p99=%.3f p999=%.3f max=%.3fms",count,retained,meanNs/1e6,p50Ns/1e6,p95Ns/1e6,p99Ns/1e6,p999Ns/1e6,maxNs/1e6); }
         }
     }
+    /** Render-thread allocation diagnostics; no GPU queries and no per-frame sampling. */
+    public static final class PageStats {
+        public record Resource(String name,long capacity,long end,long live,long reserved,long largestHole) {
+            long holes(){return Math.max(0,end-reserved);}
+            long tail(){return Math.max(0,capacity-end);}
+            private double percent(long value){return capacity==0?0:value*100.0/capacity;}
+            String describe(){return String.format(java.util.Locale.ROOT,"%s{cap=%d live=%.1f%% reserved=%.1f%% holes=%.1f%% tail=%.1f%% largestHole=%d}",name,capacity,percent(live),percent(reserved),percent(holes()),percent(tail()),largestHole);}
+        }
+        public record Usage(long bytes,int tiles,java.util.List<Resource> resources) {
+            public Usage{resources=java.util.List.copyOf(resources);}
+        }
+        private final String type;
+        private long opens,intervalOpens,reduced,budgetFailures,lastOpenAt,growths,growthInterval;
+        private String lastGrowth="none";
+        private String lastOpen="none";
+        public PageStats(String type){this.type=type;}
+        public void budgetFailed(){budgetFailures++;}
+        public void grew(String buffer,int oldCapacity,int capacity,long bytes){growths++;growthInterval++;lastGrowth=buffer+":"+oldCapacity+"->"+capacity+" copiedBytes="+bytes;}
+        public void opened(long[] request,java.util.List<Usage> previous,Usage allocation,boolean budgetReduced) {
+            opens++;intervalOpens++;lastOpenAt=System.nanoTime();if(budgetReduced)reduced++;
+            int n=request.length,fragmented=0;long[] blocked=new long[n],free=new long[n];
+            for(var page:previous) {
+                boolean fitsTotal=true;
+                for(int i=0;i<n;i++) {
+                    var r=page.resources().get(i);
+                    if(request[i]>r.tail())blocked[i]++;
+                    long available=r.tail()+r.holes();free[i]+=available;
+                    fitsTotal&=request[i]<=available;
+                }
+                if(fitsTotal)fragmented++;
+            }
+            boolean distributed=!previous.isEmpty();for(int i=0;i<n;i++)distributed&=request[i]<=free[i];
+            var reason=new StringBuilder("previousPages=").append(previous.size()).append(" request=[");
+            for(int i=0;i<n;i++){if(i>0)reason.append(' ');reason.append(allocation.resources().get(i).name()).append('=').append(request[i]);}
+            reason.append("] tailBlockedPages=[");
+            for(int i=0;i<n;i++){if(i>0)reason.append(' ');reason.append(allocation.resources().get(i).name()).append('=').append(blocked[i]);}
+            reason.append("] fragmentedPages=").append(fragmented).append(" distributedFree=").append(distributed)
+                .append(" budgetReduced=").append(budgetReduced).append(" allocated=[");
+            for(var r:allocation.resources())reason.append(r.name()).append('=').append(r.capacity()).append(' ');
+            lastOpen=reason.append(']').toString();
+        }
+        public String report(java.util.List<Usage> pages) {
+            long bytes=0;int tiles=0;for(var p:pages){bytes+=p.bytes();tiles+=p.tiles();}
+            var out=new StringBuilder(String.format(java.util.Locale.ROOT,"type=%s pages=%d tiles=%d pageMiB=%.2f opensTotal=%d opensInterval=%d budgetReducedInterval=%d budgetFailuresInterval=%d lastOpenAgeS=%.1f lastOpen={%s} totals=[",type,pages.size(),tiles,bytes/1048576.0,opens,intervalOpens,reduced,budgetFailures,lastOpenAt==0?0:(System.nanoTime()-lastOpenAt)/1e9,lastOpen));
+            if(!pages.isEmpty())for(int i=0;i<pages.getFirst().resources().size();i++) {
+                long capacity=0,end=0,live=0,reserved=0,largest=0;
+                for(var p:pages){var r=p.resources().get(i);capacity+=r.capacity();end+=r.end();live+=r.live();reserved+=r.reserved();largest=Math.max(largest,r.largestHole());}
+                out.append(new Resource(pages.getFirst().resources().get(i).name(),capacity,end,live,reserved,largest).describe());
+            }
+            out.append("] growthsTotal=").append(growths).append(" growthsInterval=").append(growthInterval).append(" lastGrowth={").append(lastGrowth).append("} occupancy=[");
+            for(int i=0;i<Math.min(8,pages.size());i++){if(i>0)out.append("; ");out.append('p').append(i).append(':');for(var r:pages.get(i).resources())out.append(r.describe());}
+            if(pages.size()>8)out.append("; +").append(pages.size()-8).append(" pages");
+            intervalOpens=reduced=budgetFailures=growthInterval=0;return out.append(']').toString();
+        }
+    }
+
 }

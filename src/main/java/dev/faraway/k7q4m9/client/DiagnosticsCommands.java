@@ -12,6 +12,7 @@ import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import dev.faraway.k7q4m9.diagnostics.FrameRecorder;
+import dev.faraway.k7q4m9.diagnostics.Diagnostics;
 import dev.faraway.k7q4m9.diagnostics.FrameRecorder.GameFpsRecorder;
 import dev.faraway.k7q4m9.diagnostics.FrameRecorder.CoverageRecorder;
 import dev.faraway.k7q4m9.lod.tiles.TileKey;
@@ -23,16 +24,9 @@ public final class DiagnosticsCommands {
     private final FrameRecorder recorder = new FrameRecorder(300_000);
     private final GameFpsRecorder fpsRecorder = new GameFpsRecorder(36_000);
     private final ClientSession session;
-    private long nextLodHudUpdate;
     private final long[] hudFrameTimes=new long[512];
-    private long previousHudFrame,nextHudFpsUpdate;
-    private long nextFrameProfileLog;
     private int hudFrameCount,hudFrameNext;
-    private String hudLowFps="--";
-    private String[] lodHudLines=new String[0];
-    private int[] lodHudColors=new int[19];
-    private String[] lodHudTimes=new String[19];
-    private int[] lodHudTimeColors=new int[19];
+    private long previousHudFrame,previousHudEpoch;
     private int smokePhase;
     private boolean openLodSettings;
     private long smokePhaseStart;
@@ -50,77 +44,146 @@ public final class DiagnosticsCommands {
 
     public void prepareFrame() {
         long now=System.nanoTime();
-        if(Minecraft.getInstance().level==null || previousHudFrame==0 || now-previousHudFrame>2_000_000_000L) {
-            hudFrameCount=0; hudFrameNext=0; hudLowFps="--";
-        } else {
-            hudFrameTimes[hudFrameNext]=now-previousHudFrame; hudFrameNext=(hudFrameNext+1)%hudFrameTimes.length;
-            hudFrameCount=Math.min(hudFrameCount+1,hudFrameTimes.length);
-            if(now>=nextHudFpsUpdate) {
-                long[] sorted=java.util.Arrays.copyOf(hudFrameTimes,hudFrameCount); java.util.Arrays.sort(sorted);
-                int count=Math.max(1,(hudFrameCount+99)/100); double sum=0;
-                for(int i=sorted.length-count;i<sorted.length;i++) sum+=sorted[i];
-                hudLowFps=sum>0?Long.toString(Math.round(1_000_000_000.0*count/sum)):"--";
-                nextHudFpsUpdate=now+1_000_000_000L;
-                if(now>=nextFrameProfileLog && LodSettings.get().enabled()) {
-                    FarAwayClient.LOGGER.info("FarAway frame profile fps={} low1Percent={} samples={} windowFrames={}",Minecraft.getInstance().getFps(),hudLowFps,count,hudFrameCount);
-                    nextFrameProfileLog=now+10_000_000_000L;
-                }
-            }
+        if(previousHudEpoch!=Diagnostics.epoch()){previousHudEpoch=Diagnostics.epoch();previousHudFrame=0;hudFrameCount=hudFrameNext=0;}
+        if(!Diagnostics.enabled()||Minecraft.getInstance().level==null){previousHudFrame=0;return;}
+        if(previousHudFrame!=0&&now-previousHudFrame<2_000_000_000L){
+            long elapsed=now-previousHudFrame;Diagnostics.record(Diagnostics.Metric.FRAME_TIME,elapsed);
+            hudFrameTimes[hudFrameNext]=elapsed;hudFrameNext=(hudFrameNext+1)%hudFrameTimes.length;hudFrameCount=Math.min(hudFrameCount+1,hudFrameTimes.length);
         }
         previousHudFrame=now;
+        captureHud(now);
     }
 
-    private long nextCacheHudUpdate;
-    private java.util.List<String> cacheHudLines=java.util.List.of();
+    private record HudLine(String text,int color) {HudLine(String text){this(text,0xffffffff);}}
+    private record HudSnapshot(long epoch,java.util.List<HudLine> left,java.util.List<String> right,java.util.List<String> cache) {
+        static final HudSnapshot EMPTY=new HudSnapshot(0,java.util.List.of(),java.util.List.of(),java.util.List.of());
+    }
+    private volatile HudSnapshot readyHud=HudSnapshot.EMPTY;
+    private long nextHudCapture;
+    private record PositionedLine(String text,int x,int y,int color) {}
+    private HudSnapshot laidOutHud;
+    private int laidOutWidth,laidOutHeight;
+    private Object laidOutFont;
+    private java.util.List<PositionedLine> hudLayout=java.util.List.of();
+    private void drawHud(net.minecraft.client.gui.GuiGraphicsExtractor graphics,Minecraft client,HudSnapshot hud){
+        int width=graphics.guiWidth(),height=graphics.guiHeight();
+        if(laidOutHud!=hud||laidOutWidth!=width||laidOutHeight!=height||laidOutFont!=client.font){
+            var layout=new java.util.ArrayList<PositionedLine>();int maxRows=Math.max(1,(height-10)/10),leftWidth=0,rightWidth=0;
+            for(var line:hud.left())leftWidth=Math.max(leftWidth,client.font.width(line.text()));
+            for(var line:hud.right())rightWidth=Math.max(rightWidth,client.font.width(line));
+            for(int i=0;i<hud.left().size();i++){var line=hud.left().get(i);layout.add(new PositionedLine(line.text(),5+(i/maxRows)*(leftWidth+10),5+(i%maxRows)*10,line.color()));}
+            for(int i=0;i<hud.right().size();i++){var line=hud.right().get(i);layout.add(new PositionedLine(line,width-5-(i/maxRows)*(rightWidth+10)-client.font.width(line),5+(i%maxRows)*10,0xffffffff));}
+            int cacheY=hud.right().isEmpty()?5:5+(hud.right().size()%maxRows)*10+10,cacheRight=width-5;
+            if(hud.right().size()>=maxRows||cacheY+hud.cache().size()*10>height){cacheY=5;cacheRight-=Math.max(1,(hud.right().size()+maxRows-1)/maxRows)*(rightWidth+10);}
+            for(int i=0;i<hud.cache().size();i++){var line=hud.cache().get(i);layout.add(new PositionedLine(line,cacheRight-client.font.width(line),cacheY+i*10,0xffffffff));}
+            hudLayout=java.util.List.copyOf(layout);laidOutHud=hud;laidOutWidth=width;laidOutHeight=height;laidOutFont=client.font;
+        }
+        for(var line:hudLayout)graphics.text(client.font,line.text(),line.x(),line.y(),line.color(),true);
+    }
+    private void captureHud(long now){
+        if(now<nextHudCapture&&readyHud.epoch()==Diagnostics.epoch())return;
+        nextHudCapture=now+Diagnostics.period();long token=Diagnostics.epoch();
+        var client=Minecraft.getInstance();var settings=LodSettings.get();var preview=session.renderer();
+        var metrics=preview.hudMetrics();var resource=preview.metrics();var counters=preview.hiZCounters();var stages=preview.triangleStages();
+        var cacheConfig=LodSettings.diskCache();var cache=cacheConfig.detailsHud()?session.diskCacheHudStats():null;
+        var scheduler=preview.schedulerSnapshot().diagnostics();var pool=preview.tileGenPoolSnapshot();
+        var timings=preview.lodTimingSnapshot();var types=preview.representationTimingSnapshot();
+        long calls=preview.drawCallsPerSecond(),indirect=preview.indirectCommandsPerFrame(),workers=preview.activeWorkerLimit(),workerLimit=LodSettings.workerLimit();
+        long used=Runtime.getRuntime().totalMemory()-Runtime.getRuntime().freeMemory(),maximum=Runtime.getRuntime().maxMemory();
+        int fps=client.getFps();long[] frameTimes=java.util.Arrays.copyOf(hudFrameTimes,hudFrameCount);boolean hiZ=LodSettings.hiZActive();
+        long prePlanes=preview.prePlaneTiles(),preVoxels=preview.preVoxelTiles();
+        Diagnostics.offerHud(()->{
+            var left=new java.util.ArrayList<HudLine>();var right=new java.util.ArrayList<String>();
+            var locale=java.util.Locale.ROOT;
+            if(settings.performanceHud()){
+                java.util.Arrays.sort(frameTimes);int count=Math.max(1,(frameTimes.length+99)/100);double worst=0;
+                for(int i=Math.max(0,frameTimes.length-count);i<frameTimes.length;i++)worst+=frameTimes[i];
+                String low=worst>0?Long.toString(Math.round(1e9*count/worst)):"--";
+                left.add(new HudLine("FPS:"+fps+", 1%:"+low));left.add(new HudLine(String.format(locale,"Mem: %.1f/%.1fG",used/1073741824.0,maximum/1073741824.0)));
+                left.add(new HudLine("VRAM: "+resource.gpuBytes()/1048576+"/"+Math.round(settings.vramGiB()*1024)+"M"));left.add(new HudLine(""));left.add(new HudLine("Workers: "+workers+"/"+workerLimit));left.add(new HudLine(""));
+            }
+            var triangleMode=settings.triangleHudMode();
+            if((settings.enabled()||settings.renderTiles())&&triangleMode!=LodSettings.TriangleHudMode.OFF){
+                if(!left.isEmpty())left.add(new HudLine(""));
+                long active=hiZ&&counters!=null?counters.activeTriangles():stages.active(),frustum=hiZ&&counters!=null?counters.frustumTriangles():stages.frustum(),faces=hiZ&&counters!=null?counters.preTriangles():stages.backface();
+                String rendered=hiZ?(counters==null?"--":groupDigits(counters.postTriangles())):groupDigits(settings.drawCalls()?faces:0);
+                left.add(new HudLine("Triangle Counts:"));left.add(new HudLine(groupDigits(metrics.ramTriangles())+" on CPU"));left.add(new HudLine(groupDigits(metrics.residentTriangles())+" on GPU"));
+                if(triangleMode==LodSettings.TriangleHudMode.DETAILED){
+                    for(String line:java.util.List.of(groupDigits(active)+" active","",groupDigits(frustum)+" post frustum culling",groupDigits(faces)+" post backface culling",rendered+" rendered","",stageCulled(active,frustum,"frustum"),stageCulled(frustum,faces,"backface"),hiZ?(counters==null?"-- Hi-Z culled":stageCulled(counters.preTriangles(),counters.postTriangles(),"Hi-Z")):"0 Hi-Z culled (0.0%)","","Horizontal Samples:",groupDigits(metrics.residentSamples())+" in memory",groupDigits(metrics.residentSamples())+" on GPU",hiZ?(counters==null?"-- final":groupDigits(counters.postSamples())+" final"):groupDigits(settings.drawCalls()?metrics.renderedSamples():0)+" final",hiZ?(counters==null?"--% culled":culledLabel(counters.sampleCulled())):"0.0% culled"))left.add(new HudLine(line));
+                }else left.add(new HudLine(rendered+" rendered"));
+            }
+            if(settings.tileDetailHud()){
+                left.add(new HudLine(""));left.add(new HudLine("LoD (avg ms/sector)"));
+                for(var timing:types)left.add(new HudLine(timing.type()+" "+timing.tileCount()+"t: "+Math.round(timing.averageMsPerSector())+"ms"));
+                for(int level=0;level<19;level++){
+                    String label="s0t0D"+level+": --";int color=0xffffffff;
+                    for(var timing:timings)if(Integer.numberOfTrailingZeros(timing.detail())==level&&timing.tileCount()>0){long ms=Math.round(timing.averageMsPerSector());label="s"+java.math.BigDecimal.valueOf(timing.sectorCount()).setScale(3,java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()+"t"+timing.tileCount()+"D"+level+": "+ms+"ms";color=ms<500?0xff008000:ms<1000?0xff55ff55:ms<2500?0xffffff55:ms<5000?0xffffaa00:0xffff5555;}
+                    left.add(new HudLine(label,color));
+                }
+            }
+            if(settings.advancedHud()){
+                right.add("Draw Calls/f: "+groupDigits(stages.calls()));right.add("Draw Calls/s: "+groupDigits(calls));right.add("Indirect Commands/f: "+groupDigits(indirect));right.add("");
+                right.addAll(Diagnostics.snapshot().lines());right.addAll(schedulerHudLines(scheduler,now));
+                if(settings.generation().poolEnabled()){right.add("");right.add("Waiting Tiles: "+pool.waiting()+"/"+pool.limit());right.add(String.format(locale,"Waiting Tile Memory: %.1f/%d MB",pool.bytes()/1048576.0,pool.byteLimit()/1048576));}
+            }
+            if(settings.hiZDetailsHud()){
+                boolean drawing=settings.renderTiles()&&settings.drawCalls();String pp=!drawing?"0":hiZ?(counters==null?"--":groupDigits(counters.prePlanes())):groupDigits(prePlanes),pv=!drawing?"0":hiZ?(counters==null?"--":groupDigits(counters.preVoxels())):groupDigits(preVoxels);
+                java.util.Collections.addAll(right,"","Pre Hi-Z","Plane Tiles: "+pp,"Heightmap/Voxel Tiles: "+pv,"","Post Hi-Z","Plane Tiles: "+(hiZ?(counters==null?"--":groupDigits(counters.postPlanes())):pp),"Heightmap/Voxel Tiles: "+(hiZ?(counters==null?"--":groupDigits(counters.postVoxels())):pv));
+            }
+            var cacheLines=cacheConfig.detailsHud()?diskCacheHudLines(cacheConfig,cache):java.util.List.<String>of();
+            if(Diagnostics.enabled()&&token==Diagnostics.epoch())readyHud=new HudSnapshot(token,java.util.List.copyOf(left),java.util.List.copyOf(right),cacheLines);
+        });
+    }
 
-    private java.util.List<String> diskCacheHudLines(long now) {
-        if(nextCacheHudUpdate!=0 && now-nextCacheHudUpdate<0)return cacheHudLines;
-        nextCacheHudUpdate=now+1_000_000_000L;
-        var config=LodSettings.diskCache();
-        if(!config.enabled())return cacheHudLines=java.util.List.of("Persistent Cache: Off");
-        var hud=session.diskCacheHudStats();
-        if(hud==null)return cacheHudLines=java.util.List.of("Persistent Cache: Unavailable");
+
+    private static java.util.List<String> diskCacheHudLines(dev.faraway.k7q4m9.lod.cache.DiskCacheSettings config,dev.faraway.k7q4m9.lod.cache.LodDiskCache.HudStats hud) {
+        if(!config.enabled())return java.util.List.of("Persistent Cache: Off");
+        if(hud==null)return java.util.List.of("Persistent Cache: Unavailable");
         var disk=hud.disk();
         var read=hud.read();
         long requests=hud.hits()+hud.misses();
-        String hitRate=requests==0?"--":String.format(java.util.Locale.ROOT,"%.1f%%",100.0*hud.hits()/requests);
-        String quota=config.limitBytes()==Long.MAX_VALUE?"Unlimited":cacheSize(config.limitBytes());
-        return cacheHudLines=java.util.List.of(
-            "Persistent Cache (5s I/O)",
-            "Disk: "+cacheSize(disk.databaseFileBytes()+disk.walBytes()+disk.shmBytes())+
-                " | DB quota: "+cacheSize(disk.physicalBytes())+" / "+quota,
-            "WAL: "+cacheSize(disk.walBytes())+" | SHM: "+cacheSize(disk.shmBytes())+" | Reusable: "+cacheSize(disk.reusableBytes()),
-            cacheRate("Read",hud.reads()),cacheRate("Write",hud.writes()),cacheRate("Migration",hud.migrations()),
-            "Hit: "+groupDigits(hud.hits())+" | Miss: "+groupDigits(hud.misses())+" | "+hitRate,
-            cacheQueue("Read queue",hud.pendingReads(),read.queueBytes(),read.budgetBytes()),
-            cacheQueue("Write queue",hud.pendingWrites(),hud.writeQueueBytes(),hud.writeBudgetBytes()),
-            String.format(java.util.Locale.ROOT,"Wait %.2f | SQL %.2f | Decode %.2f ms",read.queueMs(),read.queryBatchMs(),read.decodeMs()),
-            String.format(java.util.Locale.ROOT,"Encode %.2f | Commit %.2f ms",hud.encodeMs(),hud.commitBatchMs()));
+        var locale=java.util.Locale.ROOT;
+        long database=disk.databaseFileBytes(),total=Math.max(database,disk.totalDiskBytes());
+        String quota=config.limitBytes()==Long.MAX_VALUE?"Unlimited":String.format(locale,"%.2f GB",config.limitBytes()/1073741824.0);
+        String usedPercent=config.limitBytes()==Long.MAX_VALUE?"":String.format(locale," (%.2f%%)",100.0*database/config.limitBytes());
+        var lines=new java.util.ArrayList<String>();
+        lines.add("Persistent Cache");
+        lines.add("Total Disk Usage: "+cacheSize(total));
+        lines.add("Database: "+cacheSize(database)+"/"+quota+usedPercent);
+        if(hud.migrationActive())lines.add(String.format(locale,"Migration: %.0f tiles/s ⋅ %.2f MB/s",
+            hud.migrations().tilesPerSecond(),hud.migrations().bytesPerSecond()/1048576.0));
+        lines.add(cacheQueue("Write queue",hud.pendingWrites(),hud.writeQueueBytes(),hud.writeBudgetBytes()));
+        lines.add(cacheQueue("Read queue",hud.pendingReads(),read.queueBytes(),read.budgetBytes()));
+        lines.add(String.format(locale,"Hit Rate: %.2f%% (%,d/%,d)",requests==0?0:100.0*hud.hits()/requests,hud.hits(),requests));
+        lines.add("");
+        lines.add("Database Write (30s avg)");
+        lines.add(cacheRate("Write",hud.writes()));
+        lines.add(String.format(locale,"Encode: %.2fms ⋅ Commit: %.2fms",hud.encodeMs(),hud.commitBatchMs()));
+        lines.add("");
+        lines.add("Database Read (30s avg)");
+        lines.add(cacheRate("Read",hud.reads()));
+        lines.add(String.format(locale,"Queue Wait: %.2fms",read.queueMs()));
+        lines.add(String.format(locale,"Search: %.2fms ⋅ Decode: %.2fms",read.queryBatchMs(),read.decodeMs()));
+        return java.util.List.copyOf(lines);
     }
 
-    private static int drawRightHud(net.minecraft.client.gui.GuiGraphicsExtractor graphics,Minecraft client,
-                                    java.util.List<String> lines,int right,int y) {
-        for(var line:lines) {
-            graphics.text(client.font,line,right-client.font.width(line),y,0xffffffff,true);
-            y+=10;
-        }
-        return y;
+    private static java.util.List<String> schedulerHudLines(dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.Diagnostics d,long now) {
+        var locale=java.util.Locale.ROOT;
+        return java.util.List.of("",String.format(locale,"Scheduler: %.1f Hz | %.2f ms",now-d.publishedAt()>1_000_000_000L?0:d.hz(),d.totalMs()),
+            String.format(locale,"Plan / Demand: %.2f / %.2f ms",d.planMs(),d.demandMs()),
+            String.format(locale,"Transition / Dispatch: %.2f / %.2f ms",d.transitionMs(),d.dispatchMs()),"Trigger: "+d.reason());
     }
 
     private static String cacheSize(long bytes) {
-        long mib=dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.MIB;
-        if(bytes<1024)return bytes+" B";
-        if(bytes<mib)return String.format(java.util.Locale.ROOT,"%.1f KiB",bytes/1024.0);
-        if(bytes<1024*mib)return String.format(java.util.Locale.ROOT,"%.1f MiB",bytes/(double)mib);
-        return String.format(java.util.Locale.ROOT,"%.2f GiB",bytes/(1024.0*mib));
+        return String.format(java.util.Locale.ROOT,"%.1f MB",bytes/1048576.0);
     }
 
     private static String cacheRate(String name,dev.faraway.k7q4m9.lod.cache.LodDiskCache.Rate rate) {
-        return String.format(java.util.Locale.ROOT,"%s: %.1f tile/s | %.2f MiB/s",name,rate.tilesPerSecond(),rate.bytesPerSecond()/1048576.0);
+        return String.format(java.util.Locale.ROOT,"%s: %.1f tiles/s ⋅ %.2f KB/s",name,rate.tilesPerSecond(),rate.bytesPerSecond()/1024.0);
     }
 
     private static String cacheQueue(String name,int count,long used,long budget) {
-        return String.format(java.util.Locale.ROOT,"%s: %d | %.1f / %.0f MiB",name,count,used/1048576.0,budget/1048576.0);
+        return String.format(java.util.Locale.ROOT,"%s: %d tiles ⋅ %.1f/%.0f MB",name,count,used/1048576.0,budget/1048576.0);
     }
 
     public void register() {
@@ -135,139 +198,9 @@ public final class DiagnosticsCommands {
                     graphics.centeredText(client.font,Component.literal(speed),graphics.guiWidth()/2,graphics.guiHeight()-55,0xffffffff);
                 }
                 if(client.level==null) return;
-                var settings=LodSettings.get();
-                var preview=session.renderer();
-                 boolean showCacheHud=LodSettings.diskCache().detailsHud();
-                 if(!showCacheHud)nextCacheHudUpdate=0;
-                 if(settings.advancedHud() || settings.hiZDetailsHud() || showCacheHud) {
-                     var lines=new java.util.ArrayList<String>();
-                     if(settings.advancedHud()) {
-                         double cpuAvg=dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.cpuAverageNs(),gpuAvg=dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.gpuAverageNs(),submissionAvg=dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.submissionAverageNs();
-                         java.util.Collections.addAll(lines,"Draw Calls/f: "+groupDigits(preview.triangleStages().calls()),
-                             "Draw Calls/s: "+groupDigits(preview.drawCallsPerSecond()),"","Avg: 1s",
-                             timingLabel("CPU Render Time",cpuAvg),timingLabel("GPU Render Time",gpuAvg),timingLabel("Draw Submission Time",submissionAvg));
-                     }
-                     if(settings.hiZDetailsHud()) {
-                         boolean drawing=settings.renderTiles()&&settings.drawCalls(),hiZ=LodSettings.hiZActive();
-                         var tileCounts=preview.hiZCounters();
-                         String prePlanes=!drawing?"0":hiZ?(tileCounts==null?"--":groupDigits(tileCounts.prePlanes())):groupDigits(preview.prePlaneTiles());
-                         String preVoxels=!drawing?"0":hiZ?(tileCounts==null?"--":groupDigits(tileCounts.preVoxels())):groupDigits(preview.preVoxelTiles());
-                         String postPlanes=hiZ?(tileCounts==null?"--":groupDigits(tileCounts.postPlanes())):prePlanes;
-                         String postVoxels=hiZ?(tileCounts==null?"--":groupDigits(tileCounts.postVoxels())):preVoxels;
-                         if(!lines.isEmpty()) lines.add("");
-                         java.util.Collections.addAll(lines,"Pre Hi-Z","Plane Tiles: "+prePlanes,"Heightmap/Voxel Tiles: "+preVoxels,
-                             "","Post Hi-Z","Plane Tiles: "+postPlanes,"Heightmap/Voxel Tiles: "+postVoxels);
-                     }
-                     if(settings.advancedHud() && settings.generation().poolEnabled()) {
-                         var pool=preview.tileGenPoolSnapshot();
-                         java.util.Collections.addAll(lines,"","Waiting Tiles: "+pool.waiting()+"/"+pool.limit(),
-                             String.format(java.util.Locale.ROOT,"Waiting Tile Memory: %.1f/%d MiB",pool.bytes()/1048576.0,pool.byteLimit()/1048576));
-                     }
-                     var cacheLines=showCacheHud?diskCacheHudLines(System.nanoTime()):java.util.List.<String>of();
-                     int right=graphics.guiWidth()-5;
-                     int timingY=drawRightHud(graphics,client,lines,right,5);
-                     if(showCacheHud) {
-                         int cacheRight=right,cacheY=lines.isEmpty()?5:timingY+10;
-                         if(!lines.isEmpty() && cacheY+cacheLines.size()*10>graphics.guiHeight()) {
-                             int mainWidth=lines.stream().mapToInt(client.font::width).max().orElse(0);
-                             int cacheWidth=cacheLines.stream().mapToInt(client.font::width).max().orElse(0);
-                             if(mainWidth+cacheWidth+20<=graphics.guiWidth()) {
-                                 cacheRight=right-mainWidth-10;
-                                 cacheY=5;
-                             }
-                         }
-                         drawRightHud(graphics,client,cacheLines,cacheRight,cacheY);
-                     }
-                 }
-                int y=5;
-                 if(settings.performanceHud()) {
-                    var runtime=Runtime.getRuntime();
-                    double used=(runtime.totalMemory()-runtime.freeMemory())/(1024.0*1024*1024);
-                    double maximum=runtime.maxMemory()/(1024.0*1024*1024);
-                    long gpuUsed=preview.metrics().gpuBytes()/(1024*1024);
-                    long gpuBudget=Math.round(LodSettings.effectiveVramGiB()*1024);
-                    String[] lines={"FPS:"+client.getFps()+", 1%:"+hudLowFps,String.format(java.util.Locale.ROOT,"Mem: %.1f/%.1fG",used,maximum),
-                        "VRAM: "+gpuUsed+"/"+gpuBudget+"M"};
-                    for(String line:lines) { graphics.text(client.font,line,5,y,0xffffffff,true); y+=10; }
-                     y+=10;
-                     graphics.text(client.font,"Workers: "+preview.activeWorkerLimit()+"/"+LodSettings.workerLimit(),5,y,0xffffffff,true); y+=10;
-                }
-                 var triangleMode=settings.triangleHudMode();
-                 if((settings.enabled() || settings.renderTiles()) && triangleMode!=LodSettings.TriangleHudMode.OFF) {
-                    if(y>5) y+=10;
-                     var metrics=preview.hudMetrics();
-                    var counters=preview.hiZCounters();boolean hiZ=LodSettings.hiZActive();
-                    var stages=preview.triangleStages();
-                    long activeTriangles=hiZ&&counters!=null?counters.activeTriangles():stages.active();
-                    long frustumTriangles=hiZ&&counters!=null?counters.frustumTriangles():stages.frustum();
-                    long faceTriangles=hiZ&&counters!=null?counters.preTriangles():stages.backface();
-                     String rendered=hiZ?(counters==null?"--":groupDigits(counters.postTriangles())):groupDigits(settings.drawCalls()?faceTriangles:0);
-                     var lines=new java.util.ArrayList<>(java.util.List.of("Triangle Counts:",groupDigits(metrics.ramTriangles())+" on CPU",
-                         groupDigits(metrics.residentTriangles())+" on GPU"));
-                     if(triangleMode==LodSettings.TriangleHudMode.DETAILED) {
-                         java.util.Collections.addAll(lines,groupDigits(activeTriangles)+" active","",
-                             groupDigits(frustumTriangles)+" post frustum culling",groupDigits(faceTriangles)+" post backface culling",
-                             rendered+" rendered","",stageCulled(activeTriangles,frustumTriangles,"frustum"),
-                             stageCulled(frustumTriangles,faceTriangles,"backface"),
-                             hiZ?(counters==null?"-- Hi-Z culled":stageCulled(counters.preTriangles(),counters.postTriangles(),"Hi-Z")):"0 Hi-Z culled (0.0%)",
-                             "","Horizontal Samples:",groupDigits(metrics.residentSamples())+" in memory",groupDigits(metrics.residentSamples())+" on GPU",
-                             hiZ?(counters==null?"-- final":groupDigits(counters.postSamples())+" final"):groupDigits(settings.drawCalls()?metrics.renderedSamples():0)+" final",
-                             hiZ?(counters==null?"--% culled":culledLabel(counters.sampleCulled())):"0.0% culled");
-                     } else lines.add(rendered+" rendered");
-                    for(String line:lines) { graphics.text(client.font,line,5,y,0xffffffff,true); y+=10; }
-                }
-                 if(settings.tileDetailHud()) {
-                    if(y>5) y+=10;
-                    if(System.nanoTime()>=nextLodHudUpdate) {
-                        nextLodHudUpdate=System.nanoTime()+1_000_000_000L;
-                        var rows=preview.lodTimingSnapshot(); var formatted=new String[19];
-                        for(int level=0;level<formatted.length;level++) {
-                             formatted[level]="s0t0D"+level;
-                            lodHudTimes[level]="--";
-                            lodHudTimeColors[level]=0xffffffff;
-                        }
-                        for(var row:rows) {
-                            int level=Integer.numberOfTrailingZeros(row.detail());
-                             String sectors=java.math.BigDecimal.valueOf(row.sectorCount()).setScale(3,java.math.RoundingMode.HALF_UP).stripTrailingZeros().toPlainString();
-                             formatted[level]="s"+sectors+"t"+row.tileCount()+"D"+level;
-                            if(row.tileCount()>0) {
-                                 long ms=Math.round(row.averageMsPerSector());
-                                lodHudTimes[level]=ms+"ms";
-                                lodHudTimeColors[level]=ms<500?0xff008000:ms<1000?0xff55ff55:
-                                    ms<2500?0xffffff55:ms<5000?0xffffaa00:0xffff5555;
-                            }
-                        }
-                        lodHudLines=formatted;
-                        var progress=preview.lodProgress();
-                        for(int level=0;level<progress.length;level++) {
-                            int planned=progress[level][0],ready=progress[level][1];
-                            lodHudColors[level]=planned==0?0xffff5555:ready>=planned?0xff008000:
-                                (long)ready*10 >= (long)planned*7?0xff55ff55:0xffffff55;
-                        }
-                    }
-                     graphics.text(client.font,"LoD (avg ms/sector)",5,y,0xffffffff,true); y+=10;
-                    for(var timing:preview.representationTimingSnapshot()) {
-                        String type=switch(timing.type()) {
-                            case PLANE -> "Plane";
-                            case VOXEL -> "Voxel";
-                            default -> "Heightmap";
-                        };
-                        graphics.text(client.font,type+" "+timing.tileCount()+"t: "+Math.round(timing.averageMsPerSector())+"ms",5,y,0xffffffff,true);
-                        y+=10;
-                    }
-                    int rowsPerColumn=Math.max(1,(graphics.guiHeight()-y)/10);
-                     int labelWidth=0,timeWidth=0,separatorWidth=client.font.width(": ");
-                    for(String label:lodHudLines) labelWidth=Math.max(labelWidth,client.font.width(label));
-                     for(int i=0;i<lodHudLines.length;i++) timeWidth=Math.max(timeWidth,client.font.width(lodHudTimes[i]));
-                     int columnWidth=labelWidth+separatorWidth+timeWidth+10;
-                    for(int i=0;i<lodHudLines.length;i++) {
-                         int x=5+(i/rowsPerColumn)*columnWidth, rowY=y+(i%rowsPerColumn)*10;
-                         graphics.text(client.font,lodHudLines[i],x,rowY,lodHudColors[i],true);
-                        x+=labelWidth;
-                        graphics.text(client.font,":",x,rowY,0xffffffff,true);
-                         graphics.text(client.font,lodHudTimes[i],x+separatorWidth,rowY,lodHudTimeColors[i],true);
-                    }
-                }
+                if(!Diagnostics.enabled())return;
+                var hud=readyHud;if(hud.epoch()!=Diagnostics.epoch())return;
+                drawHud(graphics,client,hud);
             });
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             KeyBindings.Action shortcut;
@@ -296,8 +229,10 @@ public final class DiagnosticsCommands {
             var faraway=dispatcher.register(literal("faraway")
                 .then(literal("settings").executes(c -> { openLodSettings=true; return 1; }))
                 .then(literal("clear").executes(c -> {
-                    session.clearTiles();
-                    c.getSource().sendFeedback(Component.literal("FarAway tiles cleared."));
+                    var source=c.getSource();
+                    session.clearTilesAndMetrics().thenRun(() -> Minecraft.getInstance().execute(() -> {
+                        source.sendFeedback(Component.literal("FarAway tiles cleared."));
+                    }));
                     return 1;
                 }))
                 .then(literal("cache").then(literal("clear").executes(c -> {
@@ -332,9 +267,6 @@ public final class DiagnosticsCommands {
         return CompressionTest.start(Minecraft.getInstance(),session,writeOnly,
             source::sendFeedback,text -> source.sendError(Component.literal(text)));
     }
-    private static String timingLabel(String name,double ns) {
-        return name+": "+(!Double.isFinite(ns)||ns<0?"--":String.format(java.util.Locale.ROOT,"%.3f",ns/1e6));
-    }
     private static String stageCulled(long before,long after,String stage) {
         long removed=Math.max(0,before-after);double percent=before==0?0:100.0*removed/before;
         return groupDigits(removed)+" "+stage+String.format(java.util.Locale.ROOT," culled (%.1f%%)",percent);
@@ -345,7 +277,7 @@ public final class DiagnosticsCommands {
     }
 
     void onLevelChanged(Minecraft client) {
-        nextCacheHudUpdate=0;
+        nextHudCapture=0;readyHud=HudSnapshot.EMPTY;laidOutHud=null;hudLayout=java.util.List.of();
         if(recorder.active()) save(client,recorder.stop(),"interrupted-level-change");
     }
 

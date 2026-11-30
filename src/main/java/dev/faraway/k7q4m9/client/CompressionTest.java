@@ -28,6 +28,7 @@ public final class CompressionTest {
     }
 
     static int start(Minecraft client,ClientSession session,boolean writeOnly,Consumer<Component> feedback,Consumer<String> error) {
+        if(session.clearingDiskCache()) { error.accept("FarAway is clearing the disk cache.");return 0; }
         if(active!=null) { error.accept("A compression test is already running.");return 0; }
         var server=client.getSingleplayerServer();
         if(server==null || client.player==null || client.level==null) {
@@ -87,6 +88,7 @@ public final class CompressionTest {
                 if(partial!=null)feedback.accept(Component.literal("Files kept in "+partial));
             });
         } finally {
+            run.stopped.complete(null);
             client.execute(() -> unlock(run));
         }
     }
@@ -107,7 +109,15 @@ public final class CompressionTest {
         return true;
     }
 
+    static java.util.concurrent.CompletableFuture<Void> stopForCacheClear() {
+        var run=active;
+        if(run==null)return java.util.concurrent.CompletableFuture.completedFuture(null);
+        cancel();
+        return run.stopped;
+    }
+
     private static final class Run {
+        final java.util.concurrent.CompletableFuture<Void> stopped=new java.util.concurrent.CompletableFuture<>();
         final CameraPose camera;
         volatile boolean cancelled;
         Thread thread;

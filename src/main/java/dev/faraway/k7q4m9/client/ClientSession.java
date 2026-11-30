@@ -32,6 +32,7 @@ final class ClientSession implements AutoCloseable {
     private final java.util.Map<Path,CompletableFuture<Void>> closingCaches=new java.util.HashMap<>();
     private long worldSession;
     private boolean autoStarted,closed;
+    private CompletableFuture<Void> cacheClear;
     private boolean observedGpuSampling=LodSettings.get().gpuSurfaceSampling();
     private boolean observedGpuUnavailable;
     private int observedBlendMaxLod=LodSettings.get().biomeBlendMaxLod();
@@ -71,6 +72,7 @@ final class ClientSession implements AutoCloseable {
         }
         Freecam.disable();
         clearTiles();
+        TextureMaterial.beginWorld(next!=null && net.minecraft.world.level.Level.NETHER.equals(next.dimension()));
         return true;
     }
 
@@ -78,6 +80,12 @@ final class ClientSession implements AutoCloseable {
         CompressionTest.cancel();
         preview.reset();
         autoStarted=false;
+    }
+
+    CompletableFuture<Void> clearTilesAndMetrics() {
+        clearTiles();
+        RenderProfile.INSTANCE.reset();
+        return diskCache==null?CompletableFuture.completedFuture(null):diskCache.resetMetrics();
     }
 
     private LodDiskCache localCache(Minecraft client) {
@@ -103,9 +111,16 @@ final class ClientSession implements AutoCloseable {
         cacheSave=null;
     }
 
+    boolean clearingDiskCache() { return cacheClear!=null && !cacheClear.isDone(); }
+
     CompletableFuture<Void> clearDiskCache(Minecraft client) {
+        if(clearingDiskCache())return cacheClear;
         var cache=localCache(client);
-        return cache==null?CompletableFuture.failedFuture(new IllegalStateException("A local world is required")):cache.clear();
+        if(cache==null)return CompletableFuture.failedFuture(new IllegalStateException("A local world is required"));
+        var testStopped=CompressionTest.stopForCacheClear();
+        cacheClear=cache.clear(testStopped);
+        clearTiles();
+        return cacheClear;
     }
 
     LodDiskCache.HudStats diskCacheHudStats() { return diskCache==null?null:diskCache.hudStats(); }
@@ -142,7 +157,7 @@ final class ClientSession implements AutoCloseable {
             worldResources=null;
             clearTiles();
         }
-        if(CompressionTest.camera()!=null)return;
+        if(CompressionTest.camera()!=null || clearingDiskCache())return;
         var settings=LodSettings.get();
         if(observedBlendMaxLod!=settings.biomeBlendMaxLod()) {
             observedBlendMaxLod=settings.biomeBlendMaxLod();
@@ -169,7 +184,7 @@ final class ClientSession implements AutoCloseable {
     }
 
     void startCoverage(Minecraft client,int radius) {
-        if(closed) return;
+        if(closed || clearingDiskCache()) return;
         if(TileKey.WORLD && preview.isStreaming()) {
             preview.setRadius(radius);
             FarAwayClient.LOGGER.info("FarAway draw radius changed to {} chunks; resident LODs retained",radius);
@@ -199,7 +214,7 @@ final class ClientSession implements AutoCloseable {
                     });
                 preview.startStreaming(world,radius,cache,identity);
                 FarAwayClient.LOGGER.info("Streaming started: radius={} dimension={} generator={} biomeSource={} sampler={} fingerprint={}",
-                    radius,dimension.identifier(),world.generator().getClass().getName(),world.generator().getBiomeSource().getClass().getName(),
+                    preview.metrics().radiusChunks(),dimension.identifier(),world.generator().getClass().getName(),world.generator().getBiomeSource().getClass().getName(),
                     world.mode(),world.fingerprint());
             }));
     }

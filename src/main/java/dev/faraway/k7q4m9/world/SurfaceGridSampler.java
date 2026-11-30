@@ -5,6 +5,7 @@ import dev.faraway.k7q4m9.lod.mesh.TextureMaterial;
 
 /** Supplies globally aligned surface samples, including the caller's tile halo. */
 public interface SurfaceGridSampler {
+    default boolean biomeBlendEnabled(int spacing){return dev.faraway.k7q4m9.client.LodSettings.blendEnabled(spacing);}
     default long seed() { return 0; }
     default VegetationField.Profile vegetationProfile(int biomeId) { return VegetationField.EMPTY_PROFILE; }
     default SurfaceSample sample(int x,int z,int spacing) {

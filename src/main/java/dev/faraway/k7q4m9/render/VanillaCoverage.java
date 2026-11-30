@@ -19,17 +19,22 @@ import net.minecraft.world.level.levelgen.Heightmap;
 
 /** Current drawable vanilla surface columns, never a configured render-distance hole. */
 public final class VanillaCoverage {
-    public static final int WIDTH=128, WORDS=WIDTH*WIDTH/32, BYTES=16+WORDS*8;
+    public static final int WIDTH=128, WORDS=WIDTH*WIDTH/32;
+    private static final int SECTION_WIDTH=64,SECTION_HEIGHT=16,SECTION_OFFSET=(WIDTH-SECTION_WIDTH)/2;
+    private static final int SECTION_WORDS=SECTION_WIDTH*SECTION_WIDTH*SECTION_HEIGHT/32;
+    public static final int BYTES=16+WORDS*8+SECTION_WORDS*4;
     private final LongOpenHashSet columns=new LongOpenHashSet();
     private final LinkedHashMap<Long,Surface> surfaces=new LinkedHashMap<>(256,.75f,true);
     private final int[] bits=new int[WORDS],seamBits=new int[WORDS];
     private final ByteBuffer upload=ByteBuffer.allocate(BYTES).order(ByteOrder.nativeOrder());
     private int originX,originZ,ready;
+    private final int[] sectionBits=new int[SECTION_WORDS];
+    private boolean volume;
     private final BlockPos.MutableBlockPos cursor=new BlockPos.MutableBlockPos();
     private final SodiumCoverage sodiumCoverage=new SodiumCoverage();
     private final LongOpenHashSet drawnSections=new LongOpenHashSet();
 
-    public void reset() { surfaces.clear(); columns.clear(); Arrays.fill(bits,0); ready=0; }
+    public void reset() { surfaces.clear(); columns.clear(); Arrays.fill(bits,0); Arrays.fill(sectionBits,0); volume=false; ready=0; }
     public int readyColumns() { return ready; }
     private boolean ready(int x,int z) {
         int mx=x-originX,mz=z-originZ;
@@ -68,21 +73,38 @@ public final class VanillaCoverage {
         }
         return result;
     }
+    private int sectionIndex(int x,int y,int z) {
+        int mx=x-originX-SECTION_OFFSET,mz=z-originZ-SECTION_OFFSET;
+        if(mx<0 || mz<0 || mx>=SECTION_WIDTH || mz>=SECTION_WIDTH || y<0 || y>=SECTION_HEIGHT)return -1;
+        return (mz*SECTION_WIDTH+mx)*SECTION_HEIGHT+y;
+    }
+
     boolean covers(net.minecraft.world.phys.AABB bounds) {
+        if(volume)return false;
         int x0=Math.floorDiv((int)Math.floor(bounds.minX),16)-originX,z0=Math.floorDiv((int)Math.floor(bounds.minZ),16)-originZ;
         int x1=Math.floorDiv((int)Math.ceil(bounds.maxX)-1,16)-originX,z1=Math.floorDiv((int)Math.ceil(bounds.maxZ)-1,16)-originZ;
         if(x0<0||z0<0||x1>=WIDTH||z1>=WIDTH)return false;
         for(int z=z0;z<=z1;z++)for(int x=x0;x<=x1;x++){int i=z*WIDTH+x;if((bits[i>>>5]&(1<<(i&31)))==0)return false;}
         return true;
     }
-    public void update(Minecraft client) {
+    public void update(Minecraft client,boolean volume) {
+        this.volume=volume;
         Arrays.fill(bits,0); columns.clear(); ready=0;
+        if(volume)Arrays.fill(sectionBits,0);
         var camera=dev.faraway.k7q4m9.client.Freecam.planPosition(client.gameRenderer.mainCamera().blockPosition());
         originX=Math.floorDiv(camera.getX(),16)-WIDTH/2;
         originZ=Math.floorDiv(camera.getZ(),16)-WIDTH/2;
         sodiumCoverage.collect(drawnSections);
         if(client.level!=null) {
             for(long section:drawnSections)columns.add(ChunkPos.fromSectionNode(section));
+            if(volume) {
+                for(long section:drawnSections) {
+                    int index=sectionIndex(SectionPos.x(section),SectionPos.y(section),SectionPos.z(section));
+                    if(index>=0)sectionBits[index>>>5]|=1<<(index&31);
+                }
+                ready=columns.size();
+                return;
+            }
             for(long key:columns) {
                 int x=ChunkPos.getX(key),z=ChunkPos.getZ(key),mx=x-originX,mz=z-originZ;
                 if(mx<0 || mz<0 || mx>=WIDTH || mz>=WIDTH) continue;
@@ -117,9 +139,11 @@ public final class VanillaCoverage {
             seamBits[index>>>5]|=1<<(index&31);
         }
         upload.clear();
-        upload.putInt(originX).putInt(originZ).putInt(WIDTH).putInt(0);
+        upload.putInt(originX).putInt(originZ).putInt(WIDTH).putInt(volume?1:0);
         for(int word:bits) upload.putInt(word);
         for(int word:seamBits) upload.putInt(word);
+        if(volume)for(int word:sectionBits)upload.putInt(word);
+        else upload.position(BYTES);
         return upload.flip();
     }
     private Surface surface(LevelChunk chunk,long hash) {
@@ -178,5 +202,6 @@ public final class VanillaCoverage {
     /** Changes whenever the client replaces chunk data or changes a block on its outer face. */
     public interface ChunkBorderRevision {
         long faraway$borderRevision();
+        default long faraway$treeRevision(){return Long.MIN_VALUE;}
     }
 }

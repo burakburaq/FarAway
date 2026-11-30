@@ -1,6 +1,7 @@
 package dev.faraway.k7q4m9.world;
 
 import dev.faraway.k7q4m9.mixin.NoiseGeneratorAccess;
+import dev.faraway.k7q4m9.lod.tiles.DimensionTile.Nether;
 import java.util.concurrent.CancellationException;
 import java.util.function.BooleanSupplier;
 import java.util.function.Predicate;
@@ -82,6 +83,149 @@ final class NoiseColumns {
         }
         for(int i=0;i<scans.length;i++) if(scans[i]!=null) result[i]=scans[i].column(world.heights().getMinY());
         return result;
+    }
+
+    dev.faraway.k7q4m9.lod.tiles.DimensionTile.End endTile(dev.faraway.k7q4m9.lod.tiles.TileKey key,BooleanSupplier cancelled) {
+        int spacing=key.spacing(),stride=key.blocks()/spacing+2;
+        int startX=key.originX()-spacing,startZ=key.originZ()-spacing;
+        int nodes=(maxY+1-minY)/4+1;
+        var area=new DensityVolume(stride,nodes,stride,startX,minY,startZ,spacing,4,spacing);
+        var settings=world.noiseGenerator().generatorSettings().value();
+        var offsets=new int[stride*stride+1];
+        var spans=new it.unimi.dsi.fastutil.shorts.ShortArrayList();
+        try(var chunk=new NoiseChunk(world.randomState(),null,settings,generator.faraway$globalFluidPicker().get(),Blender.empty(),area)) {
+            var density=chunk.cachingSamplers().get(settings.noiseRouter().finalDensity());
+            try(var samples=density.sampleVolume(area)) {
+                for(int z=0;z<stride;z++)for(int x=0;x<stride;x++) {
+                    check(cancelled);
+                    int open=-1;
+                    for(int node=0;node<nodes-1;node++) {
+                        boolean low=samples.get(area.indexUnchecked(x,node,z))>0;
+                        boolean high=samples.get(area.indexUnchecked(x,node+1,z))>0;
+                        int y=minY+node*4;
+                        if(low==high) {
+                            if(low && open<0)open=y;
+                            if(!low && open>=0) { spans.add((short)(open|(y<<8)));open=-1; }
+                        } else {
+                            var band=new DensityVolume(1,4,1,area.blockX(x),y,area.blockZ(z));
+                            try(var exact=density.sampleVolume(band)) {
+                                for(int dy=0;dy<4;dy++) {
+                                    boolean solid=exact.get(dy)>0;
+                                    if(solid && open<0)open=y+dy;
+                                    if(!solid && open>=0) { spans.add((short)(open|((y+dy)<<8)));open=-1; }
+                                }
+                            }
+                        }
+                    }
+                    if(open>=0)spans.add((short)(open|((maxY+1)<<8)));
+                    offsets[z*stride+x+1]=spans.size();
+                }
+            }
+        }
+        return new dev.faraway.k7q4m9.lod.tiles.DimensionTile.End(offsets,spans.toShortArray());
+    }
+
+    Nether netherTile(dev.faraway.k7q4m9.lod.tiles.TileKey key,
+                      java.util.function.Function<ChunkPos,net.minecraft.world.level.chunk.ProtoChunk> buildChunk,
+                      BiomeManager biomes,WorldGenerationContext generation,BooleanSupplier cancelled) {
+        int spacing=key.spacing(),stride=key.blocks()/spacing+2,columns=stride*stride;
+        int startX=key.originX()-spacing,startZ=key.originZ()-spacing;
+        int step=Math.min(spacing,4),layers=(maxY+1-minY)/step,words=Math.ceilDiv(layers,64);
+        var solid=new long[columns*words];var lava=new long[solid.length];
+        boolean detail=spacing<=2;
+        var colors=new byte[Math.ceilDiv(columns*layers,2)];
+        var result=new Nether(step,solid,lava,colors);
+        if(detail) {
+            var raw=new java.util.HashMap<Long,net.minecraft.world.level.chunk.ProtoChunk>();
+            var pos=new net.minecraft.core.BlockPos.MutableBlockPos();
+            for(int z=0;z<stride;z++)for(int x=0;x<stride;x++) {
+                check(cancelled);
+                int wx=startX+x*spacing,wz=startZ+z*spacing;
+                var source=new ChunkPos(wx>>4,wz>>4);
+                var chunk=raw.computeIfAbsent(source.pack(),unused -> buildChunk.apply(source));
+                for(int y=0;y<layers;y++) {
+                    int blockY=y==layers-1?maxY:minY+y*step;
+                    var state=chunk.getBlockState(pos.set(wx,blockY,wz));
+                    setNether(result,z*stride+x,y,Nether.id(state));
+                }
+            }
+        } else {
+            var settings=world.noiseGenerator().generatorSettings().value();
+            var area=new DensityVolume(stride,layers,stride,startX,minY,startZ,spacing,step,spacing);
+            try(var chunk=new NoiseChunk(world.randomState(),null,settings,generator.faraway$globalFluidPicker().get(),Blender.empty(),area)) {
+                var density=chunk.cachingSamplers().get(settings.noiseRouter().finalDensity());
+                try(var values=density.sampleVolume(area)) {
+                    for(int z=0;z<stride;z++)for(int x=0;x<stride;x++) {
+                        check(cancelled);
+                        int wx=area.blockX(x),wz=area.blockZ(z);
+                        for(int y=0;y<layers;y++) {
+                            var state=chunk.aquifer().computeSubstance(wx,area.blockY(y),wz,values.get(area.indexUnchecked(x,y,z)));
+                            int id=y==layers-1?Nether.BEDROCK:state==null?Nether.ROCK:Nether.id(state);
+                            setNether(result,z*stride+x,y,id);
+                        }
+                    }
+                }
+                try(var profile=WorldgenProfiler.scope(Phase.SURFACE)) {
+                    var context=MaterialRuleContextAccess.faraway$create(world.randomState().surfaceSystem(),world.randomState(),
+                        area,chunk.cachingSamplers(),biomes::getBiome,generation,world.generator().getBiomeSource().possibleBiomes());
+                    var rule=settings.materialRule().value().compile(context);
+                    applyNetherSurfaces(result,area,rule,(MaterialRuleContextAccess)(Object)context,cancelled);
+                }
+            }
+        }
+        return result;
+    }
+
+    private static void applyNetherSurfaces(Nether tile,DensityVolume area,RuleEvaluator rule,MaterialRuleContextAccess context,
+                                           BooleanSupplier cancelled) {
+        int layers=tile.layers(),step=tile.step();
+        for(int z=0;z<area.sizeZ();z++)for(int x=0;x<area.sizeX();x++) {
+            check(cancelled);
+            int wx=area.blockX(x),wz=area.blockZ(z),column=z*area.sizeX()+x;
+            // The sparse path applies the rules at each rock run's floor and ceiling.
+            // Depths are expressed in blocks even when samples are four blocks apart.
+            context.faraway$updateXZ(wx,wz,0,0);
+            for(int first=0;first<layers;) {
+                int id=tile.state(column,first);
+                if(id==Nether.AIR || Nether.isLava(id)) { first++;continue; }
+                int end=first+1;
+                while(end<layers) {
+                    int next=tile.state(column,end);
+                    if(next==Nether.AIR || Nether.isLava(next))break;
+                    end++;
+                }
+                int depth=(end-first)*step,liquid=end;
+                while(liquid<layers && Nether.isLava(tile.state(column,liquid)))liquid++;
+                int liquidY=liquid==end?Integer.MIN_VALUE:area.minBlockY()+liquid*step;
+                if(first<end-1)
+                    applyNetherMaterial(tile,column,first,wx,area.blockY(first),wz,depth,1,liquidY,rule,context);
+                int floorY=area.blockY(end-1);
+                applyNetherMaterial(tile,column,end-1,wx,floorY,wz,1,depth,liquidY,rule,context);
+                first=end;
+            }
+        }
+    }
+
+    private static void applyNetherMaterial(Nether tile,int column,int layer,int x,int y,int z,int above,int below,int waterY,
+                                            RuleEvaluator rule,MaterialRuleContextAccess context) {
+        if(tile.state(column,layer)==Nether.BEDROCK)return;
+        context.faraway$updateY(above,below,waterY,y);
+        var state=rule.tryApply(x,y,z);
+        if(state!=null)setNether(tile,column,layer,Nether.id(state));
+    }
+
+    private static void setNether(Nether tile,int column,int y,int id) {
+        if(id==0)return;
+        int index=column*tile.words()+(y>>>6);
+        long bit=1L<<(y&63);
+        if(Nether.isLava(id)) {
+            tile.solid()[index]&=~bit;
+            tile.lava()[index]|=bit;
+        } else tile.solid()[index]|=bit;
+        if(tile.material()!=null && id>Nether.LAVA) {
+            int cell=column*tile.layers()+y,shift=(cell&1)*4;
+            tile.material()[cell>>>1]=(byte)((tile.material()[cell>>>1]&~(15<<shift))|(id<<shift));
+        }
     }
 
     static boolean isLava(BlockState state) { return state.is(Blocks.LAVA) || state.getFluidState().is(FluidTags.LAVA); }

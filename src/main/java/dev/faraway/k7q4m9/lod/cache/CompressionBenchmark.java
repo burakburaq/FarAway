@@ -59,13 +59,7 @@ public final class CompressionBenchmark {
         return level;
     }
 
-    public static String profileName(Profile profile) {
-        return switch(profile.codec()) {
-            case NONE -> "none";
-            case LZ4 -> profile.level()==0?"lz4-fast":"lz4-hc-"+profile.level();
-            case ZSTD -> profile.level()<0?"zstd-fast-"+(-profile.level()):"zstd-"+profile.level();
-        };
-    }
+    public static String profileName(Profile profile) { return profile.profileName(); }
 
     public static Report run(Path directory,CompressionScene scene,List<Profile> profiles,DiskCacheSettings.Workers workers,
                              boolean writeOnly,BooleanSupplier cancelled,Consumer<Component> progress) throws Exception {

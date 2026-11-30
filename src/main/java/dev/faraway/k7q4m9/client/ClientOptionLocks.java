@@ -16,20 +16,21 @@ public final class ClientOptionLocks {
     public static final int SODIUM_THREADS=0;
     public static final boolean BLOCK_FACE_CULLING=true, ENTITY_CULLING=true;
     public static final FilterMode TEXEL_INTERPOLATION=FilterMode.NEAREST;
-    private static final int DISTANCE=12, CLOUD_DISTANCE=32, VANILLA_BIOME_BLEND=0;
+    private static final int CLOUD_DISTANCE=32, VANILLA_BIOME_BLEND=0;
     private static final CloudStatus CLOUDS=CloudStatus.FANCY;
     private static final boolean SMOOTH_LIGHTING=true;
     private static final double CHUNK_FADE_SECONDS=0.0;
     private static final ThreadLocal<Boolean> OPTIONS_IO=new ThreadLocal<>();
     private static volatile Map<OptionInstance<?>,Object> vanilla=Map.of();
     private static volatile OptionInstance<Integer> mipmapOption;
+    private static volatile OptionInstance<Integer> renderDistanceOption,simulationDistanceOption;
 
     private ClientOptionLocks() {}
 
     public static void bind(Options options) {
         var values=new IdentityHashMap<OptionInstance<?>,Object>();
-        values.put(options.simulationDistance(),DISTANCE);
-        values.put(options.renderDistance(),DISTANCE);
+        renderDistanceOption=options.renderDistance();
+        simulationDistanceOption=options.simulationDistance();
         values.put(options.cloudStatus(),CLOUDS);
         values.put(options.cloudRange(),CLOUD_DISTANCE);
         values.put(options.biomeBlendRadius(),VANILLA_BIOME_BLEND);
@@ -46,25 +47,44 @@ public final class ClientOptionLocks {
         return settings.lockedOptions() && settings.hideLockedOptions();
     }
 
-    public static void settingsApplied(boolean previouslyLocked) {
-        if(previouslyLocked==enabled()) return;
+    public static void settingsApplied(LodSettings.Values previous) {
+        var current=LodSettings.get();
+        var old=previous.generation();
+        var next=current.generation();
+        boolean renderChanged=old.vanillaRenderDistance()!=next.vanillaRenderDistance();
+        boolean simulationChanged=old.vanillaSimulationDistance()!=next.vanillaSimulationDistance();
+        boolean lockChanged=previous.lockedOptions()!=current.lockedOptions();
+        if(!renderChanged && !simulationChanged && !lockChanged)return;
         var client=Minecraft.getInstance();
+        if(!current.lockedOptions() && (renderChanged || simulationChanged)) {
+            if(renderChanged)client.options.renderDistance().set(next.vanillaRenderDistance());
+            if(simulationChanged)client.options.simulationDistance().set(next.vanillaSimulationDistance());
+            client.options.save();
+        }
         client.options.broadcastOptions();
-        client.levelExtractor.resetSampler();
-        if(client.level!=null) client.levelExtractor.allChanged();
+        if(lockChanged || renderChanged) {
+            client.levelExtractor.resetSampler();
+            if(client.level!=null)client.levelExtractor.allChanged();
+        }
     }
 
     public static Object vanillaValue(Object option) {
-        Object value=vanilla.get(option);
-        if(value!=null && !enabled()) return null;
-        if(value==null && option==mipmapOption && Mipmap.global()) value=Mipmap.LEVEL;
-        return value!=null && OPTIONS_IO.get()==null?value:null;
+        if(OPTIONS_IO.get()!=null)return null;
+        if(enabled()) {
+            var generation=LodSettings.get().generation();
+            if(option==renderDistanceOption)return generation.vanillaRenderDistance();
+            if(option==simulationDistanceOption)return generation.vanillaSimulationDistance();
+            var value=vanilla.get(option);
+            if(value!=null)return value;
+        }
+        return option==mipmapOption && Mipmap.global()?Mipmap.LEVEL:null;
     }
 
     public static Object sodiumValue(Identifier option) {
         if(!option.getNamespace().equals("sodium") || !enabled()) return null;
         return switch(option.getPath()) {
-            case "general.simulation_distance", "general.render_distance" -> DISTANCE;
+            case "general.simulation_distance" -> LodSettings.get().generation().vanillaSimulationDistance();
+            case "general.render_distance" -> LodSettings.get().generation().vanillaRenderDistance();
             case "quality.clouds" -> CLOUDS;
             case "quality.render_cloud_distance" -> CLOUD_DISTANCE;
             case "quality.biome_blend" -> VANILLA_BIOME_BLEND;

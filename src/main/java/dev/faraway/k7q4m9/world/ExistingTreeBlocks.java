@@ -28,7 +28,15 @@ import net.minecraft.world.level.chunk.storage.SerializableChunkData;
 
 /** Tree-bearing sections from live chunks and the current world's completed chunk saves. */
 public final class ExistingTreeBlocks {
-    private record Chunk(int minY,LevelChunkSection[] sections) {}
+    private static final java.util.concurrent.atomic.AtomicLong SNAPSHOTS=new java.util.concurrent.atomic.AtomicLong();
+    private record Chunk(int minY,LevelChunkSection[] sections,long version) {}
+    private static final Map<ServerLevel,java.util.List<java.lang.ref.WeakReference<Storage>>> OWNERS=new java.util.WeakHashMap<>();
+    public static void changed(net.minecraft.world.level.Level level,BlockPos pos,BlockState old,BlockState state) {
+        if(!(level instanceof ServerLevel server)||old==null||old==state||!isTree(old)&&!isTree(state))return;
+        var targets=new java.util.ArrayList<Storage>();
+        synchronized(OWNERS){var list=OWNERS.get(server);if(list!=null)list.removeIf(ref->{var storage=ref.get();if(storage!=null)targets.add(storage);return storage==null;});}
+        for(var storage:targets)storage.invalidate(ChunkPos.pack(pos.getX()>>4,pos.getZ()>>4));
+    }
     private final Map<Long,Chunk> chunks;
 
     private ExistingTreeBlocks(Map<Long,Chunk> chunks) { this.chunks=chunks; }
@@ -43,20 +51,46 @@ public final class ExistingTreeBlocks {
         private final PalettedContainerFactory containers;
         private final LinkedHashMap<Long,Read> cache=new LinkedHashMap<>(64,.75f,true);
         private final AtomicBoolean readFailureLogged=new AtomicBoolean();
+        private record Live(CompletableFuture<Chunk> future,long created) {}
+        private record Snapshot(java.lang.ref.WeakReference<net.minecraft.world.level.chunk.LevelChunk> source,long revision,Chunk chunk) {}
+        private final LinkedHashMap<Long,Live> live=new LinkedHashMap<>(64,.75f,true);
+        private final LinkedHashMap<Long,Snapshot> snapshots=new LinkedHashMap<>(64,.75f,true);
+        private final Map<Long,CompletableFuture<Chunk>> pendingLive=new LinkedHashMap<>();
+        private final java.util.Set<Long> dirty=java.util.concurrent.ConcurrentHashMap.newKeySet();
+        private boolean liveScheduled;
+        private volatile boolean closed;
 
         public Storage(WorldDefinition world) {
             level=world.sourceLevel();
             containers=PalettedContainerFactory.create(world.registries());
+            synchronized(OWNERS){OWNERS.computeIfAbsent(level,ignored->new java.util.ArrayList<>()).add(new java.lang.ref.WeakReference<>(this));}
         }
 
         public ExistingTreeBlocks capture(int minX,int minZ,int maxX,int maxZ,BooleanSupplier cancelled) {
-            Map<Long,Chunk> chunks;
-            try(var profile=WorldgenProfiler.scope(Phase.TREE_LIVE_READ)) {
-                chunks=level.getServer().submit(() -> captureLoaded(minX,minZ,maxX,maxZ,cancelled)).join();
-            } catch(CompletionException failure) {
-                if(failure.getCause() instanceof CancellationException stopped) throw stopped;
-                throw failure;
+            var future=captureAsync(minX,minZ,maxX,maxZ,cancelled);CachePause.waitFor(future);return WorldgenProfiler.await(future::join);
+        }
+        public CompletableFuture<ExistingTreeBlocks> captureAsync(int minX,int minZ,int maxX,int maxZ,BooleanSupplier cancelled) {
+            check(cancelled);
+            var work=WorldgenProfiler.activeWork();long liveStart=System.nanoTime();
+            var loaded=new LinkedHashMap<Long,CompletableFuture<Chunk>>();boolean schedule=false;
+            synchronized(this){
+                if(closed)throw new CancellationException();
+                long now=System.nanoTime();
+                for(int z=minZ>>4;z<=maxZ>>4;z++)for(int x=minX>>4;x<=maxX>>4;x++){
+                    long key=ChunkPos.pack(x,z);var item=live.get(key);
+                    if(item==null||item.future().isDone()&&now-item.created()>250_000_000L){
+                        item=new Live(new CompletableFuture<>(),now);live.put(key,item);pendingLive.put(key,item.future());
+                    }
+                    loaded.put(key,item.future());
+                }
+                if(!pendingLive.isEmpty()&&!liveScheduled){liveScheduled=true;schedule=true;}
             }
+            if(schedule)level.getServer().execute(this::capturePending);
+            return CompletableFuture.allOf(loaded.values().toArray(CompletableFuture[]::new)).thenCompose(ignored->{
+            if(work!=null)work.add(Phase.TREE_LIVE_READ,System.nanoTime()-liveStart);
+            check(cancelled);if(closed)throw new CancellationException();
+            var chunks=new HashMap<Long,Chunk>();
+            loaded.forEach((key,future)->{var chunk=future.getNow(null);if(chunk!=null)chunks.put(key,chunk);});
             var reads=new HashMap<Long,CompletableFuture<Optional<Chunk>>>();
             for(int z=minZ>>4;z<=maxZ>>4;z++) for(int x=minX>>4;x<=maxX>>4;x++) {
                 check(cancelled);
@@ -65,30 +99,45 @@ public final class ExistingTreeBlocks {
                     synchronized(this) { cache.remove(key); }
                 } else reads.put(key,read(new ChunkPos(x,z)));
             }
-            if(!reads.isEmpty()) try(var profile=WorldgenProfiler.scope(Phase.TREE_DISK_READ)) {
+            long diskStart=System.nanoTime();
+            return CompletableFuture.allOf(reads.values().toArray(CompletableFuture[]::new)).thenApply(ready->{
+                if(work!=null&&!reads.isEmpty())work.add(Phase.TREE_DISK_READ,System.nanoTime()-diskStart);
                 for(var entry:reads.entrySet()) {
                     check(cancelled);
                     entry.getValue().join().ifPresent(chunk -> chunks.put(entry.getKey(),chunk));
                 }
-            }
-            return new ExistingTreeBlocks(chunks);
+                return new ExistingTreeBlocks(chunks);
+            });
+            });
         }
 
-        private Map<Long,Chunk> captureLoaded(int minX,int minZ,int maxX,int maxZ,BooleanSupplier cancelled) {
-            var chunks=new HashMap<Long,Chunk>();
-            for(int z=minZ>>4;z<=maxZ>>4;z++) for(int x=minX>>4;x<=maxX>>4;x++) {
-                check(cancelled);
-                var chunk=level.getChunkSource().getChunkNow(x,z);
-                if(chunk==null) continue;
+        private void capturePending() {
+            Map<Long,CompletableFuture<Chunk>> batch;
+            synchronized(this){batch=new LinkedHashMap<>(pendingLive);pendingLive.clear();liveScheduled=false;}
+            for(var entry:batch.entrySet())try {
+                if(closed)throw new CancellationException();
+                var pos=ChunkPos.unpack(entry.getKey());var chunk=level.getChunkSource().getChunkNow(pos.x(),pos.z());
+                if(chunk==null){entry.getValue().complete(null);continue;}
+                long revision=chunk instanceof dev.faraway.k7q4m9.render.VanillaCoverage.ChunkBorderRevision r?r.faraway$treeRevision():Long.MIN_VALUE;
+                Snapshot old;synchronized(this){old=snapshots.get(entry.getKey());}
+                if(old!=null&&old.source().get()==chunk&&revision!=Long.MIN_VALUE&&old.revision()==revision){entry.getValue().complete(old.chunk());continue;}
                 var sections=new LevelChunkSection[chunk.getSections().length];
                 for(int i=0;i<sections.length;i++) {
                     var section=chunk.getSection(i);
                     if(hasTrees(section)) sections[i]=section.copy();
                 }
-                chunks.put(ChunkPos.pack(x,z),new Chunk(chunk.getMinY(),sections));
-            }
-            return chunks;
+                var snapshot=new Chunk(chunk.getMinY(),sections,SNAPSHOTS.incrementAndGet());
+                synchronized(this){snapshots.put(entry.getKey(),new Snapshot(new java.lang.ref.WeakReference<>(chunk),revision,snapshot));trimLive();}
+                entry.getValue().complete(snapshot);
+            }catch(Throwable failure){entry.getValue().completeExceptionally(failure);}
         }
+        private void trimLive(){
+            while(snapshots.size()>CACHE_LIMIT)snapshots.remove(snapshots.keySet().iterator().next());
+            var it=live.entrySet().iterator();while(live.size()>CACHE_LIMIT&&it.hasNext())if(it.next().getValue().future().isDone())it.remove();
+        }
+        private synchronized void invalidate(long chunk){if(closed)return;cache.remove(chunk);live.remove(chunk);snapshots.remove(chunk);dirty.add(chunk);}
+        public boolean hasChanges(){return !dirty.isEmpty();}
+        public java.util.Set<Long> drainChanges(){var result=new java.util.HashSet<Long>();for(var key:dirty)if(dirty.remove(key))result.add(key);return result;}
 
         private synchronized CompletableFuture<Optional<Chunk>> read(ChunkPos pos) {
             long key=pos.pack(),now=System.nanoTime();
@@ -123,10 +172,10 @@ public final class ExistingTreeBlocks {
                 var blocks=section.chunkSection();
                 if(index>=0 && index<sections.length && hasTrees(blocks)) sections[index]=blocks;
             }
-            return Optional.of(new Chunk(level.getMinY(),sections));
+            return Optional.of(new Chunk(level.getMinY(),sections,SNAPSHOTS.incrementAndGet()));
         }
 
-        public synchronized void clear() { cache.clear(); }
+        public synchronized void clear() {closed=true;cache.clear();live.clear();snapshots.clear();for(var future:pendingLive.values())future.completeExceptionally(new CancellationException());pendingLive.clear();dirty.clear();}
     }
 
     private static boolean hasTrees(LevelChunkSection section) {
@@ -134,6 +183,8 @@ public final class ExistingTreeBlocks {
     }
 
     public boolean contains(BlockPos pos) { return chunks.containsKey(ChunkPos.pack(pos.getX()>>4,pos.getZ()>>4)); }
+    public long fingerprint(){long value=0;for(var e:chunks.entrySet())value+=VegetationField.hash(e.getValue().version(),(int)(long)e.getKey(),(int)(e.getKey()>>>32));return value;}
+    public long heapBytes(){long n=128+64L*chunks.size();for(var c:chunks.values()){n+=32+8L*c.sections().length;for(var section:c.sections())if(section!=null)n+=65536;}return n;}
 
     public boolean covers(int minX,int minZ,int maxX,int maxZ) {
         for(int z=minZ>>4;z<=maxZ>>4;z++) for(int x=minX>>4;x<=maxX>>4;x++)

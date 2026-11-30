@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit;
 
 /** Owns the accepted camera plan for one world session. */
 public final class TileCoordinator implements AutoCloseable {
-    public record Request(Set<TileKey> roots, int x, int y, int z, int minY, int maxY,
+    public record Request(Set<TileKey> roots, double x, double y, double z, int minY, int maxY,
                           int height, double fov, double pixels, int budget, double radius,
                           LodScatter.Config scatter, ScreenSpaceLod projection, int lower, int upper) {
         public Request { roots = Set.copyOf(roots); }
@@ -43,7 +43,7 @@ public final class TileCoordinator implements AutoCloseable {
 
     private final CoveragePlanner coverage = new CoveragePlanner();
     private ScreenSpaceLod projection;
-    private ThreadPoolExecutor executor;
+    private java.util.concurrent.ScheduledThreadPoolExecutor executor;
     private Future<DirectLodPlanner.Plan> future;
     private Request running;
     private Request acceptedInput;
@@ -62,7 +62,7 @@ public final class TileCoordinator implements AutoCloseable {
         if (closed) return null;
         int tileBudget = planningTileLimit(LodSettings.toBytes(
             settings.heapGiB() == 0 ? LodSettings.maxHeapGiB() : settings.heapGiB()));
-        var roots = coverage.update(x, z, TileKey.WORLD ? 1 : radiusChunks, Math.max(64, tileBudget));
+        var roots = coverage.update((int)Math.floor(x), (int)Math.floor(z), TileKey.WORLD ? 1 : radiusChunks, Math.max(64, tileBudget));
         if (tileBudget < roots.size()) {
             return new DirectLodPlanner.Plan(Set.of(), roots, List.of(), true);
         }
@@ -100,13 +100,9 @@ public final class TileCoordinator implements AutoCloseable {
             nextStart = now + (long) (1_000_000_000.0 / hz);
             if (async) {
                 if (executor == null) {
-                    executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
-                        new ArrayBlockingQueue<>(1), task -> {
-                            var thread = new Thread(task, "FarAway LOD planner");
-                            thread.setDaemon(true);
-                            return thread;
-                        });
+                    serialExecutor();
                 }
+
                 running = latest;
                 future = executor.submit(() -> calculate(latest, previous));
             } else {
@@ -117,6 +113,30 @@ public final class TileCoordinator implements AutoCloseable {
         return accepted;
     }
 
+    private synchronized java.util.concurrent.ScheduledThreadPoolExecutor serialExecutor() {
+        if(executor==null) {
+            executor=new java.util.concurrent.ScheduledThreadPoolExecutor(1,task -> {
+                var thread=new Thread(task,"FarAway scheduler");thread.setDaemon(true);return thread;
+            });
+            executor.setRemoveOnCancelPolicy(true);
+        }
+        return executor;
+    }
+    public java.util.concurrent.ScheduledFuture<?> executeSerial(Runnable task,long delayNanos) {
+        return serialExecutor().schedule(task,Math.max(0,delayNanos),TimeUnit.NANOSECONDS);
+    }
+    /** Called only by the scheduler owner; no nested task/future wait on the same executor. */
+    public DirectLodPlanner.Plan updateOwned(double x,double y,double z,int minY,int maxY,int radius,int height,double fov,double pixels,LodSettings.Values settings,LodScatter.Config scatter) {
+        int budget=planningTileLimit(LodSettings.toBytes(settings.heapGiB()==0?LodSettings.maxHeapGiB():settings.heapGiB()));
+        var roots=coverage.update((int)Math.floor(x),(int)Math.floor(z),TileKey.WORLD?1:radius,Math.max(64,budget));
+        var request=new Request(roots,x,y,z,minY,maxY,height,fov,pixels,budget,radius*16.0,scatter,projection,settings.lodLowerTolerance(),settings.lodUpperTolerance());
+        accepted=calculate(request,accepted==null?Set.of():accepted.leaves());acceptedInput=request;return accepted;
+    }
+    /** Scheduler-owner commit: subsequent hysteresis uses the refinement that actually reached the GPU. */
+    public DirectLodPlanner.Plan acceptRefinement(TileKey source,TileKey finer){
+        if(accepted!=null)accepted=accepted.acceptRefinement(source,finer);
+        return accepted;
+    }
     private static DirectLodPlanner.Plan calculate(Request request, Set<TileKey> previous) {
         var planner = new DirectLodPlanner(request.scatter());
         planner.setProjection(request.projection());

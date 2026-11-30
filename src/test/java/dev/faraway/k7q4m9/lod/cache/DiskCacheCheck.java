@@ -30,6 +30,9 @@ public final class DiskCacheCheck {
         Bootstrap.bootStrap();
         var save=Files.createTempDirectory("faraway-cache-check-");
         try {
+            checkBlockPalette(save.resolve("palette-check.dat"));
+            checkLegacySurfacePayload();
+            checkTreeRegions(Files.createDirectory(save.resolve("trees")));
             checkMigrationAndClear(save);
             checkQuotaShrink(save);
             checkProfilePriorityAtQuota(save);
@@ -42,6 +45,49 @@ public final class DiskCacheCheck {
                 for(var path:paths.sorted(Comparator.reverseOrder()).toList())Files.deleteIfExists(path);
             }
         }
+    }
+
+    private static void checkTreeRegions(Path save)throws Exception {
+        var cfg=new AtomicReference<>(config(NONE,4));var tile=new TileKey(-1,2,1,2);
+        var key=new LodDiskCache.Key("minecraft:overworld","tree-test",tile,LodDiskCache.Kind.TREES);
+        var terrain=new LodDiskCache.Key("minecraft:overworld","tree-test",tile);
+        var data=TileCacheData.trees(java.util.Map.of(new BlockPos(-33,70,130),Blocks.OAK_LEAVES.defaultBlockState(),new BlockPos(-33,69,130),Blocks.OAK_LOG.defaultBlockState()));
+        require(TileCacheData.decode(tile,data.encode()).treeRegion().equals(data.treeRegion()),"Tree block states and negative coordinates must round trip without runtime materials");
+        var writer=new LodDiskCache(save,cfg::get);writer.write(key,writer.epoch(),data,null);writer.write(terrain,writer.epoch(),payload(tile),1.0);close(writer);
+        cfg.set(config(LZ4,4));var reader=new LodDiskCache(save,cfg::get);
+        var hit=reader.readShared(key,()->true).get(5,TimeUnit.SECONDS);
+        require(hit!=null&&hit.treeRegion().equals(data.treeRegion()),"Shared region reads must reuse and migrate older compression profiles");
+        var surface=read(reader,terrain);require(surface!=null&&surface.data().treeRegion()==null,"Tree and terrain records must not collide for the same TileKey");surface.close();close(reader);
+        require(Files.notExists(save.resolve("faraway-cache").resolve(overworldFile(NONE))),"Migrated tree rows must release old profile files through the normal cache path");
+        reader=new LodDiskCache(save,cfg::get);require(reader.readShared(key,()->true).get(5,TimeUnit.SECONDS)!=null,"A migrated tree region must reopen");reader.clear().get(5,TimeUnit.SECONDS);close(reader);
+        require(Files.notExists(save.resolve("faraway-cache")),"Cache clear must remove tree-region data without recreating the directory");
+    }
+
+    private static void checkLegacySurfacePayload()throws Exception {
+        var key=key(0).tile();var original=payload(key);
+        var samples=TileCacheData.class.getDeclaredMethod("writeSamples",java.io.DataOutputStream.class,SurfaceSample[].class,java.util.Map.class);samples.setAccessible(true);
+        var structures=TileCacheData.class.getDeclaredMethod("writeStructures",java.io.DataOutputStream.class,java.util.Map.class,java.util.Map.class);structures.setAccessible(true);
+        for(boolean smooth:new boolean[]{false,true}){
+            var bytes=new java.io.ByteArrayOutputStream();var out=new java.io.DataOutputStream(bytes);var palette=new java.util.HashMap<net.minecraft.world.level.block.state.BlockState,Integer>();
+            out.writeInt(1);out.writeInt(original.seaLevel());out.writeInt(original.maximumY());samples.invoke(null,out,original.cells(),palette);out.writeBoolean(smooth);
+            if(smooth){var halo=new SurfaceSample[2*(key.blocks()/key.spacing()+2)+1];Arrays.fill(halo,original.cells()[0]);samples.invoke(null,out,halo,palette);}
+            out.writeBoolean(original.plane()!=null);if(original.plane()!=null){out.writeInt(original.plane().planeY());out.write(original.plane().rgba());}
+            structures.invoke(null,out,original.structures(),palette);out.close();var decoded=TileCacheData.decode(key,bytes.toByteArray());
+            require(Arrays.equals(decoded.cells(),original.cells())&&decoded.maximumY()==original.maximumY(),"Old terrain cache must remain usable without resampling");
+            require(Arrays.equals(decoded.plane().rgba(),original.plane().rgba())&&decoded.structures().equals(original.structures()),"Retired smooth fields must not shift plane/structure decoding");
+        }
+    }
+
+    private static void checkBlockPalette(Path file)throws Exception {
+        var palette=new BlockPalette(file);if(Files.exists(file))throw new AssertionError("Palette must be lazy");
+        var grass=Blocks.GRASS_BLOCK.defaultBlockState();var wood=Blocks.OAK_PLANKS.defaultBlockState();
+        if(!Arrays.equals(palette.intern(java.util.List.of(grass,wood)),new int[]{0,1}))throw new AssertionError("Palette identities must start at zero");
+        var workers=java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {var futures=new java.util.ArrayList<java.util.concurrent.Future<int[]>>();for(int i=0;i<32;i++)futures.add(workers.submit(()->palette.intern(java.util.List.of(wood,grass,Blocks.STONE.defaultBlockState()))));for(var f:futures)if(!Arrays.equals(f.get(),new int[]{1,0,2}))throw new AssertionError("Concurrent palette assignment changed IDs");}finally{workers.shutdown();}
+        Files.write(file,new byte[]{0,0},java.nio.file.StandardOpenOption.APPEND);
+        var reopened=new BlockPalette(file);if(!Arrays.equals(reopened.intern(java.util.List.of(Blocks.STONE.defaultBlockState(),grass,Blocks.DIRT.defaultBlockState())),new int[]{2,0,3}))throw new AssertionError("Palette must preserve IDs and recover a truncated append");
+        var next=new BlockPalette(file);if(!Arrays.equals(next.intern(java.util.List.of(Blocks.DIRT.defaultBlockState())),new int[]{3}))throw new AssertionError("Recovered palette append must be durable");
+        palette.invalidate();try{palette.intern(java.util.List.of(grass));throw new AssertionError("Old session palette remained writable");}catch(java.util.concurrent.CancellationException expected){}
     }
 
     private static void checkMigrationAndClear(Path save) throws Exception {
@@ -63,35 +109,97 @@ public final class DiskCacheCheck {
         var hit=read(cache,first);
         require(hit!=null && hit.generationMs().equals(17.5),"A hit must retain the first generation time");
         require(Arrays.equals(hit.data().plane().rgba(),original.plane().rgba()),"Plane RGBA must round trip exactly");
+        require(hit.data().plane().materials()==null,"Disk payload must not persist runtime atlas material IDs");
+        var restoredPlane=hit.data().plane().withMaterials(hit.data().cells(),()->false);
+        require(restoredPlane.materials()!=null && Arrays.equals(restoredPlane.rgba(),original.plane().rgba()),"Cached canonical samples must rebuild plane metadata without changing baked colors");
         require(Arrays.equals(hit.data().cells(),original.cells()),"Surface samples and material states must round trip");
-        require(Arrays.equals(hit.data().smoothHalo(),original.smoothHalo()),"Smooth heightmap halo must round trip");
+        require(java.nio.ByteBuffer.wrap(hit.data().encode()).getInt()==3,"New cache rows must use the surface-only payload");
         require(hit.data().structures().equals(original.structures()),"Structure block states must round trip");
         close(cache);
-        require(sql(directory.resolve(NONE.fileName()),"SELECT count(*) FROM tiles")==1,
+        require(sql(directory.resolve(overworldFile(NONE)),"SELECT count(*) FROM tiles")==1,
             "The benchmark read must leave its tile in the old profile while the normal read migrates");
-        require(sql(directory.resolve(NONE.fileName()),"PRAGMA freelist_count")>0,"Migrated SQLite pages should become reusable in the old profile");
-        require(sql(directory.resolve(LZ4.fileName()),"SELECT last_access FROM tiles")>0,"Successful read should carry its timestamp to the new profile");
+        require(sql(directory.resolve(overworldFile(NONE)),"PRAGMA freelist_count")>0,"Migrated SQLite pages should become reusable in the old profile");
+        require(sql(directory.resolve(overworldFile(LZ4)),"SELECT last_access FROM tiles")>0,"Successful read should carry its timestamp to the new profile");
 
         settings.set(config(ZSTD,4));
         cache=new LodDiskCache(save,settings::get);
         require(read(cache,first)!=null && read(cache,second)!=null,"Reads must fall back to older profiles");
         close(cache);
-        require(Files.notExists(directory.resolve(NONE.fileName())) && Files.notExists(directory.resolve(LZ4.fileName())),
+        require(Files.notExists(directory.resolve(overworldFile(NONE))) && Files.notExists(directory.resolve(overworldFile(LZ4))),
             "Empty old profile files should be removed");
 
         cache=new LodDiskCache(save,settings::get);
         require(read(cache,first)!=null && read(cache,second)!=null,"Zstd rows must reopen and decode");
+        var tile=new TileKey(0,0,1,1);
+        var endKey=new LodDiskCache.Key("minecraft:the_end","same-scope",tile);
+        var netherKey=new LodDiskCache.Key("minecraft:the_nether","same-scope",tile);
+        int stride=tile.blocks()/tile.spacing()+2,columns=stride*stride;
+        var offsets=new int[columns+1];
+        Arrays.fill(offsets,stride+2,offsets.length,1);
+        var end=new dev.faraway.k7q4m9.lod.tiles.DimensionTile.End(offsets,new short[]{(short)(64<<8|40)});
+        var solid=new long[columns*2];
+        var lava=new long[solid.length];
+        solid[(stride+1)*2]=1;
+        lava[(stride+1)*2]=2;
+        int lavaCell=(stride+1)*128+1;
+        var netherMaterials=new byte[columns*64];
+        int flowing=dev.faraway.k7q4m9.lod.tiles.DimensionTile.Nether.FLOWING_LAVA;
+        netherMaterials[lavaCell>>>1]=(byte)(flowing<<4);
+        var nether=new dev.faraway.k7q4m9.lod.tiles.DimensionTile.Nether(1,solid,lava,netherMaterials);
+        cache.write(endKey,cache.epoch(),TileCacheData.dimension(end,java.util.Map.of()),1.0);
+        cache.write(netherKey,cache.epoch(),TileCacheData.dimension(nether,java.util.Map.of()),2.0);
+        close(cache);
+        var endFile=directory.resolve("minecraft.the_end.zstd-fast-10.sqlite");
+        var netherFile=directory.resolve("minecraft.the_nether.zstd-fast-10.sqlite");
+        require(Files.exists(endFile) && Files.exists(netherFile),"Each dimension must have its own database");
+        require(sql(netherFile,"SELECT dimension='minecraft:the_nether' FROM cache_meta")==1,"Database metadata must identify its dimension");
+        Files.writeString(directory.resolve("lod-none.sqlite"),"obsolete");
+        Files.writeString(Files.createDirectories(directory.resolve("temp").resolve("benchmark")).resolve("data"),"test");
+        cache=new LodDiskCache(save,settings::get);
+        var endHit=read(cache,endKey);
+        var netherHit=read(cache,netherKey);
+        require(endHit!=null && endHit.data().dimension() instanceof dev.faraway.k7q4m9.lod.tiles.DimensionTile.End decodedEnd
+            && Arrays.equals(decodedEnd.offsets(),offsets) && Arrays.equals(decodedEnd.intervals(),end.intervals()),
+            "End intervals must round trip and use only the End database");
+        require(netherHit!=null && netherHit.data().dimension() instanceof dev.faraway.k7q4m9.lod.tiles.DimensionTile.Nether decodedNether
+            && Arrays.equals(decodedNether.solid(),solid) && Arrays.equals(decodedNether.lava(),lava)
+            && decodedNether.state(stride+1,1)==flowing,
+            "Nether occupancy must round trip and use only the Nether database");
+        var builder=new dev.faraway.k7q4m9.lod.mesh.DimensionMeshBuilder();
+        var endMesh=builder.build(tile,endHit.data().dimension(),() -> false);
+        require(endMesh.triangleCount()==12 && endMesh.minY()==40 && endMesh.maxY()==64,
+            "An isolated End interval must retain its top, underside and four walls");
+        var netherMesh=builder.build(tile,netherHit.data().dimension(),() -> false);
+        require(netherMesh.triangleCount()==20 && netherMesh.minY()==0 && netherMesh.maxY()==2,
+            "Adjacent solid and lava cells must omit their hidden shared faces");
+        var vertices=netherMesh.vertices().order(java.nio.ByteOrder.nativeOrder());
+        int flowMaterial=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.lavaFace(3,false);
+        for(int i=0;i<vertices.capacity();i+=16) {
+            if(vertices.getFloat(i+4)==2)
+                require(Byte.toUnsignedInt(vertices.get(i+15))==flowMaterial+1,"Flowing lava must use the flow sprite");
+        }
+        require(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.sprite(flowMaterial).getPath().equals("block/lava_flow")
+            && dev.faraway.k7q4m9.lod.mesh.TextureMaterial.sprite(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.lavaFace(3,true))
+                .getPath().equals("block/lava_still"),"Lava source caps and flowing faces need separate atlas sprites");
+        require(read(cache,key(1000))==null && cache.hudStats().misses()>0,"A missing tile must count as a cache miss");
         long stale=cache.epoch();
+        cache.resetMetrics().get(5,TimeUnit.SECONDS);
+        var reset=cache.hudStats();
+        require(reset.hits()==0 && reset.misses()==0 && reset.reads().tilesPerSecond()==0 && reset.writes().tilesPerSecond()==0
+            && reset.read().queueMs()==0 && reset.read().queryBatchMs()==0 && reset.read().decodeMs()==0
+            && reset.encodeMs()==0 && reset.commitBatchMs()==0,"Reset must clear the cache HUD counters and timing windows");
+        require(cache.epoch()==stale && read(cache,endKey)!=null,"Resetting metrics must preserve cached tiles");
         cache.clear().get(5,TimeUnit.SECONDS);
         cache.write(first,stale,original,7.0);
+        require(read(cache,first)==null,"A read after clearing must miss");
         close(cache);
-        require(Files.notExists(directory.resolve(ZSTD.fileName())),"Clearing the disk cache must reject stale writes");
+        require(Files.notExists(directory),"Clearing must remove the full directory and reject stale writes");
         require("untouched".equals(Files.readString(worldData)),"The world save must remain intact");
     }
 
     private static void checkQuotaShrink(Path save) throws Exception {
         var settings=new AtomicReference<>(config(NONE,4));
-        var file=save.resolve("faraway-cache").resolve(NONE.fileName());
+        var file=save.resolve("faraway-cache").resolve(overworldFile(NONE));
         var writer=new LodDiskCache(save,settings::get);
         for(int i=0;i<5;i++)writer.write(key(i),writer.epoch(),payload(key(i).tile()),(double)(i+1)*100);
         close(writer);
@@ -112,8 +220,8 @@ public final class DiskCacheCheck {
         var cache=new LodDiskCache(save,settings::get);
         for(int i=6;i<18;i++)cache.write(key(i),cache.epoch(),payload(key(i).tile()),5.0);
         close(cache);
-        var active=directory.resolve(LZ4.fileName());
-        require(Files.notExists(directory.resolve(NONE.fileName())),"Quota pressure must evict the older profile first");
+        var active=directory.resolve(overworldFile(LZ4));
+        require(Files.notExists(directory.resolve(overworldFile(NONE))),"Quota pressure must evict the older profile first");
         require(Files.size(active)<=DiskCacheSettings.MIB,"Routine writes must obey the physical quota");
         require(sql(active,"SELECT count(*) FROM tiles")==12,"Evicting the old profile must preserve the new profile's tiles");
     }
@@ -206,6 +314,10 @@ public final class DiskCacheCheck {
             "Write-only must retain its completed database");
     }
 
+    private static String overworldFile(Profile profile) {
+        return "minecraft.overworld."+profile.profileName()+".sqlite";
+    }
+
     private static LodDiskCache.Key key(int x) { return new LodDiskCache.Key("test-world",new TileKey(x,0,1,4)); }
     private static TileCacheData payload(TileKey key) {
         int side=key.blocks()/key.spacing(),stride=side+2;
@@ -216,7 +328,7 @@ public final class DiskCacheCheck {
         Arrays.fill(cells,sample);
         var halo=new SurfaceSample[2*stride+1];
         Arrays.fill(halo,sample);
-        return new TileCacheData(63,64,cells,halo,new PlaneTile(key,63,side,rgba),
+        return new TileCacheData(63,64,cells,new PlaneTile(key,63,side,rgba),
             java.util.Map.of(new BlockPos(key.originX(),65,0),Blocks.OAK_STAIRS.defaultBlockState()));
     }
 

@@ -6,17 +6,88 @@ import dev.faraway.k7q4m9.lod.tiles.HeightmapTile.Columns;
 import dev.faraway.k7q4m9.lod.tiles.PlaneTile;
 import dev.faraway.k7q4m9.lod.tiles.TileKey;
 import dev.faraway.k7q4m9.lod.tiles.TileRepresentationSelector.Type;
-import java.io.ByteArrayOutputStream;
 import java.util.function.BooleanSupplier;
 
 /** Owned byte arrays are never exposed for mutation. GPU format: float xyz + RGBA8. */
 public final class TileMesh {
+    public enum Format {
+        INDEXED, PACKED_QUADS;
+        public Writer writer() {return writer(new TileKey(0,0,1));}
+        public Writer writer(TileKey key) {return this==PACKED_QUADS?new QuadEncoder(key):new IndexedMeshWriter();}
+    }
+    public interface Writer {
+        default int color(int rgb,int material,int face){return TileMesh.rgba(rgb,material,shade(face));}
+        default int dimensionColor(int material,int face,boolean emissive){int n=emissive||face==3?255:face==2?140:face<2?184:219;return TileMesh.rgba((n<<16)|(n<<8)|n,material,1);}
+        default void quad(int face,float x,float y,float z,float dx,float dy,float dz,int color) {
+            quad(face,x,y,z,dx,dy,dz,color,color,color,color);
+        }
+        void quad(int face,float x,float y,float z,float dx,float dy,float dz,int a,int b,int c,int d);
+        TileMesh finish(TileKey key,byte[] fallback,byte[] water,int minY,int maxY);
+    }
+    public static float shade(int face) {return face==3?1:face==2?.5f:face<2?.72f:.86f;}
+    public static int rgba(int rgb,int material,float shade) {
+        int r=Math.round((rgb>>>16&255)*shade),g=Math.round((rgb>>>8&255)*shade),b=Math.round((rgb&255)*shade);
+        return ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN?r|(g<<8)|(b<<16)|(material<<24):(r<<24)|(g<<16)|(b<<8)|material;
+    }
     private final TileKey key;
     private final byte[] vertices, indices, waterVertices;
     private final int minY, maxY;
     private final int vertexStride,indexStride;
     private PlaneTile plane;
-    private byte[] quads=new byte[0];
+    /** Cell colors are independent of the water mesh's triangulation and greedy rectangles. */
+    public record WaterColors(int side,int[] rgb) {
+        public WaterColors {if(side<1 || rgb.length!=side*side)throw new IllegalArgumentException("Invalid water color grid");}
+        public long bytes(){return rgb.length*4L;}
+    }
+    private WaterColors waterColors;
+    private SurfaceAppearance.Grid surfaceAppearance=SurfaceAppearance.Grid.EMPTY;
+    public SurfaceAppearance.Grid surfaceAppearance(){return surfaceAppearance;}
+    public TileMesh withSurfaceAppearance(SurfaceAppearance.Grid value){surfaceAppearance=value;return this;}
+    private java.util.List<QuadEncoder.Batch> packed=java.util.List.of();
+    public java.util.List<QuadEncoder.Batch> packed(){return packed;}
+    /** Rebase immutable region records; only tile-boundary fragments need new records. */
+    public TileMesh regionView(TileKey target) {
+        if(!vertices().hasRemaining()&&plane==null){
+            int offsetX=key.originX()-target.originX(),offsetZ=key.originZ()-target.originZ();
+            boolean full=key.originX()>=target.originX()&&key.originZ()>=target.originZ()
+                &&(long)key.originX()+key.blocks()<=(long)target.originX()+target.blocks()
+                &&(long)key.originZ()+key.blocks()<=(long)target.originZ()+target.blocks();
+            if(full){var batches=new java.util.ArrayList<QuadEncoder.Batch>();for(var b:packed){var f=b.frame();batches.add(new QuadEncoder.Batch(new QuadEncoder.Frame(f.x()+offsetX,f.y(),f.z()+offsetZ,f.step(),f.verticalStep(),f.kind()),b.records(),b.appearances(),b.runs(),b.minY(),b.maxY()));}
+                // Face-selection distances are frame-relative and remain unchanged when rebasing.
+                return new TileMesh(target,new byte[0],new byte[0],new byte[0],minY,maxY).withPacked(batches);
+            }
+            var encoder=new QuadEncoder(target);
+            for(var b:packed){var f=b.frame();var words=ByteBuffer.wrap(b.records()).order(ByteOrder.nativeOrder());while(words.hasRemaining()){
+                long word=words.getLong();int face=(int)(word>>>45)&7,n=face/2;
+                float x=f.x()+(word&127)*f.step()+offsetX,y=f.y()+((word>>>14)&4095)*f.verticalStep(),z=f.z()+((word>>>7)&127)*f.step()+offsetZ;
+                float w=(((word>>>26)&127)+1)*f.step(),h=(((word>>>33)&4095)+1)*(n==1?f.step():f.verticalStep());
+                float dx=n==0?f.step():w,dy=n==1?f.verticalStep():h,dz=n==0?w:n==1?h:f.step();
+                float plane=n==0?x+((face&1)!=0?dx:0):n==2?z+((face&1)!=0?dz:0):0;
+                if(n!=1&&(plane<0||plane>target.blocks()||plane==0&&(face&1)!=0||plane==target.blocks()&&(face&1)==0))continue;
+                if(n!=0){float end=Math.min(target.blocks(),x+dx);x=Math.max(0,x);dx=end-x;}
+                if(n!=2){float end=Math.min(target.blocks(),z+dz);z=Math.max(0,z);dz=end-z;}
+                if(dx<=0||dz<=0)continue;
+                encoder.copyQuad(face,x,y,z,dx,dy,dz,b.appearances().get((int)(word>>>48)));
+            }}
+            return encoder.finish(target,new byte[0],new byte[0],minY,maxY);
+        }
+        throw new IllegalStateException("Tree region views require packed block geometry");
+    }
+    TileMesh withPacked(java.util.List<QuadEncoder.Batch> batches){packed=java.util.List.copyOf(batches);return this;}
+    public WaterColors waterColors(){return waterColors;}
+    public TileMesh withWaterColors(WaterColors colors){waterColors=colors;return this;}
+    TileMesh withWaterColors(int side,java.util.function.IntBinaryOperator color) {
+        if(waterVertices.length==0 && packed.stream().noneMatch(b->b.frame().kind()==QuadEncoder.WATER))return this;
+        int[] rgb=new int[side*side];
+        for(int z=0;z<side;z++)for(int x=0;x<side;x++)rgb[z*side+x]=color.applyAsInt(x,z)&0xffffff;
+        return withWaterColors(new WaterColors(side,rgb));
+    }
+    private MeshUpload upload;
+    public MeshUpload upload() { return upload; }
+    public long uploadBytes(){return upload==null?bytes():upload.gpuBytes();}
+    public String uploadFormat(){return upload!=null&&upload.compact!=null?"quad8":quadCount()>0?"quad8":"empty";}
+    public TileMesh prepareUpload(java.util.function.BooleanSupplier cancel) {if(upload==null)upload=MeshUpload.prepare(this,cancel);return this;}
+    public void releaseUpload(){if(upload!=null){upload.close();upload=null;}}
     private VoxelSurface voxelSurface;
     private MeshPerimeter perimeter;
     private Type representation=Type.HEIGHTMAP;
@@ -26,15 +97,8 @@ public final class TileMesh {
     TileMesh withPerimeter(MeshPerimeter value) { perimeter=value;return this; }
     public VoxelSurface voxelSurface() { return voxelSurface; }
     TileMesh withVoxelSurface(VoxelSurface surface) { voxelSurface=surface;return this; }
-    public long heapBytes() { return bytes()+(voxelSurface==null?0:voxelSurface.bytes())+(perimeter==null?0:perimeter.bytes()); }
-    public ByteBuffer quads() { return ByteBuffer.wrap(quads).asReadOnlyBuffer(); }
-    public int quadCount() { return quads.length/PackedQuads.STRIDE; }
-    private TileMesh withQuads(byte[] data) { quads=data;return this; }
-    public TileMesh packQuads(java.util.function.BooleanSupplier cancelled) {
-        if(plane!=null || quads.length>0 || key.spacing()==1 || vertexStride!=16 || indices.length!=0) return this;
-        var packed=PackedQuads.pack(vertices,cancelled);
-        return new TileMesh(key,packed.fallback(),indices,waterVertices,minY,maxY).withQuads(packed.quads()).withVoxelSurface(voxelSurface).withPerimeter(perimeter);
-    }
+    public long heapBytes() { return bytes()+(upload==null?0:upload.bytes())+(voxelSurface==null?0:voxelSurface.bytes())+(perimeter==null?0:perimeter.bytes()); }
+    public int quadCount(){int count=0;for(var batch:packed)count=Math.addExact(count,batch.count());return count;}
     public static TileMesh plane(PlaneTile plane) {
         var mesh=new TileMesh(plane.key(),new byte[0],new byte[0],new byte[0],plane.planeY(),plane.planeY());
         mesh.plane=plane; return mesh.withRepresentation(Type.PLANE);
@@ -43,7 +107,7 @@ public final class TileMesh {
     public TileMesh(TileKey key, byte[] vertices, byte[] indices, byte[] waterVertices, int minY, int maxY) {
         this(key,vertices,indices,waterVertices,minY,maxY,16,2);
     }
-    private TileMesh(TileKey key, byte[] vertices, byte[] indices, byte[] waterVertices, int minY, int maxY,int vertexStride,int indexStride) {
+    TileMesh(TileKey key, byte[] vertices, byte[] indices, byte[] waterVertices, int minY, int maxY,int vertexStride,int indexStride) {
         this.key = key; this.vertices = vertices; this.indices = indices; this.waterVertices = waterVertices;
         this.minY = minY; this.maxY = maxY; this.vertexStride=vertexStride; this.indexStride=indexStride;
     }
@@ -56,15 +120,17 @@ public final class TileMesh {
     public int vertexStride() { return vertexStride; }
     public int vertexCount() { return vertices.length/vertexStride; }
     public int waterVertexCount() { return waterVertices.length / 16; }
-    public long triangleCount() { return plane!=null?2:(indices.length==0?vertexCount():indexCount())/3L+waterVertexCount()/3L+quadCount()*2L; }
-    public long bytes() { return (long)vertices.length + indices.length + waterVertices.length+quads.length+(plane==null?0:plane.rgba().length); }
+    public long triangleCount() { return upload!=null&&upload.compact!=null?upload.compact.count()*2L:plane!=null?2:(indices.length==0?vertexCount():indexCount())/3L+waterVertexCount()/3L+quadCount()*2L; }
+    public long bytes() { long n=surfaceAppearance.bytes()+(long)vertices.length + indices.length + waterVertices.length+(plane==null?0:plane.bytes())+(waterColors==null?0:waterColors.bytes());for(var batch:packed)n+=batch.bytes();return n; }
     public int minY() { return minY; }
     public int maxY() { return maxY; }
     private record Vertex(int x,int y,int z,int color) {}
     /** Pack exact grid vertices and share identical vertices; never quantizes geometry. */
     public TileMesh optimize(boolean packGrid,java.util.function.BooleanSupplier cancelled) {
+        if(!packed.isEmpty())return this;
         if(plane!=null) return this;
-        if(vertexStride!=16 || indexStride!=2) throw new IllegalStateException("Mesh already optimized");
+        if(vertexStride!=16) throw new IllegalStateException("Mesh already optimized");
+        if(vertices.length==0)return this;
         var source=ByteBuffer.wrap(vertices).order(java.nio.ByteOrder.nativeOrder());
         boolean packed=packGrid && key.spacing()>1;
         for(int i=0;packed && i<vertices.length;i+=16) {
@@ -74,51 +140,65 @@ public final class TileMesh {
         }
         var unique=new java.util.HashMap<Vertex,Integer>();
         var data=new java.io.ByteArrayOutputStream();
-        int count=indices.length==0?vertices.length/16:indices.length/2;
-        int[] refs=new int[count]; var sourceIndices=ByteBuffer.wrap(indices).order(java.nio.ByteOrder.nativeOrder());
-        var temp=ByteBuffer.allocate(16).order(java.nio.ByteOrder.nativeOrder());
-        for(int i=0;i<count;i++) {
-            if((i&4095)==0 && cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
-            int off=(indices.length==0?i:Short.toUnsignedInt(sourceIndices.getShort(i*2)))*16;
+        int[] remap=new int[vertexCount()];
+        var temp=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
+        for(int i=0;i<remap.length;i++) {
+            if((i&4095)==0 && cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+            int off=i*16;
             var v=new Vertex(source.getInt(off),source.getInt(off+4),source.getInt(off+8),source.getInt(off+12));
             Integer index=unique.get(v);
             if(index==null) {
-                index=unique.size(); unique.put(v,index); temp.clear();
+                index=unique.size();unique.put(v,index);temp.clear();
                 if(packed) {
                     int x=(int)(Float.intBitsToFloat(v.x())/key.spacing()),z=(int)(Float.intBitsToFloat(v.z())/key.spacing());
                     int y=(int)(Float.intBitsToFloat(v.y())*16);
-                    temp.putInt(x|(z<<6)|((y&65535)<<12)).putInt(v.color());
-                    data.write(temp.array(),0,8);
-                } else { temp.putInt(v.x()).putInt(v.y()).putInt(v.z()).putInt(v.color()); data.write(temp.array(),0,16); }
+                    temp.putInt(x|(z<<6)|((y&65535)<<12)).putInt(v.color());data.write(temp.array(),0,8);
+                } else {temp.putInt(v.x()).putInt(v.y()).putInt(v.z()).putInt(v.color());data.write(temp.array(),0,16);}
             }
-            refs[i]=index;
+            remap[i]=index;
         }
+        int count=indices.length==0?remap.length:indexCount();
         int indexSize=unique.size()<=65536?2:4;
         var outputIndices=ByteBuffer.allocate(count*indexSize).order(java.nio.ByteOrder.nativeOrder());
-        for(int index:refs) if(indexSize==2) outputIndices.putShort((short)index); else outputIndices.putInt(index);
-        byte[] out=data.toByteArray();
-        // Indexing can cost more for meshes with no reusable vertices.
-        if(out.length+outputIndices.capacity()>count*(packed?8:16)) {
-            var unindexed=ByteBuffer.allocate(count*(packed?8:16));
-            for(int index:refs) unindexed.put(out,index*(packed?8:16),packed?8:16);
-            return new TileMesh(key,unindexed.array(),new byte[0],waterVertices,minY,maxY,packed?8:16,2).withQuads(quads).withVoxelSurface(voxelSurface).withPerimeter(perimeter);
+        var sourceIndices=ByteBuffer.wrap(indices).order(ByteOrder.nativeOrder());
+        for(int i=0;i<count;i++) {
+            if((i&4095)==0 && cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+            int index=remap[indices.length==0?i:indexStride==2?Short.toUnsignedInt(sourceIndices.getShort()):sourceIndices.getInt()];
+            if(indexSize==2)outputIndices.putShort((short)index);else outputIndices.putInt(index);
         }
-        return new TileMesh(key,out,outputIndices.array(),waterVertices,minY,maxY,packed?8:16,indexSize).withQuads(quads).withVoxelSurface(voxelSurface).withPerimeter(perimeter);
+        byte[] out=data.toByteArray();
+        return new TileMesh(key,out,outputIndices.array(),waterVertices,minY,maxY,packed?8:16,indexSize).withPacked(this.packed).withSurfaceAppearance(surfaceAppearance).withVoxelSurface(voxelSurface).withPerimeter(perimeter).withWaterColors(waterColors);
     }
     /** Publish terrain and required structures as one atomic tile payload. */
     public TileMesh append(TileMesh extra) {
         if(!key.equals(extra.key)) throw new IllegalArgumentException("Different tile origins");
         if(extra.bytes()==0) return this;
-        byte[] expanded;
-        if(indices.length==0) expanded=vertices;
-        else {
-            expanded=new byte[indexCount()*16];
-            var in=ByteBuffer.wrap(indices).order(java.nio.ByteOrder.nativeOrder());
-            for(int i=0;i<indexCount();i++) System.arraycopy(vertices,Short.toUnsignedInt(in.getShort())*16,expanded,i*16,16);
+        if(plane!=null || extra.plane!=null || vertexStride!=16 || extra.vertexStride!=16)
+            throw new IllegalStateException("Compose meshes before grid optimization");
+        int stride=(long)vertexCount()+extra.vertexCount()<=65536?2:4;
+        int first=indices.length==0?vertexCount():indexCount(),second=extra.indices.length==0?extra.vertexCount():extra.indexCount();
+        var refs=ByteBuffer.allocate(Math.multiplyExact(Math.addExact(first,second),stride)).order(ByteOrder.nativeOrder());
+        appendIndices(refs,stride,0);extra.appendIndices(refs,stride,vertexCount());
+        var batches=new java.util.ArrayList<>(packed);batches.addAll(extra.packed);
+        return new TileMesh(key,join(vertices,extra.vertices),refs.array(),join(waterVertices,extra.waterVertices),
+            Math.min(minY,extra.minY),Math.max(maxY,extra.maxY),16,stride)
+            .withPacked(batches).withSurfaceAppearance(surfaceAppearance.bytes()!=0?surfaceAppearance:extra.surfaceAppearance).withVoxelSurface(voxelSurface).withPerimeter(perimeter).withWaterColors(waterColors!=null?waterColors:extra.waterColors).withRepresentation(representation);
+    }
+    private void appendIndices(ByteBuffer out,int targetStride,int offset) {
+        var source=ByteBuffer.wrap(indices).order(ByteOrder.nativeOrder());
+        int count=indices.length==0?vertexCount():indexCount();
+        for(int i=0;i<count;i++) {
+            int index=offset+(indices.length==0?i:indexStride==2?Short.toUnsignedInt(source.getShort()):source.getInt());
+            if(targetStride==2)out.putShort((short)index);else out.putInt(index);
         }
-        byte[] joined=java.util.Arrays.copyOf(expanded,expanded.length+extra.vertices.length);
-        System.arraycopy(extra.vertices,0,joined,expanded.length,extra.vertices.length);
-        return new TileMesh(key,joined,new byte[0],waterVertices,Math.min(minY,extra.minY),Math.max(maxY,extra.maxY)).withVoxelSurface(voxelSurface).withPerimeter(perimeter);
+    }
+
+    private static byte[] join(byte[] first,byte[] second) {
+        if(second.length==0)return first;
+        if(first.length==0)return second;
+        byte[] result=java.util.Arrays.copyOf(first,Math.addExact(first.length,second.length));
+        System.arraycopy(second,0,result,first.length,second.length);
+        return result;
     }
 
     /** Ground perimeter in clockwise order, with an independent height at each end of a segment. */
@@ -177,43 +257,4 @@ public final class TileMesh {
         public long bytes() { return heights.length*6L; }
     }
 
-    /** Exact axis-aligned rectangles: origin, two signed extents, axes and four RGBA8 corners. */
-    public static final class PackedQuads {
-        public static final int STRIDE=40;
-        public record Result(byte[] quads,byte[] fallback) {}
-        private PackedQuads() {}
-        public static Result pack(byte[] vertices,BooleanSupplier cancelled) {
-            var in=ByteBuffer.wrap(vertices).order(ByteOrder.nativeOrder());
-            var quads=new ByteArrayOutputStream();var fallback=new ByteArrayOutputStream();
-            var record=ByteBuffer.allocate(STRIDE).order(ByteOrder.nativeOrder());
-            int at=0;
-            for(;at+96<=vertices.length;at+=96) {
-                if((at&65535)==0 && cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
-                int u=axis(in,at,at+16),v=axis(in,at,at+32);
-                boolean valid=u>=0 && v>=0 && u!=v;
-                for(int c=0;valid && c<3;c++) {
-                    float a=in.getFloat(at+c*4),b=in.getFloat(at+16+c*4),d=in.getFloat(at+32+c*4),e=in.getFloat(at+80+c*4);
-                    valid=Float.isFinite(a)&&Float.isFinite(b)&&Float.isFinite(d)&&Float.isFinite(e)
-                        && e==b+(d-a) && in.getInt(at+48+c*4)==in.getInt(at+32+c*4) && in.getInt(at+64+c*4)==in.getInt(at+16+c*4);
-                }
-                // The fragment material must remain identical over both triangles.
-                int material=Byte.toUnsignedInt(vertices[at+15]);
-                for(int c=1;valid && c<6;c++) valid=Byte.toUnsignedInt(vertices[at+c*16+15])==material;
-                valid=valid && in.getInt(at+60)==in.getInt(at+44) && in.getInt(at+76)==in.getInt(at+28);
-                if(!valid) {fallback.write(vertices,at,96);continue;}
-                record.clear();record.putFloat(in.getFloat(at)).putFloat(in.getFloat(at+4)).putFloat(in.getFloat(at+8));
-                record.putFloat(in.getFloat(at+16+u*4)-in.getFloat(at+u*4));
-                record.putFloat(in.getFloat(at+32+v*4)-in.getFloat(at+v*4));record.putInt(u|(v<<2));
-                record.putInt(in.getInt(at+12)).putInt(in.getInt(at+28)).putInt(in.getInt(at+44)).putInt(in.getInt(at+92));
-                quads.writeBytes(record.array());
-            }
-            fallback.write(vertices,at,vertices.length-at);
-            return new Result(quads.toByteArray(),fallback.toByteArray());
-        }
-        private static int axis(ByteBuffer in,int a,int b) {
-            int axis=-1;
-            for(int c=0;c<3;c++)if(in.getFloat(a+c*4)!=in.getFloat(b+c*4)) {if(axis>=0)return -1;axis=c;}
-            return axis;
-        }
-    }
 }

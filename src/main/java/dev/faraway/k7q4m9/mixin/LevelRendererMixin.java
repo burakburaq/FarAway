@@ -24,6 +24,7 @@ public abstract class LevelRendererMixin {
     @Shadow @Final private LevelRenderState levelRenderState;
     @Inject(method="render",at=@At("HEAD"))
     private void farawayPrepare(CallbackInfo ci) {
+        var options=dev.faraway.k7q4m9.client.LodSettings.get().generation().diagnostics();dev.faraway.k7q4m9.diagnostics.Diagnostics.configure(options.enabled(),options.hz());
         dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.begin(dev.faraway.k7q4m9.client.LodSettings.get().advancedHud());
         dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.begin();
         FarAwayClient.prepareFrame();

@@ -213,7 +213,8 @@ public final class DetachedDecorationSampler {
             try(var profile=WorldgenProfiler.scope(Phase.SCRATCH_TERRAIN)) {
                 return terrainCache.get(target.getPos(),world,containers,limit,surfaceTerrain.terrainAdapted(),() -> {
                     check(cancelled);
-                    SurfaceTerrainBuilder.build(target,surfaceTerrain,cancelled);
+                    if(world.volumeTerrain())surfaceTerrain.buildDimensionChunk(target);
+                    else SurfaceTerrainBuilder.build(target,surfaceTerrain,cancelled);
                     check(cancelled);
                     return target;
                 });
@@ -255,11 +256,24 @@ public final class DetachedDecorationSampler {
             var data=features.get(step);
             for(var holder:steps.get(step)) {
                 var feature=holder.value();
-                if(feature.getFeatures().anyMatch(f -> f.value() instanceof TreeFeature))
+                if(world.volumeTerrain()?dimensionFeature(holder.unwrapKey().map(key -> key.identifier().toString()).orElse(""))
+                    :feature.getFeatures().anyMatch(f -> f.value() instanceof TreeFeature))
                     result.add(new TreePlacement(feature,step,data.indexMapping().applyAsInt(feature)));
             }
         }
         return result;
+    }
+
+    private boolean dimensionFeature(String id) {
+        return switch(world.terrainShape()) {
+            case END -> id.equals("minecraft:chorus_plant") || id.equals("minecraft:end_island_decorated")
+                || id.equals("minecraft:end_gateway_return");
+            case NETHER -> id.equals("minecraft:crimson_fungi") || id.equals("minecraft:warped_fungi")
+                || id.equals("minecraft:basalt_pillar") || id.equals("minecraft:large_basalt_columns")
+                || id.equals("minecraft:small_basalt_columns") || id.equals("minecraft:glowstone")
+                || id.equals("minecraft:glowstone_extra");
+            default -> false;
+        };
     }
 
     private BlockPos decorationOrigin(ChunkPos pos) {
@@ -340,7 +354,7 @@ public final class DetachedDecorationSampler {
                     var entity=block.newBlockEntity(pos,state); if(entity!=null) target.setBlockEntity(entity);
                 } else if(old!=null && old.hasBlockEntity()) target.removeBlockEntity(pos);
                 if(changes!=null) {
-                    if(!treeOutput || state.is(net.minecraft.tags.BlockTags.LOGS) || state.is(net.minecraft.tags.BlockTags.LEAVES)) {
+                    if(!treeOutput || world.volumeTerrain() && !state.isAir() || state.is(net.minecraft.tags.BlockTags.LOGS) || state.is(net.minecraft.tags.BlockTags.LEAVES)) {
                         changes.put(pos.immutable(),state);
                     } else if(changes.containsKey(pos)) {
                         if(changes.get(pos).is(state.getBlock())) changes.put(pos.immutable(),state);

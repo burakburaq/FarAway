@@ -139,6 +139,9 @@ public final class StructureIndex {
         }
         private boolean supported(Holder<Structure> holder) {
             var id=holder.unwrapKey().orElseThrow().identifier();
+            if(world.terrainShape()==WorldDefinition.TerrainShape.END) return id.toString().equals("minecraft:end_city");
+            if(world.terrainShape()==WorldDefinition.TerrainShape.NETHER) return id.getNamespace().equals("minecraft")
+                && java.util.Set.of("fortress","bastion_remnant","ruined_portal_nether").contains(id.getPath());
             if(id.getNamespace().equals("minecraft")) return supported(id.getPath());
             return holder.value() instanceof JigsawStructure &&
                 holder.value().step()==GenerationStep.Decoration.SURFACE_STRUCTURES;

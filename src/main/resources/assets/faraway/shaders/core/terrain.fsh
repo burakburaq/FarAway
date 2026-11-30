@@ -5,17 +5,14 @@ layout(std140) uniform FarAwayCoverage {
     ivec4 CoverageOrigin;
     uvec4 CoverageBits[128];
     uvec4 SeamBits[128];
+    uvec4 SectionBits[512];
 };
 layout(location = 0) in vec4 vertexColor;
 layout(location = 1) in vec2 tilePosition;
 layout(location = 2) in vec3 surfacePosition;
 uniform sampler2D Sampler0;
 uniform sampler2D Sampler2;
-layout(std140) uniform FarAwayMaterials {
-    vec4 MaterialRects[254];
-    uvec4 MaterialVariants[254]; // Offset, count, total weight, face mask.
-    uvec4 TextureVariants[256]; // Six packed UV transforms and cumulative weight.
-};
+#include <faraway:material_sampling.glsl>
 layout(location = 0) out vec4 fragColor;
 bool coverageContains(ivec2 chunk, bool seam) {
     ivec2 cell = chunk - CoverageOrigin.xy;
@@ -25,26 +22,12 @@ bool coverageContains(ivec2 chunk, bool seam) {
     uint bits = seam ? SeamBits[word >> 2][word & 3] : CoverageBits[word >> 2][word & 3];
     return (bits & (1u << uint(index & 31))) != 0u;
 }
-vec2 transformUv(vec2 value, uint transform) {
-    if ((transform & 4u) != 0u) value = value.yx;
-    if ((transform & 1u) != 0u) value.x = -value.x;
-    if ((transform & 2u) != 0u) value.y = -value.y;
-    return value;
-}
-uint blockTransform(uvec4 variants, ivec3 block, uint face) {
-    uint hash = uint(block.x) * 0x9e3779b9u ^ uint(block.z) * 0x85ebca6bu ^ uint(block.y) * 0xc2b2ae35u;
-    hash ^= hash >> 16u;
-    hash *= 0x7feb352du;
-    hash ^= hash >> 15u;
-    uint pick = hash % variants.z;
-    if (variants.y == variants.z) {
-        return (TextureVariants[variants.x + pick].x >> (face * 3u)) & 7u;
-    }
-    for (uint i = 0u; i < variants.y; ++i) {
-        uvec4 variant = TextureVariants[variants.x + i];
-        if (pick < variant.y) return (variant.x >> (face * 3u)) & 7u;
-    }
-    return 0u;
+bool sectionCovered(ivec2 chunk, int sectionY) {
+    ivec2 cell=chunk-CoverageOrigin.xy-ivec2(32);
+    if (any(lessThan(cell,ivec2(0))) || any(greaterThanEqual(cell,ivec2(64))) || sectionY<0 || sectionY>=16) return false;
+    int index=(cell.y*64+cell.x)*16+sectionY;
+    int word=index>>5;
+    return (SectionBits[word>>2][word&3] & (1u<<uint(index&31)))!=0u;
 }
 void main() {
     vec3 dx = dFdx(surfacePosition), dy = dFdy(surfacePosition);
@@ -71,10 +54,19 @@ void main() {
     int material = int(round(vertexColor.a * 255.0)) - 1;
     if (TextureMat[0].y < 0.5) {
         ivec2 owner = ivec2(ModelOffset.xz) + localChunk;
-        if (coverageContains(owner, false)) discard;
-        // Only seed terrain walls are replaced. Decoration faces keep their own geometry.
-        if (material >= 0 && material <= 4 && any(notEqual(adjacent, ivec2(0))) &&
-            coverageContains(owner, true) && coverageContains(owner + adjacent, false)) discard;
+        if (CoverageOrigin.w != 0) {
+            float sampleY=surfacePosition.y;
+            if (normal.y>max(normal.x,normal.z)) {
+                bool top=(outward.y>0.0)==gl_FrontFacing;
+                sampleY+=top?-0.001:0.001;
+            }
+            if (sectionCovered(owner,int(floor(sampleY/16.0)))) discard;
+        } else {
+            if (coverageContains(owner, false)) discard;
+            // Only seed terrain walls are replaced. Decoration faces keep their own geometry.
+            if (material >= 0 && material <= 4 && any(notEqual(adjacent, ivec2(0))) &&
+                coverageContains(owner, true) && coverageContains(owner + adjacent, false)) discard;
+        }
     }
     bool opaqueLeaves = TextureMat[2].w > 0.5 && (material == 7 || (material >= 20 && material <= 27));
     if(TextureMat[2].y< -0.5) { fragColor=vec4(1.0,0.0,0.0,1.0); return; }
@@ -109,12 +101,14 @@ void main() {
         }
         vec4 rect = MaterialRects[material];
         vec2 size = rect.zw - rect.xy;
-        vec4 texel = textureGrad(Sampler0, rect.xy + cellUv * size, gradX * size, gradY * size);
+        vec4 texel = farawayAtlasSample(Sampler0,rect,cellUv,gradX,gradY);
         // All leaf species use an opaque LOD surface, including atlas cutout pixels.
         if (!opaqueLeaves && texel.a < 0.1) discard;
         base *= texel.rgb;
     }
-    vec3 skylight = texelFetch(Sampler2, ivec2(0, 15), 0).rgb;
+    ivec2 light = TextureMat[0].z>0.5 ? ivec2(4,0) : ivec2(0,15);
+    if (TextureMat[0].z>0.5 && (material==81 || material==82)) light=ivec2(15,0);
+    vec3 skylight = texelFetch(Sampler2, light, 0).rgb;
     vec3 lit=base * skylight * ColorModulator.rgb;
     float fogRadius=TextureMat[2].x;
     float fog=fogRadius>0.0?smoothstep(fogRadius*0.8,fogRadius,length(cameraDelta)):0.0;

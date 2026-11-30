@@ -18,7 +18,7 @@ final class DiskCacheReaders implements AutoCloseable {
     static final int BATCH_SIZE=32;
     private static final int MAX_REQUESTS=192;
 
-    record Source(Profile profile,Path path,long revision) {}
+    record Source(String dimension,Profile profile,Path path,long revision) {}
     record Repair(Profile profile,long crc) {}
     record Access(LodDiskCache.Key key,long token,Source source,Double generationMs,long createdAt,long accessedAt,
                   long crc,int compressedBytes,byte[] migrationBytes,Repair repair) {}
@@ -86,7 +86,8 @@ final class DiskCacheReaders implements AutoCloseable {
                 var request=queue.poll();
                 if(request==null)break;
                 if(!allowed(request)) { finish(request,null);continue; }
-                if(batch.putIfAbsent(request.key.id(),request)!=null) {
+                if((!batch.isEmpty() && !batch.firstEntry().getValue().key.dimension().equals(request.key.dimension()))
+                    || batch.putIfAbsent(request.key.id(),request)!=null) {
                     queue.addFirst(request);
                     break;
                 }
@@ -101,6 +102,8 @@ final class DiskCacheReaders implements AutoCloseable {
     }
 
     private void readBatch(Map<String,Request> batch,List<Source> sources,Profile selected) {
+        String dimension=batch.values().iterator().next().key.dimension();
+        sources=sources.stream().filter(source -> source.dimension.equals(dimension)).toList();
         long started=System.nanoTime();
         var remaining=new LinkedHashMap<>(batch);
         files.readLock().lock();
@@ -195,6 +198,7 @@ final class DiskCacheReaders implements AutoCloseable {
             byte[] raw=LodDiskCache.decompress(row.source.profile,row.blob,row.rawSize);
             if(LodDiskCache.crc(raw)!=row.crc)throw new IOException("Tile checksum mismatch");
             var data=TileCacheData.decode(request.key.tile(),raw);
+            if((request.key.kind()==LodDiskCache.Kind.TREES)!=(data.treeRegion()!=null))throw new IOException("Cache record kind mismatch");
             if(!allowed(request))return;
             lease.reduce(data.heapBytes());
             if(request.trackAccess) {
@@ -241,14 +245,20 @@ final class DiskCacheReaders implements AutoCloseable {
         }
     }
 
-    Metrics metrics() {
-        return new Metrics(budget.used(),budget.limit(),meanMs(queueNanos,queuedSamples),
-            meanMs(queryNanos,querySamples),meanMs(decodeNanos,decodedSamples));
+    LodDiskCache.ReadTotals readTotals() {
+        return new LodDiskCache.ReadTotals(new LodDiskCache.Timing(queueNanos,queuedSamples),
+            new LodDiskCache.Timing(queryNanos,querySamples),new LodDiskCache.Timing(decodeNanos,decodedSamples));
     }
 
-    private static double meanMs(LongAdder time,LongAdder samples) {
-        long count=samples.sum();
-        return count==0?0:time.sum()/1_000_000.0/count;
+    private volatile LodDiskCache.ReadTotals timingBaseline=readTotals();
+
+    void resetTimingMetrics() { timingBaseline=readTotals(); }
+
+    Metrics metrics() {
+        var baseline=timingBaseline;
+        var totals=readTotals();
+        return new Metrics(budget.used(),budget.limit(),totals.queue().since(baseline.queue()),
+            totals.search().since(baseline.search()),totals.decode().since(baseline.decode()));
     }
 
     @Override public void close() {

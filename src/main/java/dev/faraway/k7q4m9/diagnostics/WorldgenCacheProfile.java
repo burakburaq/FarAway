@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.LongAdder;
 public final class WorldgenCacheProfile {
     public enum Kind {
         DENSE_SURFACE, LAVA_LAKES, VEGETATION_BIOMES, DETACHED_TERRAIN,
-        TREE_REGION, STRUCTURE_PATCH, STRUCTURE_CANDIDATE, STRUCTURE_INDEX, SELECTED_SURFACE
+        TREE_REGION, TREE_MESH, STRUCTURE_PATCH, STRUCTURE_CANDIDATE, STRUCTURE_INDEX, SELECTED_SURFACE
     }
 
     record Job(long id,String group,String location) {

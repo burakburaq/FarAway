@@ -52,6 +52,7 @@ public final class Freecam {
     public static Vec3 anchorOr(Vec3 fallback) { return debugCamActive()?anchor:fallback; }
     public static BlockPos planPosition(BlockPos fallback) { return active?BlockPos.containing(debugCam?anchor:position):fallback; }
     public static float planFov(float fallback) { return debugCamActive()?anchorFov:fallback; }
+    public static int planWidth(int fallback) { return debugCamActive()?anchorWidth:fallback; }
     public static int planHeight(int fallback) { return debugCamActive()?anchorHeight:fallback; }
     public record SelectionView(Vec3 position,Matrix4f rotation,Matrix4f clip) {}
     public static SelectionView selectionView() {

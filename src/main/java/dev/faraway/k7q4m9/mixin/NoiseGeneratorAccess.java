@@ -22,6 +22,13 @@ public interface NoiseGeneratorAccess {
     @Invoker("doFill")
     void faraway$fillNoise(net.minecraft.world.level.levelgen.NoiseChunk noise,net.minecraft.world.level.chunk.ChunkAccess chunk);
 
+    @Invoker("generateCarvers")
+    void faraway$carve(net.minecraft.world.level.chunk.ChunkAccess chunk,
+                       net.minecraft.world.level.levelgen.blending.Blender blender,
+                       net.minecraft.world.level.levelgen.NoiseChunk noise,RandomState random,
+                       net.minecraft.world.level.biome.BiomeManager biomes,net.minecraft.server.level.WorldGenRegion region,
+                       net.minecraft.world.level.levelgen.material.rule.MaterialRule rule);
+
     @Invoker("iterateNoiseColumn")
     OptionalInt faraway$scanColumn(LevelHeightAccessor heights,RandomState random,int x,int z,
                                   MutableObject<NoiseColumn> output,Predicate<BlockState> stop);

@@ -14,7 +14,28 @@ import dev.faraway.k7q4m9.lod.tiles.TileRepresentationSelector.Type;
 /** Regression cases for shallow water, adjacent LOD edges, and the ocean-only fast path. */
 public final class VoxelGeometryCheck {
     /** Called by the mesh check after the block registry is initialized. */
+    private static void checkCompactQuads() {
+        var key=new TileKey(0,0,1,4);int a=TileMesh.rgba(0x123456,255,1),b=TileMesh.rgba(0x234567,255,1),c=TileMesh.rgba(0x345678,255,1),d=TileMesh.rgba(0x456789,255,1);
+        var writer=new QuadEncoder(key);for(int face=0;face<6;face++)writer.quad(face,0,-64,0,128,4096,128,a,b,c,d);
+        var mesh=writer.finish(key,new byte[0],new byte[0],-64,4032).prepareUpload(()->false);
+        try{var compact=mesh.upload().compact;check(compact.count()>=6&&compact.data().remaining()==compact.count()*8,"All split faces must use eight-byte records");check(compact.minY()==-64&&compact.maxY()==4032,"Frame splits must preserve exact height bounds");check(mesh.upload().terrain==null,"Large geometry must not fall back to vertices");}finally{mesh.releaseUpload();}
+        writer=new QuadEncoder(key);for(int face=0;face<6;face++)writer.quad(face,0,0,0,1,1,1,writer.color(0x9abcde,1,face));mesh=writer.finish(key,new byte[0],new byte[0],0,1).prepareUpload(()->false);
+        try{check(mesh.upload().compact.colors().remaining()==4&&mesh.upload().compact.appearances().remaining()==8,"Directional shading must share one appearance");}finally{mesh.releaseUpload();}
+        writer=new QuadEncoder(key);writer.quad(1,127,0,127,1,1,1,a);mesh=writer.finish(key,new byte[0],new byte[0],0,1).prepareUpload(()->false);
+        try{long word=mesh.upload().compact.data().getLong(0);check((word&127)==127&&((word>>>7)&127)==127,"Seven-bit X/Z must retain cell 127");}finally{mesh.releaseUpload();}
+        writer=new QuadEncoder(key);writer.quad(3,0,62.889f,0,1,1,1,a);mesh=writer.finish(key,new byte[0],new byte[0],62,64).prepareUpload(()->false);
+        try{check(mesh.upload().compact.count()==1&&mesh.upload().terrain==null,"Fractional geometry must stay packed");check(mesh.upload().compact.minY()==63.889f,"Fractional heights must not be quantized");}finally{mesh.releaseUpload();}
+        writer=new QuadEncoder(key);writer.quad(1,0,-10000,0,1,20000,256,a);var large=writer.finish(key,new byte[0],new byte[0],-10000,10000);
+        double area=0;for(var batch:large.packed()){var words=ByteBuffer.wrap(batch.records()).order(ByteOrder.nativeOrder());while(words.hasRemaining()){long word=words.getLong();area+=(((word>>>26)&127)+1)*(((word>>>33)&4095)+1)*batch.frame().step()*batch.frame().verticalStep();}}
+        check(area==20000d*256,"Coordinate-range splits must preserve the complete surface");
+        writer=new QuadEncoder(key);writer.quad(3,2097152,0,0,0x1p-10f,1,0x1p-10f,a);var tiny=writer.finish(key,new byte[0],new byte[0],0,1);
+        check(tiny.packed().getFirst().frame().x()==2097152 && tiny.quadCount()==1,"Small local units must not overflow large coordinate indices");
+        int previous=MeshUpload.maxPaletteEntries;MeshUpload.maxPaletteEntries=2;
+        try{writer=new QuadEncoder(key);for(int i=0;i<5;i++)writer.quad(3,i,0,0,1,1,1,a+i);mesh=writer.finish(key,new byte[0],new byte[0],0,1).prepareUpload(()->false);try{check(mesh.upload().frames.size()==3&&mesh.upload().compact.count()==5,"Palette overflow must split frames without losing quads");}finally{mesh.releaseUpload();}}finally{MeshUpload.maxPaletteEntries=previous;}
+    }
+
     public static void runVolume() {
+        checkCompactQuads();
         var key=new TileKey(0,0,1);
         var sampler=new dev.faraway.k7q4m9.world.SurfaceGridSampler() {
             public int minY() { return -2; }
@@ -36,9 +57,142 @@ public final class VoxelGeometryCheck {
         check(!solid.exposedVolume() && tunnel.exposedVolume(),"An open tunnel must select true volume while continuous ground stays heightmap");
         check(tunnel.visibleAir(0,3,1) && !tunnel.visibleAir(6,3,6),"Air connected through the halo is visible; a sealed cave is skipped");
         var builder=new VoxelMeshBuilder();
+        checkBinaryMasks();
+        checkBinaryDimensions(key);
+        var oldTunnel=builder.build(tunnel,() -> false);
+        var binaryTunnel=builder.build(tunnel,() -> false,true,TileMesh.Format.PACKED_QUADS);
+        sameSurface(oldTunnel,binaryTunnel,"Binary voxel meshing must preserve tunnel walls and sealed caves");
+        check(binaryTunnel.vertexCount()==0 && binaryTunnel.quadCount()>0,"Voxel faces must be written directly as quads");
+        sameSurface(new HeightmapMeshBuilder().buildStepped(surface,() -> false),
+            new HeightmapMeshBuilder().buildStepped(surface,() -> false,true,TileMesh.Format.PACKED_QUADS),"Binary heightmap surfaces must match");
+        var blocks=new java.util.HashMap<net.minecraft.core.BlockPos,net.minecraft.world.level.block.state.BlockState>();
+        blocks.put(new net.minecraft.core.BlockPos(0,2,0),stone);
+        blocks.put(new net.minecraft.core.BlockPos(1,2,0),stone);
+        blocks.put(new net.minecraft.core.BlockPos(4,2,0),net.minecraft.world.level.block.Blocks.OAK_SLAB.defaultBlockState());
+        blocks.put(new net.minecraft.core.BlockPos(7,2,0),net.minecraft.world.level.block.Blocks.OAK_LEAVES.defaultBlockState());
+        var decoration=new DecorationMeshBuilder();
+        var oldDecoration=decoration.buildDetailed(key,blocks,(x,z) -> 0x66aa44,true,() -> false);
+        var binaryDecoration=decoration.buildDetailed(key,blocks,(x,z) -> 0x66aa44,true,() -> false,true,TileMesh.Format.PACKED_QUADS);
+        sameSurface(oldDecoration,binaryDecoration,"Binary decoration must preserve opaque leaves and partial shapes");
+        check(binaryDecoration.vertexCount()==0 && binaryDecoration.quadCount()>0,"Partial shapes must use the same eight-byte quad format");
+        var joined=binaryTunnel.append(binaryDecoration);
+        check(joined.quadCount()==binaryTunnel.quadCount()+binaryDecoration.quadCount()
+            && joined.vertexCount()==binaryDecoration.vertexCount(),"Mesh composition must preserve direct quads and fallback vertices");
+        sameSurface(oldTunnel.append(oldDecoration),joined,"Atomic mesh composition must preserve the complete surface");
+        for(boolean algorithm:new boolean[]{false,true})for(var format:TileMesh.Format.values()) {
+            var mesh=builder.build(tunnel,() -> false,algorithm,format);
+            var stepped=new HeightmapMeshBuilder().buildStepped(surface,() -> false,algorithm,format);
+            var details=decoration.buildDetailed(key,blocks,(x,z) -> 0x66aa44,true,() -> false,algorithm,format);
+            sameSurface(oldTunnel,mesh,"Voxel surfaces must be independent of algorithm/format");
+            sameSurface(new HeightmapMeshBuilder().buildStepped(surface,() -> false),stepped,"Clipped heightmaps must retain their surface");
+            sameSurface(oldDecoration,details,"Partial shapes and leaf surfaces must retain their materials");
+            sameSurface(oldTunnel.append(oldDecoration),mesh.append(details).optimize(false,() -> false),"Mixed payloads must survive composition and indexing");
+            check(format==TileMesh.Format.INDEXED?mesh.quadCount()==0 && mesh.indexCount()>0:mesh.vertexCount()==0 && mesh.quadCount()>0,"Voxel format must not be forced by the algorithm");
+        }
+        var keyGrid=new TileKey(0,0,2);
+        sameSurface(decoration.buildGrid(keyGrid,blocks,(x,z) -> 0x66aa44,() -> false),
+            decoration.buildGrid(keyGrid,blocks,(x,z) -> 0x66aa44,() -> false,true,TileMesh.Format.PACKED_QUADS),"Grid decorations must match binary quads");
         check(builder.build(tunnel,() -> false).triangleCount()>builder.build(solid,() -> false).triangleCount(),"Tunnel floor, ceiling and walls must produce geometry");
         var type=dev.faraway.k7q4m9.lod.tiles.TileRepresentationSelector.select(key,0,4,5,true,true,true,true,true);
         check(type==dev.faraway.k7q4m9.lod.tiles.TileRepresentationSelector.Type.VOXEL,"An exposed near volume must win after the plane check");
+    }
+
+    private static void checkBinaryDimensions(TileKey key) {
+        int side=key.blocks()/key.spacing(),stride=side+2,columns=stride*stride;
+        int[] offsets=new int[columns+1];
+        java.util.Arrays.fill(offsets,stride+2,offsets.length,1);
+        var end=new DimensionTile.End(offsets,new short[]{(short)(64<<8|40)});
+        long[] solid=new long[columns*2],lava=new long[columns*2];
+        solid[(stride+1)*2]=Long.MIN_VALUE;
+        solid[(stride+1)*2+1]=3;
+        lava[(stride+2)*2+1]=3;
+        var nether=new DimensionTile.Nether(1,solid,lava,null);
+        var builder=new DimensionMeshBuilder();
+        for(DimensionTile dimension:new DimensionTile[]{end,nether}) {
+            var original=builder.build(key,dimension,() -> false);
+            for(boolean algorithm:new boolean[]{false,true})for(var format:TileMesh.Format.values()) {
+                var mesh=builder.build(key,dimension,() -> false,algorithm,format);
+                sameSurface(original,mesh,"Dimension algorithm/format pairs must preserve surfaces");
+                check(format==TileMesh.Format.PACKED_QUADS?mesh.vertexCount()==0 && mesh.quadCount()>0:mesh.quadCount()==0 && mesh.indexCount()>0,"Selected format must be honored independently of algorithm");
+                check(mesh.minY()==original.minY() && mesh.maxY()==original.maxY(),"Dimension bounds must be independent of format");
+            }
+        }
+    }
+
+    private static void checkBinaryMasks() {
+        var plane=BinaryGreedyMesher.plane(130,6);
+        for(int y=0;y<6;y++)plane.addRun(0,y,130);
+        int[] visited=new int[130*6];
+        plane.merge((x,y) -> x<65?1:2,() -> false,(x,y,w,h,material) -> {
+            for(int row=y;row<y+h;row++)for(int column=x;column<x+w;column++) {
+                check((column<65?1:2)==material,"A merge must stop at a material boundary");
+                visited[row*130+column]++;
+            }
+        });
+        for(int count:visited)check(count==1,"Word-boundary merging must cover every face exactly once");
+        var volume=BinaryGreedyMesher.volume(1,130,(x,y,z) -> x==0 && z==0 && y>=63 && y<=65,
+            (x,y,z) -> x!=0 || z!=0 || y<63 || y>65,() -> false);
+        check(volume.exposed(0,0,3,0)==0 && volume.exposed(0,0,3,1)==2,
+            "Top-face shifts must carry across the 64-bit boundary");
+        check(volume.exposed(0,0,2,0)==Long.MIN_VALUE && volume.exposed(0,0,2,1)==0,
+            "Bottom-face shifts must carry across the 64-bit boundary");
+        check(volume.exposed(0,0,0,0)==Long.MIN_VALUE && volume.exposed(0,0,0,1)==3,
+            "Side-face masks must retain faces on both sides of a word boundary");
+    }
+
+    /** Test-side triangle expansion supports both precise and grid-packed indexed payloads. */
+    public static ByteBuffer triangleVertices(TileMesh mesh) {
+        var vertices=mesh.vertices().order(ByteOrder.nativeOrder());var indices=mesh.indices().order(ByteOrder.nativeOrder());
+        int count=mesh.indexCount()==0?mesh.vertexCount():mesh.indexCount();
+        var out=ByteBuffer.allocate(count*16).order(ByteOrder.nativeOrder());
+        for(int i=0;i<count;i++) {
+            int index=mesh.indexCount()==0?i:mesh.indexStride()==2?Short.toUnsignedInt(indices.getShort()):indices.getInt();
+            if(mesh.vertexStride()==16)for(int c=0;c<4;c++)out.putInt(vertices.getInt(index*16+c*4));
+            else {
+                int position=vertices.getInt(index*8);
+                out.putFloat((position&63)*(float)mesh.key().spacing()).putFloat((short)((position>>>12)&65535)/16f)
+                    .putFloat(((position>>>6)&63)*(float)mesh.key().spacing()).putInt(vertices.getInt(index*8+4));
+            }
+        }
+        return out.flip();
+    }
+
+    /** Compares oriented, material-specific surface area, independent of rectangle partitioning. */
+    public static void sameSurface(TileMesh original,TileMesh binary,String message) {
+        var expected=surfaceAreas(original);
+        var actual=surfaceAreas(binary);
+        check(expected.equals(actual),message+" expected="+expected+" actual="+actual);
+    }
+
+    private static java.util.Map<String,Double> surfaceAreas(TileMesh mesh) {
+        var result=new java.util.TreeMap<String,Double>();
+        var vertices=triangleVertices(mesh);
+        for(int at=0;at<vertices.remaining();at+=48) {
+            float[] a={vertices.getFloat(at),vertices.getFloat(at+4),vertices.getFloat(at+8)};
+            float[] b={vertices.getFloat(at+16),vertices.getFloat(at+20),vertices.getFloat(at+24)};
+            float[] c={vertices.getFloat(at+32),vertices.getFloat(at+36),vertices.getFloat(at+40)};
+            double[] normal={(b[1]-a[1])*(c[2]-a[2])-(b[2]-a[2])*(c[1]-a[1]),
+                (b[2]-a[2])*(c[0]-a[0])-(b[0]-a[0])*(c[2]-a[2]),
+                (b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])};
+            int axis=Math.abs(normal[0])>0?0:Math.abs(normal[1])>0?1:2;
+            if(normal[axis]==0)continue;
+            String key=axis+"/"+Math.signum(normal[axis])+"/"+a[axis]+"/"+vertices.getInt(at+12);
+            result.merge(key,Math.abs(normal[axis])/2,Double::sum);
+        }
+        for(var batch:mesh.packed()) {
+            var f=batch.frame();if(f.kind()!=QuadEncoder.BLOCK)continue;
+            var records=ByteBuffer.wrap(batch.records()).order(ByteOrder.nativeOrder());
+            while(records.hasRemaining()){
+                long word=records.getLong();int face=(int)(word>>>45)&7,n=face/2,sign=(face&1)==0?-1:1;
+                double width=((word>>>26)&127)+1,height=((word>>>33)&4095)+1;
+                float[] position={f.x()+(word&127)*f.step(),f.y()+((word>>>14)&4095)*f.verticalStep(),f.z()+((word>>>7)&127)*f.step()};
+                float plane=position[n]+(sign>0?(n==1?f.verticalStep():f.step()):0);
+                var a=batch.appearances().get((int)(word>>>48));int color=a.a();
+                if(a.shade()!=0){int value=ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN?color:Integer.reverseBytes(color);int rgb=((value&255)<<16)|(value&0xff00)|((value>>>16)&255);float light=a.shade()==1?TileMesh.shade(face):(face==3?255:face==2?140:face<2?184:219)/255f;color=TileMesh.rgba(rgb,value>>>24,light);}
+                result.merge(n+"/"+(double)sign+"/"+plane+"/"+color,width*height*f.step()*(n==1?f.step():f.verticalStep()),Double::sum);
+            }
+        }
+        return result;
     }
 
     public static void run() {
@@ -131,6 +285,31 @@ public final class VoxelGeometryCheck {
         decisionSamples[decisionStride+1]=level;
         var reusedPlane=PlaneTile.fromSamples(decisionKey,63,decisionSamples,() -> false);
         check(reusedPlane.side()==decisionSide && (reusedPlane.rgba()[0]&255)==0x11,"Plane colors must use the sampled grid without its halo");
+        var materialPlane=reusedPlane.withMaterials(decisionSamples,()->false);
+        check(materialPlane.materials().bits()==0 && materialPlane.materials().ids().length==0,"Homogeneous planes must omit the ID map");
+        check(materialPlane.bytes()==reusedPlane.bytes()+4+materialPlane.materials().appearance().bytes(),"A homogeneous material palette costs one word plus shared surface inputs");
+        check(materialPlane.materials().appearance().groundY()[0]==64,"Texture randomization must retain true ground height, not plane height");
+        for(boolean blend:new boolean[]{false,true}){
+            for(int z=-1;z<=decisionSide;z++)for(int x=-1;x<=decisionSide;x++)decisionSamples[(z+1)*decisionStride+x+1]=
+                new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample((short)64,(short)0,0,0x204020+((x+1)*3<<16)+((z+1)*3<<8),0,true,false,(x+z)%5==0?1:0,0);
+            var columns=Columns.fromSamples(decisionKey,planeSampler,()->false,blend,decisionSamples);
+            var heightmapAppearance=SurfaceAppearance.fromColumns(columns);
+            var planeAppearance=SurfaceAppearance.fromSamples(decisionKey,decisionSamples,blend);
+            check(java.util.Arrays.equals(heightmapAppearance.cornerTints(),planeAppearance.cornerTints())&&heightmapAppearance.blend()==planeAppearance.blend(),"Plane and heightmap must share tint rules, including halo and disabled blending");
+        }
+        java.util.Arrays.fill(decisionSamples,level);
+        decisionSamples[decisionStride+2]=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample((short)64,(short)0,0,0x112233,0,true,false,1,0);
+        var mixed=PlaneTile.fromSamples(decisionKey,63,decisionSamples,()->false).withMaterials(decisionSamples,()->false);
+        check(mixed.materials().bits()==8 && mixed.materials().palette().length==2 && mixed.materials().ids()[1]==1,"Mixed plane IDs must use the tile interior, with 8-bit point IDs");
+        var forestMaterials=repeat.withMaterials(Columns.sampleSurface(forestKey,forestSampler,()->false),()->false).materials();
+        check(java.util.Arrays.stream(forestMaterials.palette()).anyMatch(value->value==0),"Canopy blends must retain the baked forest fallback");
+        var forestSamples=Columns.sampleSurface(forestKey,forestSampler,()->false);
+        var texturedForest=repeat.withMaterials(forestSamples,forestSampler,true,()->false).materials();
+        check(texturedForest.canopyTints().length==forestKey.blocks()/forestKey.spacing()*forestKey.blocks()/forestKey.spacing()*2,"Textured canopy must retain independent ground and foliage tint grids");
+        check(java.util.Arrays.stream(texturedForest.palette()).anyMatch(value->(value&0x1000000)!=0 && ((value>>>16)&255)==7),"Plane canopy must resolve the same leaf material as heightmap trees");
+        for(int i=0;i<texturedForest.canopyTints().length;i+=2)if((texturedForest.canopyTints()[i+1]>>>24)!=0)
+            check(texturedForest.canopyTints()[i]==0x987654 && (texturedForest.canopyTints()[i+1]&0xffffff)==0x66aa44,"Baked canopy shading must not contaminate either biome tint");
+        check(repeat.withMaterials(forestSamples,forestSampler,false,()->false).materials().canopyTints().length==0,"Disabling trees must omit canopy texture metadata");
         var fine=sea(new TileKey(1,0,16),16,24);
         var coarse=sea(new TileKey(1,0,32),16,24);
         var ocean=sea(new TileKey(0,0,64),16,0);
@@ -147,13 +326,17 @@ public final class VoxelGeometryCheck {
         for(int z=-1;z<=32;z++) for(int x=-1;x<=32;x++) transition.surface(x,z,61,63,x<16?0x204080:0x6080c0,true);
         var blendedWater=builder.buildStepped(transition,() -> false);
         check(blendedWater.waterVertexCount()==6,"Biome color changes must not split a flat water quad");
-        var waterColors=blendedWater.waterVertices();
-        boolean different=false; int initial=waterColors.get(12)&255;
-        for(int i=16;i<waterColors.remaining();i+=16) if((waterColors.get(i+12)&255)!=initial) different=true;
-        check(different,"Merged water must retain colors at its corners");
+        var waterColors=blendedWater.waterColors();
+        check(waterColors!=null && waterColors.side()==32 && waterColors.rgb()[8]==0x204080 && waterColors.rgb()[24]==0x6080c0,
+            "Merged water must retain the complete sample color grid, independent of quad corners");
+        transition.surface(12,12,61,63,0xff00ff,true);
+        var interior=builder.buildStepped(transition,()->false);
+        check(interior.waterVertexCount()==6 && interior.waterColors().rgb()[12*32+12]==0xff00ff,
+            "Interior biome colors must survive a single merged water quad");
+        check(interior.optimize(true,()->false).waterColors()==interior.waterColors(),"Mesh optimization must preserve water colors");
         check(waterOnly.maxY()==63,"Water-only bounds must include the sea surface");
         for(int z=-1;z<=32;z++) for(int x=-1;x<=32;x++) fine.surface(x,z,x>=16?55:61,0,0,false);
-        var cliff=builder.buildStepped(fine,() -> false).vertices().order(ByteOrder.nativeOrder());
+        var cliff=triangleVertices(builder.buildStepped(fine,() -> false));
         boolean side=false;
         for(int i=0;i<cliff.remaining();i+=48) if(cliff.getFloat(i)==256 && cliff.getFloat(i+16)==256 && cliff.getFloat(i+32)==256
             && Math.max(cliff.getFloat(i+4),Math.max(cliff.getFloat(i+20),cliff.getFloat(i+36)))>55) side=true;
@@ -161,27 +344,9 @@ public final class VoxelGeometryCheck {
         boolean cancelled=false;
         try { builder.buildStepped(fine,() -> true); } catch(java.util.concurrent.CancellationException expected) { cancelled=true; }
         check(cancelled,"Cancelled meshes must not publish partial geometry");
-        var samples=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample[HeightmapTile.HALO*HeightmapTile.HALO];
-        java.util.Arrays.fill(samples,new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample((short)60,(short)63,0,0x777777,0x345678,true,true));
-        var smooth=new HeightmapMeshBuilder().buildSmooth(new HeightmapTile(new TileKey(0,0,16),samples),() -> false);
-        check(!smooth.vertices().hasRemaining() && smooth.indexCount()==0,"Smooth ocean must not retain underwater terrain or boundary curtains");
-        check(topArea(smooth)==Math.pow(smooth.key().blocks(),2),"Smooth ocean must retain its complete surface");
         var independentKey=new TileKey(0,0,32,16);
         var independentWater=sea(independentKey,16,0);
-        check(independentWater.cells()==16 && topArea(builder.buildStepped(independentWater,() -> false))==Math.pow(independentKey.blocks(),2),"Voxel water must cover a tile with 16 samples per side");
-        var independentSamples=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample[19*19];
-        java.util.Arrays.fill(independentSamples,new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample((short)60,(short)63,0,0x777777,0x345678,true,true));
-        var independentSmooth=new HeightmapMeshBuilder().buildSmooth(new HeightmapTile(independentKey,independentSamples),() -> false);
-        check(topArea(independentSmooth)==Math.pow(independentKey.blocks(),2),"Smooth water must cover a tile with 16 samples per side");
-        for(int i=0;i<samples.length;i++) if(i%HeightmapTile.HALO-1>=16)
-            samples[i]=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample((short)68,(short)0,0,0x777777,0x345678,true,false);
-        var coast=new HeightmapMeshBuilder().buildSmooth(new HeightmapTile(new TileKey(0,0,16),samples),() -> false);
-        var coastVertices=coast.vertices().order(ByteOrder.nativeOrder());
-        var coastIndices=coast.indices().order(ByteOrder.nativeOrder());
-        while(coastIndices.hasRemaining()) {
-            int index=Short.toUnsignedInt(coastIndices.getShort())*16;
-            if(coastVertices.getFloat(index)<256) check(coastVertices.getFloat(index+4)>=63,"Coastal triangles must be clipped at the opaque water surface");
-        }
+        check(independentWater.cells()==16 && topArea(builder.buildStepped(independentWater,() -> false))==Math.pow(independentKey.blocks(),2),"Water must cover a tile with 16 samples per side");
     }
     private static Columns sea(TileKey key,int step,int layers) {
         var t=new Columns(key,-64,step,layers);

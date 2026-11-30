@@ -21,8 +21,17 @@ import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
 public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Frozen registries,
                               ChunkGenerator generator, RandomState randomState, Mode mode, LevelHeightAccessor heights,
                               net.minecraft.world.level.levelgen.structure.templatesystem.StructureTemplateManager templates,
-                              boolean gpuSamplingCompatible, ServerLevel sourceLevel) {
+                              boolean gpuSamplingCompatible, ServerLevel sourceLevel,TerrainShape terrainShape) {
     public enum Mode { NOISE_BASED, SUPERFLAT, LOADED_CHUNKS }
+    public enum TerrainShape { SURFACE, END, NETHER }
+
+    public boolean volumeTerrain() { return terrainShape!=TerrainShape.SURFACE; }
+    public int terrainMinY() { return volumeTerrain()?noiseGenerator().generatorSettings().value().noiseSettings().minY():heights.getMinY(); }
+    public int terrainMaxY() {
+        if(!volumeTerrain())return heights.getMaxY();
+        var noise=noiseGenerator().generatorSettings().value().noiseSettings();
+        return noise.minY()+noise.height()-1;
+    }
 
     public boolean detachedDecorations() { return mode!=Mode.LOADED_CHUNKS; }
     public NoiseBasedChunkGenerator noiseGenerator() { return (NoiseBasedChunkGenerator)generator; }
@@ -36,6 +45,14 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
         if(generator.getClass()==NoiseBasedChunkGenerator.class) mode=Mode.NOISE_BASED;
         else if(generator.getClass()==FlatLevelSource.class) mode=Mode.SUPERFLAT;
         else mode=Mode.LOADED_CHUNKS;
+        TerrainShape shape=TerrainShape.SURFACE;
+        boolean nether=level.dimension().equals(Level.NETHER),end=level.dimension().equals(Level.END);
+        if(nether || end) {
+            if(generator instanceof NoiseBasedChunkGenerator noise && mode==Mode.NOISE_BASED
+                && noise.stable(nether?NoiseGeneratorSettings.NETHER:NoiseGeneratorSettings.END)
+                && !hasWorldgenOverrides(level,BUILTIN_PACKS))shape=nether?TerrainShape.NETHER:TerrainShape.END;
+            else mode=Mode.LOADED_CHUNKS;
+        }
         if(mode!=Mode.LOADED_CHUNKS) chunkSource.getGeneratorState().ensureStructuresGenerated();
         // The approximate GPU shader only supports stock Overworld inputs.
         // This check never selects a CPU generation path.
@@ -43,20 +60,21 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
             && supportsStockOverworld(level,(NoiseBasedChunkGenerator)generator);
         String identity="26.3/surface-3/"+level.dimension().identifier()+"/"+level.getSeed()+"/"+java.util.UUID.randomUUID();
         return new WorldDefinition(level.getSeed(),sha256(identity),registries,generator,chunkSource.randomState(),mode,
-            LevelHeightAccessor.create(level.getMinY(),level.getHeight()),level.getStructureTemplateManager(),gpuCompatible,level);
+            LevelHeightAccessor.create(level.getMinY(),level.getHeight()),level.getStructureTemplateManager(),gpuCompatible,level,shape);
     }
 
     boolean stockOverworld() {
         return mode==Mode.NOISE_BASED && sourceLevel!=null && supportsStockOverworld(sourceLevel,noiseGenerator());
     }
 
+    private static final java.util.Set<String> BUILTIN_PACKS=java.util.Set.of("vanilla","fabric","fabric-convention-tags-v2","fabric-gametest-api-v1");
+
     private static boolean supportsStockOverworld(ServerLevel level,NoiseBasedChunkGenerator noise) {
         if(!level.dimension().equals(Level.OVERWORLD) || !noise.stable(NoiseGeneratorSettings.OVERWORLD)
             || !(noise.getBiomeSource() instanceof MultiNoiseBiomeSource biomes)
             || !biomes.stable(MultiNoiseBiomeSourceParameterLists.OVERWORLD)) return false;
         var packs=level.getServer().getWorldData().getDataConfiguration().dataPacks().getEnabled();
-        var builtinPacks=java.util.Set.of("vanilla","fabric","fabric-convention-tags-v2","fabric-gametest-api-v1");
-        return packs.stream().allMatch(builtinPacks::contains) || !hasWorldgenOverrides(level,builtinPacks);
+        return packs.stream().allMatch(BUILTIN_PACKS::contains) || !hasWorldgenOverrides(level,BUILTIN_PACKS);
     }
 
     private static boolean hasWorldgenOverrides(ServerLevel level,java.util.Set<String> builtinPacks) {

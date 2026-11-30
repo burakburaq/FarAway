@@ -36,7 +36,17 @@ public final class DirectLodPlanner {
     public DirectLodPlanner() { this(0); }
     public DirectLodPlanner(long seed) { this.seed=seed; this.scatter=null; }
     public DirectLodPlanner(LodScatter.Config scatter) { this.seed=0; this.scatter=scatter; }
-    public record Plan(Set<TileKey> leaves, Set<TileKey> deferred, List<TileKey> nearestFirst, boolean budgetLimited) {}
+    public record Plan(Set<TileKey> leaves,Set<TileKey> deferred,List<TileKey> nearestFirst,boolean budgetLimited,java.util.Map<TileKey,TileKey> refinements) {
+        public Plan(Set<TileKey> leaves,Set<TileKey> deferred,List<TileKey> nearestFirst,boolean budgetLimited){this(leaves,deferred,nearestFirst,budgetLimited,java.util.Map.of());}
+        public Plan {leaves=Set.copyOf(leaves);deferred=Set.copyOf(deferred);nearestFirst=List.copyOf(nearestFirst);refinements=java.util.Map.copyOf(refinements);}
+        public Plan acceptRefinement(TileKey source,TileKey finer){
+            if(!leaves.contains(source)||!finer.equals(refinements.get(source)))return this;
+            var next=new java.util.HashSet<>(leaves);next.remove(source);next.add(finer);
+            var ordered=new java.util.ArrayList<>(nearestFirst);int index=ordered.indexOf(source);if(index>=0)ordered.set(index,finer);
+            var pending=new java.util.HashMap<>(refinements);pending.remove(source);
+            return new Plan(next,deferred,ordered,budgetLimited,pending);
+        }
+    }
     private record Candidate(TileKey key,double distance) {}
 
     public Plan plan(Set<TileKey> roots,double x,double y,double z,double minY,double maxY,
@@ -82,7 +92,14 @@ public final class DirectLodPlanner {
         var ordered=new java.util.ArrayList<>(leaves);
         ordered.sort(Comparator.comparingDouble((TileKey key) -> distance.distance(key))
             .thenComparingInt(TileKey::spacing).thenComparingInt(TileKey::x).thenComparingInt(TileKey::z));
-        return new Plan(Set.copyOf(leaves),Set.copyOf(deferred),List.copyOf(ordered),budgetLimited);
+        var refinements=new java.util.HashMap<TileKey,TileKey>();
+        if(!budgetLimited&&projection!=null&&!history.isEmpty()&&upperTolerance>0)for(var tile:leaves){
+            int held=Integer.numberOfTrailingZeros(tile.spacing()),raw=select(tile,method.allowed(tile,samplePixels));
+            // Only an actual hysteresis hold qualifies; budget-deferred and normally coarse tiles do not.
+            if(raw<held&&allowedLod(tile,method,samplePixels)>=held&&held>0)
+                refinements.put(tile,new TileKey(tile.x(),tile.z(),tile.spacing()/2,tile.sizeSpacing()));
+        }
+        return new Plan(leaves,deferred,ordered,budgetLimited,refinements);
     }
     public static Set<TileKey> coalesceFarLods(Set<TileKey> input) {
         var near=new java.util.HashSet<TileKey>();var far=new java.util.HashSet<TileKey>();

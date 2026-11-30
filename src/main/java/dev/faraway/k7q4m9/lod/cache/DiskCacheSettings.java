@@ -60,6 +60,13 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
             if(codec==Codec.LZ4) return level==0?"Fast":"HC "+level;
             return level<0?"Fast "+(-level):Integer.toString(level);
         }
+        public String profileName() {
+            return switch(codec) {
+                case NONE -> "none";
+                case LZ4 -> level==0?"lz4-fast":"lz4-hc-"+level;
+                case ZSTD -> level<0?"zstd-fast-"+(-level):"zstd-"+level;
+            };
+        }
         public String fileName() {
             return switch(codec) {
                 case NONE -> "lod-none.sqlite";
@@ -67,18 +74,7 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
                 case ZSTD -> "lod-zstd."+(level<0?"fast"+(-level):Integer.toString(level))+".sqlite";
             };
         }
-        public static Profile forFile(String name) {
-            for(var codec:Codec.values()) {
-                int min=codec==Codec.ZSTD?-20:0;
-                int max=switch(codec) { case NONE -> 0; case LZ4 -> 17; case ZSTD -> 22; };
-                for(int level=min;level<=max;level++) {
-                    if(codec==Codec.ZSTD && level==0) continue;
-                    var profile=new Profile(codec,level);
-                    if(profile.fileName().equals(name)) return profile;
-                }
-            }
-            return null;
-        }
+
     }
 
     public record Eviction(double halfLifeHours,double minGenerationMs,double lodAdvantagePercent,

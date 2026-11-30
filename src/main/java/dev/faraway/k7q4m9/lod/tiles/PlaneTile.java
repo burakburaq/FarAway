@@ -7,9 +7,89 @@ import dev.faraway.k7q4m9.world.VegetationField;
 import dev.faraway.k7q4m9.diagnostics.WorldgenProfiler;
 import dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.Phase;
 import java.util.function.BooleanSupplier;
+import dev.faraway.k7q4m9.lod.mesh.SurfaceAppearance;
 
 /** Two-triangle terrain with a world-space surface/canopy color texture. */
-public record PlaneTile(TileKey key,int planeY,int side,byte[] rgba) {
+public record PlaneTile(TileKey key,int planeY,int side,byte[] rgba,Materials materials) {
+    public PlaneTile(TileKey key,int planeY,int side,byte[] rgba) {this(key,planeY,side,rgba,null);}
+    /** Runtime-only palette; disk entries retain canonical samples, never atlas material IDs. */
+    public record Materials(byte[] ids,int[] palette,int bits,int[] canopyTints,SurfaceAppearance.Grid appearance) {
+        public Materials(byte[] ids,int[] palette,int bits){this(ids,palette,bits,new int[0],SurfaceAppearance.Grid.EMPTY);}
+        public Materials(byte[] ids,int[] palette,int bits,int[] canopyTints){this(ids,palette,bits,canopyTints,SurfaceAppearance.Grid.EMPTY);}
+        public Materials {
+            if(bits!=0 && bits!=8 && bits!=16 || palette.length<1 || palette.length>65536)
+                throw new IllegalArgumentException("Invalid plane material palette");
+        }
+        public long bytes(){return ids.length+4L*(palette.length+canopyTints.length)+appearance.bytes();}
+    }
+    public long bytes(){return rgba.length+(materials==null?0:materials.bytes());}
+    /** Reconstruct from cached samples on a worker, without resampling terrain. */
+    public PlaneTile withMaterials(SurfaceSample[] samples,BooleanSupplier cancelled) {
+        return withMaterials(samples,null,false,cancelled);
+    }
+    public PlaneTile withMaterials(SurfaceSample[] samples,SurfaceGridSampler sampler,boolean trees,BooleanSupplier cancelled) {
+        if(materials!=null)return this;
+        int stride=side+2;
+        if(samples.length!=stride*stride)throw new IllegalArgumentException("Invalid surface grid size");
+        var entries=new java.util.LinkedHashMap<Integer,Integer>();
+        int[] indices=new int[side*side];
+        byte[] surfaceTints=rgba.clone();
+        int[] canopyTints=null,canopyY=null;
+        var appearance=SurfaceAppearance.fromSamples(key,samples,sampler!=null&&sampler.biomeBlendEnabled(key.spacing()));
+        for(int z=0;z<side;z++)for(int x=0;x<side;x++) {
+            if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+            int cell=z*side+x,p=cell*4;
+            var sample=samples[(z+1)*stride+x+1];
+            int rgb=(rgba[p]&255)<<16|(rgba[p+1]&255)<<8|rgba[p+2]&255;
+            // With source metadata available, texture the canopy and its ground separately.
+            int descriptor=0;
+            if(sample.water())descriptor=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.planeWater();
+            else if(sample.terrain()){
+                double coverage=0;VegetationField.Profile profile=null;
+                if(sampler!=null && trees){
+                    profile=sampler.vegetationProfile(sample.biomeId());
+                    coverage=texturedCanopyCoverage(sampler.seed(),key.originX()+x*key.spacing(),key.originZ()+z*key.spacing(),key.spacing(),profile);
+                }
+                if(coverage>0){
+                    if(canopyTints==null){canopyTints=new int[side*side*2];canopyY=new int[side*side];}
+                    int ground=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.planeSurface(sample.materialState(),sample.material());
+                    int leaf=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.leafForLog(profile.logMaterial());
+                    int stepY=Math.min(key.spacing(),4),top=sample.terrainTopY()+VegetationField.height(sampler.seed(),key.originX()+x*key.spacing(),key.originZ()+z*key.spacing(),profile);
+                    canopyY[cell]=-Math.floorDiv(-top,stepY)*stepY;
+                    descriptor=ground|(leaf<<16)|(1<<24);
+                    canopyTints[cell*2]=sample.color()&0xffffff;
+                    canopyTints[cell*2+1]=(VegetationField.foliageTint(profile,sample.foliageColor())&0xffffff)|((int)Math.round(coverage*255)<<24);
+                }else if(sampler!=null || rgb==(sample.color()&0xffffff))
+                    descriptor=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.planeSurface(sample.materialState(),sample.material());
+            }
+            if((descriptor&0xff00)!=0 || (descriptor&0x1000000)!=0){
+                // Cached RGBA may contain legacy canopy shading/map colors. Never use
+                // that already-composited color as the tint of a block texture.
+                int tint=sample.water()?sample.waterColor():sample.color();
+                surfaceTints[p]=(byte)(tint>>>16);surfaceTints[p+1]=(byte)(tint>>>8);surfaceTints[p+2]=(byte)tint;
+            }
+            indices[cell]=entries.computeIfAbsent(descriptor,ignored -> entries.size());
+        }
+        int bits=entries.size()==1?0:entries.size()<=256?8:16;
+        byte[] ids=new byte[indices.length*bits/8];
+        if(bits!=0)for(int i=0;i<indices.length;i++) {
+            ids[i*(bits/8)]=(byte)indices[i];
+            if(bits==16)ids[i*2+1]=(byte)(indices[i]>>>8);
+        }
+        int[] palette=new int[entries.size()];entries.forEach((descriptor,index)->palette[index]=descriptor);
+        return new PlaneTile(key,planeY,side,surfaceTints,new Materials(ids,palette,bits,canopyTints==null?new int[0]:canopyTints,canopyY==null?appearance:appearance.withCanopyY(canopyY)));
+    }
+    private static double texturedCanopyCoverage(long seed,int x,int z,int spacing,VegetationField.Profile profile){
+        if(profile.density()<=0||profile.radius()<=0)return 0;
+        if(spacing>8){
+            double density=0;for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++)density+=VegetationField.density(seed,x+(dx+.5)*spacing/2,z+(dz+.5)*spacing/2,profile)*.25;
+            // Match the block-canopy path: one full column once the forest field reaches its threshold.
+            return density>=.22?1:0;
+        }
+        int n=spacing<=2?1:2;double coverage=0;
+        for(int dz=0;dz<n;dz++)for(int dx=0;dx<n;dx++)if(covered(seed,x+(dx+.5)*spacing/n,z+(dz+.5)*spacing/n,profile))coverage+=1.0/(n*n);
+        return coverage;
+    }
     public static PlaneTile generate(TileKey key,SurfaceGridSampler sampler,BooleanSupplier cancelled) {return generate(key,sampler,true,cancelled);}
     public static PlaneTile generate(TileKey key,SurfaceGridSampler sampler,boolean trees,BooleanSupplier cancelled) {
         int side=key.blocks()/key.spacing();

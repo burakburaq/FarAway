@@ -114,6 +114,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         private final BooleanSupplier gpuSampling;
         private final ChunkCache<Surface[]> dense=new ChunkCache<>(Kind.DENSE_SURFACE,256);
         private final ChunkCache<Surface[]> selected=new ChunkCache<>(Kind.SELECTED_SURFACE,256);
+        private final ChunkCache<ProtoChunk> netherChunks;
         private final Supplier<Boolean> selectedSurfaceSupported;
         private final ChunkCache<Set<Holder<Biome>>> vegetationBiomes=new ChunkCache<>(Kind.VEGETATION_BIOMES,2048);
         private final StructureIndex structureIndex;
@@ -132,6 +133,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         private Shared(WorldDefinition world,BooleanSupplier closed,int blendMaxLod,BooleanSupplier gpuSampling) {
             this.blendMaxLod=blendMaxLod;
             this.gpuSampling=gpuSampling;
+            netherChunks=world.terrainShape()==WorldDefinition.TerrainShape.NETHER?new ChunkCache<>(Kind.DENSE_SURFACE,64):null;
             selectedSurfaceSupported=com.google.common.base.Suppliers.memoize(world::stockOverworld);
             structureIndex=world.detachedDecorations()?new StructureIndex(world,closed):null;
             containers=world.detachedDecorations()?PalettedContainerFactory.create(world.registries()):null;
@@ -398,15 +400,34 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         return lastSelected==null?null:lastSelected[iz*SelectedSurfaceColumns.SIDE+ix];
     }
 
+    public dev.faraway.k7q4m9.lod.tiles.DimensionTile sampleDimension(TileKey key,BooleanSupplier cancelled) {
+        return world.terrainShape()==WorldDefinition.TerrainShape.END
+            ? noiseColumns.endTile(key,cancelled)
+            : noiseColumns.netherTile(key,this::buildNetherChunk,biomes,generationContext,cancelled);
+    }
+
+    private ProtoChunk buildNetherChunk(ChunkPos pos) {
+        return shared.netherChunks.get(new ChunkKey(pos.pack(),false),
+            () -> buildDimensionChunk(new ProtoChunk(pos,UpgradeData.EMPTY,world.heights(),shared.containers,null)));
+    }
+
+    ProtoChunk buildDimensionChunk(ProtoChunk chunk) {
+        return buildRawChunk(chunk,List.of(),world.terrainShape()==WorldDefinition.TerrainShape.NETHER);
+    }
+
     private ProtoChunk buildRawChunk(ChunkPos pos,boolean adapted) {
         return buildRawChunk(pos,adaptations(pos.pack(),adapted));
     }
 
     private ProtoChunk buildRawChunk(ChunkPos pos,List<StructureStart> starts) {
+        return buildRawChunk(new ProtoChunk(pos,UpgradeData.EMPTY,world.heights(),shared.containers,null),starts,false);
+    }
+
+    private ProtoChunk buildRawChunk(ProtoChunk chunk,List<StructureStart> starts,boolean carve) {
+        var pos=chunk.getPos();
         var generator=world.noiseGenerator();
         var settings=generator.generatorSettings().value();
         var noise=settings.noiseSettings().clampToHeightAccessor(world.heights());
-        var chunk=new ProtoChunk(pos,UpgradeData.EMPTY,world.heights(),shared.containers,null);
         if(noise.height()>0) {
             var access=(NoiseGeneratorAccess)(Object)generator;
             var volume=new DensityVolume(16,noise.height(),16,pos.getMinBlockX(),noise.minY(),pos.getMinBlockZ());
@@ -428,6 +449,9 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
                 try(var profile=WorldgenProfiler.scope(Phase.SURFACE)) {
                     world.randomState().surfaceSystem().buildSurface(world.randomState(),biomes,generationContext,chunk,density,
                         settings.materialRule().value(),generator.getBiomeSource().possibleBiomes());
+                }
+                if(carve)try(var profile=WorldgenProfiler.scope(Phase.CARVERS)) {
+                    access.faraway$carve(chunk,Blender.empty(),density,world.randomState(),biomes,null,settings.materialRule().value());
                 }
             }
         }

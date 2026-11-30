@@ -3,27 +3,28 @@ package dev.faraway.k7q4m9.lod.planning.methods;
 import dev.faraway.k7q4m9.lod.tiles.TileKey;
 import org.joml.Matrix4f;
 
-/** Four sea-plane corner Jacobians. No terrain sampling or voxel projection. */
+/** Corner Jacobians on the reference plane or on both bounds of a volumetric dimension. */
 public final class ScreenSpaceLod implements dev.faraway.k7q4m9.lod.planning.methods.LodMethod {
     private final Matrix4f m;
-    private final double x,y,z,sea;
+    private final double x,y,z,lowY,highY;
     private final int width,height;
     private final dev.faraway.k7q4m9.lod.planning.methods.LodMethod distance;
     public ScreenSpaceLod(Matrix4f matrix,double x,double y,double z,double sea,int width,int height) {
-        this(matrix,x,y,z,sea,width,height,null);
+        this(matrix,x,y,z,sea,sea,width,height,null);
     }
-    private ScreenSpaceLod(Matrix4f matrix,double x,double y,double z,double sea,int width,int height,
+    private ScreenSpaceLod(Matrix4f matrix,double x,double y,double z,double lowY,double highY,int width,int height,
                           dev.faraway.k7q4m9.lod.planning.methods.LodMethod distance) {
-        m=new Matrix4f(matrix);this.x=x;this.y=y;this.z=z;this.sea=sea;this.width=width;this.height=height;
+        m=new Matrix4f(matrix);this.x=x;this.y=y;this.z=z;this.lowY=lowY;this.highY=highY;this.width=width;this.height=height;
         this.distance=distance;
     }
     public boolean sameView(ScreenSpaceLod other) {
-        return other!=null && width==other.width && height==other.height && sea==other.sea && m.equals(other.m,0.00001f);
+        return other!=null && width==other.width && height==other.height && lowY==other.lowY && highY==other.highY && m.equals(other.m,0.00001f);
     }
     public double allowed(TileKey key,double pixels,double fallback) {
         double max=0;int behind=0,left=0,right=0,top=0,bottom=0;boolean invalid=false;
-        for(int i=0;i<4;i++) {
-            double px=key.originX()+((i&1)==0?0:key.blocks())-x,py=sea-y,pz=key.originZ()+((i&2)==0?0:key.blocks())-z;
+        int corners=lowY==highY?4:8;
+        for(int i=0;i<corners;i++) {
+            double px=key.originX()+((i&1)==0?0:key.blocks())-x,py=((i&4)==0?lowY:highY)-y,pz=key.originZ()+((i&2)==0?0:key.blocks())-z;
             double u=m.m00()*px+m.m10()*py+m.m20()*pz+m.m30();
             double v=m.m01()*px+m.m11()*py+m.m21()*pz+m.m31();
             double w=m.m03()*px+m.m13()*py+m.m23()*pz+m.m33();
@@ -38,12 +39,15 @@ public final class ScreenSpaceLod implements dev.faraway.k7q4m9.lod.planning.met
             if(!Double.isFinite(k))invalid=true;else max=Math.max(max,k);
         }
         // Offscreen regions retain the normal radial plan instead of refining the entire world behind the eye.
-        if(behind==4 || left==4 || right==4 || top==4 || bottom==4)return fallback;
+        if(behind==corners || left==corners || right==corners || top==corners || bottom==corners)return fallback;
         if(invalid)return 0;
         return max>0?pixels/max:fallback;
     }
     public ScreenSpaceLod withFallback(dev.faraway.k7q4m9.lod.planning.methods.LodMethod fallback) {
-        return new ScreenSpaceLod(m,x,y,z,sea,width,height,fallback);
+        return new ScreenSpaceLod(m,x,y,z,lowY,highY,width,height,fallback);
+    }
+    public ScreenSpaceLod withVerticalBounds(double minY,double maxY) {
+        return new ScreenSpaceLod(m,x,y,z,minY,maxY,width,height,distance);
     }
     @Override public double allowed(TileKey key,double pixels) {
         if(distance==null) throw new IllegalStateException("Screen-space LOD needs a distance fallback");
