@@ -24,22 +24,23 @@ public abstract class LevelRendererMixin {
     @Shadow @Final private LevelRenderState levelRenderState;
     @Inject(method="render",at=@At("HEAD"))
     private void farawayPrepare(CallbackInfo ci) {
+        if(!dev.faraway.k7q4m9.client.LodSettings.active())return;
         var options=dev.faraway.k7q4m9.client.LodSettings.get().generation().diagnostics();dev.faraway.k7q4m9.diagnostics.Diagnostics.configure(options.enabled(),options.hz());
         dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.begin(dev.faraway.k7q4m9.client.LodSettings.get().advancedHud());
         dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.begin();
         FarAwayClient.prepareFrame();
     }
     @Inject(method="render",at=@At("RETURN"))
-    private void farawayProfileEnd(CallbackInfo ci) { FarAwayClient.renderPreviewOverlay(net.minecraft.client.Minecraft.getInstance().gameRenderer.mainRenderTarget(),levelRenderState.cameraRenderState); dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.end(); dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.end(); }
+    private void farawayProfileEnd(CallbackInfo ci) { if(!dev.faraway.k7q4m9.client.LodSettings.active())return; FarAwayClient.renderPreviewOverlay(net.minecraft.client.Minecraft.getInstance().gameRenderer.mainRenderTarget(),levelRenderState.cameraRenderState); dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.end(); dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.end(); }
 
     @ModifyVariable(method="render",at=@At("HEAD"),argsOnly=true)
     private org.joml.Vector4f farawayWhiteBackground(org.joml.Vector4f color) {
-        return dev.faraway.k7q4m9.client.LodSettings.get().colorByLod()?new org.joml.Vector4f(1,1,1,1):color;
+        return (dev.faraway.k7q4m9.client.LodSettings.active() && dev.faraway.k7q4m9.client.LodSettings.get().colorByLod())?new org.joml.Vector4f(1,1,1,1):color;
     }
     @Inject(method="addSkyPass",at=@At("HEAD"),cancellable=true)
     private void farawayHideSky(com.mojang.blaze3d.framegraph.FrameGraphBuilder frame,CameraRenderState camera,
                                 com.mojang.renderpearl.api.buffers.GpuBufferSlice fog,CallbackInfo ci) {
-        if(dev.faraway.k7q4m9.client.LodSettings.get().colorByLod()) ci.cancel();
+        if((dev.faraway.k7q4m9.client.LodSettings.active() && dev.faraway.k7q4m9.client.LodSettings.get().colorByLod())) ci.cancel();
     }
 
     @Inject(method="executeSolid",at=@At("TAIL"))

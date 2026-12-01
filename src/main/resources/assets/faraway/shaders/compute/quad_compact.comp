@@ -1,0 +1,22 @@
+#version 330
+#extension GL_ARB_compute_shader : require
+#extension GL_ARB_shader_storage_buffer_object : require
+#extension GL_ARB_shading_language_420pack : require
+layout(local_size_x=256) in;
+layout(std430,binding=0) readonly buffer FixedCommands {uint F[];};
+layout(std430,binding=1) buffer Prefixes {uvec2 P[];};
+layout(std430,binding=2) writeonly buffer PackedCommands {uint D[];};
+layout(std430,binding=3) buffer DrawCounts {uint C[];};
+layout(std430,binding=4) readonly buffer SourceGroups {uvec4 G[];};
+uniform uint Count,InputCapacity,OutputCapacity,Mode;
+shared uvec2 scan[256];
+shared uvec2 carry;
+uvec2 valid(uint i){if(i>=Count)return uvec2(0);return uvec2(F[i*5u+1u]>0u?1u:0u,F[(InputCapacity+i)*5u+1u]>0u?1u:0u);}
+void prefix(uvec2 value){uint t=gl_LocalInvocationID.x;scan[t]=value;barrier();for(uint step=1u;step<256u;step<<=1u){uvec2 add=t>=step?scan[t-step]:uvec2(0);barrier();scan[t]+=add;barrier();}}
+void main(){uint t=gl_LocalInvocationID.x,i=gl_GlobalInvocationID.x,block=gl_WorkGroupID.x;
+ if(Mode==0u){uvec2 v=valid(i);prefix(v);if(i<Count)P[i]=scan[t]-v;if(t==255u)P[OutputCapacity+block]=scan[t];return;}
+ if(Mode==1u){if(t==0u)carry=uvec2(0);barrier();uint blocks=(Count+255u)/256u;for(uint base=0u;base<blocks;base+=256u){uint b=base+t;uvec2 v=b<blocks?P[OutputCapacity+b]:uvec2(0);prefix(v);if(b<blocks)P[OutputCapacity+b]=carry+scan[t]-v;barrier();if(t==0u)carry+=scan[255];barrier();}if(t==0u){C[0]=carry.x;C[1]=carry.y;C[2]=Count;C[3]=0u;}return;}
+ if(Mode==2u){if(i>=Count)return;uvec2 v=valid(i),at=P[OutputCapacity+block]+P[i];if(v.x!=0u)for(uint j=0u;j<5u;j++)D[at.x*5u+j]=j==3u?(G[i*2u].z+1u)*4u:F[i*5u+j];if(v.y!=0u)for(uint j=0u;j<5u;j++)D[(OutputCapacity+at.y)*5u+j]=j==3u?(G[i*2u].z+1u)*4u:F[(InputCapacity+i)*5u+j];return;}
+ // Diagnostic-only counting for the fixed path: one atomic per workgroup, no command output.
+ if(Mode==3u){prefix(valid(i));if(t==255u){atomicAdd(C[0],scan[t].x);atomicAdd(C[1],scan[t].y);}return;}
+}

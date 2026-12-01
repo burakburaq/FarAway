@@ -20,6 +20,9 @@ public final class Freecam {
     private static Frustum.Geometry frustumGeometry;
     private Freecam() {}
     public static boolean active() { return active; }
+    private static Vec3 livePosition;
+    private static float liveFov;
+    private static int liveWidth,liveHeight;
     public static boolean debugCamActive() { return active && debugCam; }
     public static boolean freecamActive() { return active && !debugCam; }
     public static void disable() { active=false; debugCam=false; motion=null; anchorView=null; anchorProjection=null; frustum=null; frustumGeometry=null; }
@@ -27,7 +30,7 @@ public final class Freecam {
     public static boolean toggleFreecam() { return toggleMode(false); }
     static void resetFrameClock() { lastFrame=System.nanoTime(); }
     private static boolean toggleMode(boolean debug) {
-        if(CompressionTest.camera()!=null)return active;
+        if(!LodSettings.active() || CompressionTest.camera()!=null)return active;
         if(active && debugCam==debug) { disable(); return false; }
         var mc=Minecraft.getInstance();
         if(mc.player==null || mc.level==null) return false;
@@ -35,37 +38,39 @@ public final class Freecam {
         debugCam=debug;
         anchorView=liveView==null?null:new Matrix4f(liveView);
         anchorProjection=liveProjection==null?null:new Matrix4f(liveProjection);
-        var camera=mc.gameRenderer.mainCamera(); position=camera.position(); anchor=position; playerAnchor=mc.player.position();
-        yaw=camera.yRot(); pitch=camera.xRot(); anchorFov=camera.getFov(); anchorHeight=mc.getWindow().getHeight(); anchorWidth=mc.getWindow().getWidth();
+        var camera=mc.gameRenderer.mainCamera(); position=livePosition==null?camera.position():livePosition; anchor=position; playerAnchor=mc.player.position();
+        yaw=camera.yRot(); pitch=camera.xRot(); anchorFov=liveFov>0?liveFov:camera.getFov(); anchorHeight=liveHeight>0?liveHeight:mc.getWindow().getHeight(); anchorWidth=liveWidth>0?liveWidth:mc.getWindow().getWidth();
         var f=camera.forwardVector(); var l=camera.leftVector(); var u=camera.upVector();
-        if(debug) { frustum=Frustum.create(anchor,new Vec3(f.x(),f.y(),f.z()),new Vec3(-l.x(),-l.y(),-l.z()),new Vec3(u.x(),u.y(),u.z()),anchorFov,(double)mc.getWindow().getWidth()/anchorHeight,mc.level.getSeaLevel(),-30_000_000,30_000_000);
+        if(anchorView!=null){f=new org.joml.Vector3f(-anchorView.m02(),-anchorView.m12(),-anchorView.m22());l=new org.joml.Vector3f(-anchorView.m00(),-anchorView.m10(),-anchorView.m20());u=new org.joml.Vector3f(anchorView.m01(),anchorView.m11(),anchorView.m21());}
+        if(debug) { frustum=Frustum.create(anchor,new Vec3(f.x(),f.y(),f.z()),new Vec3(-l.x(),-l.y(),-l.z()),new Vec3(u.x(),u.y(),u.z()),anchorFov,(double)anchorWidth/anchorHeight,mc.level.getSeaLevel(),-30_000_000,30_000_000);
         frustumGeometry=Frustum.geometry(frustum); }
         motion=new Motion(); motion.updateHeightDifference(position.y-mc.level.getSeaLevel()); lastFrame=System.nanoTime(); active=true; return true;
     }
     public static void captureView(net.minecraft.client.renderer.state.level.CameraRenderState state) {
         if(liveView==null) { liveView=new Matrix4f(); liveProjection=new Matrix4f(); }
         liveView.set(state.viewRotationMatrix); liveProjection.set(state.projectionMatrix);
+        livePosition=Minecraft.getInstance().gameRenderer.mainCamera().position();liveFov=(float)Math.toDegrees(2*Math.atan(1.0/Math.abs(liveProjection.m11())));liveWidth=Minecraft.getInstance().getWindow().getWidth();liveHeight=Minecraft.getInstance().getWindow().getHeight();
         if(debugCamActive() && anchorView==null) { anchorView=new Matrix4f(liveView); anchorProjection=new Matrix4f(liveProjection); }
     }
     public static Matrix4f viewOr(Matrix4f fallback) { return debugCamActive() && anchorView!=null?anchorView:fallback; }
     public static Matrix4f projectionOr(Matrix4f fallback) { return debugCamActive() && anchorProjection!=null?anchorProjection:fallback; }
     public static Vec3 anchorOr(Vec3 fallback) { return debugCamActive()?anchor:fallback; }
     public static BlockPos planPosition(BlockPos fallback) { return active?BlockPos.containing(debugCam?anchor:position):fallback; }
-    public static float planFov(float fallback) { return debugCamActive()?anchorFov:fallback; }
+    public static float planFov(float fallback) { return debugCamActive()?anchorFov:liveFov>0?liveFov:fallback; }
     public static int planWidth(int fallback) { return debugCamActive()?anchorWidth:fallback; }
     public static int planHeight(int fallback) { return debugCamActive()?anchorHeight:fallback; }
     public record SelectionView(Vec3 position,Matrix4f rotation,Matrix4f clip) {}
     public static SelectionView selectionView() {
         if(liveProjection==null)return null;
         var camera=Minecraft.getInstance().gameRenderer.mainCamera();
-        var rotation=debugCamActive()?new Matrix4f(viewOr(liveView)):new Matrix4f().rotation(camera.rotation()).invert();
-        return new SelectionView(anchorOr(camera.position()),rotation,new Matrix4f(projectionOr(liveProjection)).mul(rotation));
+        var rotation=debugCamActive()?new Matrix4f(viewOr(liveView)):new Matrix4f(liveView);
+        return new SelectionView(anchorOr(livePosition==null?camera.position():livePosition),rotation,new Matrix4f(projectionOr(liveProjection)).mul(rotation));
     }
     public static dev.faraway.k7q4m9.lod.planning.methods.ScreenSpaceLod lodProjection() {
         var mc=Minecraft.getInstance();var camera=mc.gameRenderer.mainCamera();
         if(mc.level==null || liveProjection==null)return null;
-        var pos=anchorOr(camera.position());
-        var view=debugCamActive()?viewOr(liveView):new Matrix4f().rotation(camera.rotation()).invert();
+        var pos=anchorOr(livePosition==null?camera.position():livePosition);
+        var view=debugCamActive()?viewOr(liveView):new Matrix4f(liveView);
         return new dev.faraway.k7q4m9.lod.planning.methods.ScreenSpaceLod(new Matrix4f(projectionOr(liveProjection)).mul(view),pos.x,pos.y,pos.z,
             mc.level.getSeaLevel(),debugCamActive()?anchorWidth:mc.getWindow().getWidth(),planHeight(mc.getWindow().getHeight()));
     }

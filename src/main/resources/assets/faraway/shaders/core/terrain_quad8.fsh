@@ -46,6 +46,9 @@ vec4 farawayVertexTint(){
     return uv.x+uv.y<=1.0?c[0]*(1.0-uv.x-uv.y)+c[2]*uv.x+c[1]*uv.y:c[2]*(1.0-uv.y)+c[1]*(1.0-uv.x)+c[3]*(uv.x+uv.y-1.0);
 }
 void main() {
+    // Integer chunk coordinates keep the hard world limit stable far from the origin.
+    ivec2 worldChunk = quadOriginChunks + ivec2(floor(tilePosition / 16.0));
+    if (any(lessThan(worldChunk, ivec2(-1875000))) || any(greaterThanEqual(worldChunk, ivec2(1875000)))) discard;
     vec4 surfaceTint=farawayVertexTint();
     vec3 dx = dFdx(surfacePosition), dy = dFdy(surfacePosition);
     vec2 cameraDelta = tilePosition + quadInfo.xy;

@@ -25,7 +25,7 @@ abstract class FogRendererMixin {
         farawayApplyDistanceFog(fog,camera);
     }
     private static void farawayApplyDistanceFog(FogData fog,Camera camera) {
-        if(LodSettings.get().disableDistanceFog()) {
+        if(LodSettings.active() && LodSettings.get().disableDistanceFog()) {
             fog.renderDistanceStart=10_000_000.0f;
             fog.renderDistanceEnd=20_000_000.0f;
             // Atmospheric fog is combined with distance fog in both vanilla and Sodium.
@@ -42,15 +42,15 @@ abstract class FogRendererMixin {
 @Mixin(GameRenderer.class)
 abstract class ColorByLodHandMixin {
     @Inject(method="renderItemInHand",at=@At("HEAD"),cancellable=true)
-    private void farawayHideHand(CallbackInfo ci) { if(LodSettings.get().colorByLod() || dev.faraway.k7q4m9.client.Freecam.active()) ci.cancel(); }
+    private void farawayHideHand(CallbackInfo ci) { if(LodSettings.active() && (LodSettings.get().colorByLod() || dev.faraway.k7q4m9.client.Freecam.active())) ci.cancel(); }
 }
 
 @Mixin(CloudRenderer.class)
 abstract class ColorByLodCloudMixin {
     @Inject(method="render(Lnet/minecraft/client/CloudStatus;Lcom/mojang/renderpearl/api/commands/RenderPass;)V",at=@At("HEAD"),cancellable=true)
-    private void farawayHideClouds(CallbackInfo ci) { if(LodSettings.get().colorByLod()) ci.cancel(); }
+    private void farawayHideClouds(CallbackInfo ci) { if(LodSettings.active() && LodSettings.get().colorByLod()) ci.cancel(); }
     @Inject(method="renderOit",at=@At("HEAD"),cancellable=true)
-    private void farawayHideOitClouds(CallbackInfo ci) { if(LodSettings.get().colorByLod()) ci.cancel(); }
+    private void farawayHideOitClouds(CallbackInfo ci) { if(LodSettings.active() && LodSettings.get().colorByLod()) ci.cancel(); }
 }
 
 /** Times actual backend draw submission for the entire world-render interval. */
@@ -60,4 +60,20 @@ abstract class DrawSubmissionTimingMixin {
     private void farawaySubmissionStart(CallbackInfo ci){AdvancedRenderTiming.beginSubmission();}
     @Inject(method={"draw","drawIndexed","multiDraw","multiDrawIndexed","drawIndirect","drawIndexedIndirect"},at=@At("RETURN"))
     private void farawaySubmissionEnd(CallbackInfo ci){AdvancedRenderTiming.endSubmission();}
+}
+
+/** Retains the frontend validation and backend draw-state setup for FarAway GPU-counted draws. */
+@Mixin(targets="com.mojang.renderpearl.backend.opengl.GlCommandEncoder",remap=false)
+abstract class IndirectCountDrawMixin {
+    @com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation(method="executeDrawIndirect",at=@At(value="INVOKE",target="Lorg/lwjgl/opengl/ARBMultiDrawIndirect;glMultiDrawElementsIndirect(IIJII)V"))
+    private void faraway$countedDraw(int mode,int type,long offset,int count,int stride,com.llamalad7.mixinextras.injector.wrapoperation.Operation<Void> original){
+        if(!dev.faraway.k7q4m9.render.CommandCompactor.drawElementsCount(mode,type,offset,count,stride))original.call(mode,type,offset,count,stride);
+    }
+}
+
+/** Also drains cleanup when FarAway is disabled or the client is on a menu screen. */
+@Mixin(com.mojang.blaze3d.systems.RenderSystem.class)
+abstract class GpuRetirementMixin {
+    @Inject(method="executePendingTasks",at=@At("TAIL"))
+    private static void faraway$flushRetirements(CallbackInfo ci){dev.faraway.k7q4m9.render.GpuRetirement.flush();}
 }

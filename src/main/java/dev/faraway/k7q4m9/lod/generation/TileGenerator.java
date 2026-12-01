@@ -26,6 +26,7 @@ public final class TileGenerator implements AutoCloseable {
     private final WorldDefinition world;
     private final ExistingTreeBlocks.Storage existingTrees;
     private final TreeRegions treeRegions;
+    private final WorldTerrainSampler.Shared shared;
     private final DecorationCache decorationCache=new DecorationCache();
     private final DetachedTerrainCache terrainCache=new DetachedTerrainCache();
     private final ThreadLocal<WorldTerrainSampler> workerSampler;
@@ -42,9 +43,11 @@ public final class TileGenerator implements AutoCloseable {
         volatile Map<BlockPos,BlockState> structures;
         java.util.List<TileKey> regions=java.util.List.of();int next;
         volatile java.util.concurrent.CompletableFuture<ExistingTreeBlocks> snapshot;
+        volatile java.util.concurrent.CompletableFuture<ExistingTreeBlocks> volume;
         final long[] phases=new long[8];long treeNanos;
-        public long heapBytes(){var mesh=result;var blocks=structures;var pending=snapshot;long n=256+(mesh==null?0:mesh.heapBytes())+(blocks==null?0:96L*blocks.size());if(pending!=null&&pending.isDone()&&!pending.isCompletedExceptionally()){var data=pending.getNow(null);if(data!=null)n+=data.heapBytes();}return n;}
-        public void clear(){result=null;structures=null;snapshot=null;regions=java.util.List.of();next=0;treeNanos=0;}
+        private static long bytes(java.util.concurrent.CompletableFuture<ExistingTreeBlocks> pending){if(pending!=null&&pending.isDone()&&!pending.isCompletedExceptionally()){var data=pending.getNow(null);if(data!=null)return data.heapBytes();}return 0;}
+        public long heapBytes(){var mesh=result;var blocks=structures;return 256+(mesh==null?0:mesh.heapBytes())+(blocks==null?0:96L*blocks.size())+bytes(snapshot)+bytes(volume);}
+        public void clear(){result=null;structures=null;snapshot=null;volume=null;regions=java.util.List.of();next=0;treeNanos=0;}
     }
 
     public TileGenerator(WorldDefinition world, WorldTerrainSampler.Shared surfaceCache) {
@@ -52,7 +55,8 @@ public final class TileGenerator implements AutoCloseable {
     }
     public TileGenerator(WorldDefinition world, WorldTerrainSampler.Shared surfaceCache,dev.faraway.k7q4m9.lod.cache.LodDiskCache disk,java.util.function.Supplier<String> identity) {
         this.world=world;
-        existingTrees=world.detachedDecorations() && !world.volumeTerrain()?new ExistingTreeBlocks.Storage(world):null;
+        shared=surfaceCache;
+        existingTrees=surfaceCache.sources()==null?null:surfaceCache.sources().blocks;
         treeRegions=new TreeRegions(world,disk,identity);
         workerSampler=ThreadLocal.withInitial(() -> new WorldTerrainSampler(world,surfaceCache));
         structureSampler=ThreadLocal.withInitial(() -> new DetachedDecorationSampler(world,surfaceCache.structureIndex(),terrainCache,workerSampler.get()));
@@ -62,6 +66,8 @@ public final class TileGenerator implements AutoCloseable {
     public void expire(long now) { decorationCache.expire(now);terrainCache.expire(now); }
     public String status() { return terrainCache.status()+" "+treeRegions.status(); }
     public boolean hasTreeChanges(){return existingTrees!=null&&existingTrees.hasChanges();}
+    public long sourceRevision(){return shared.sources()==null?0:shared.sources().revision();}
+    public boolean hasSource(TileKey key){return shared.sources()!=null&&shared.sources().possible(key);}
     public Set<Long> drainTreeChanges(){if(existingTrees==null)return Set.of();var changed=existingTrees.drainChanges();for(long chunk:changed)treeRegions.invalidate(chunk);return changed;}
     public static boolean supportsStructures(TileKey key) { return key.spacing()<=8; }
 
@@ -90,7 +96,8 @@ public final class TileGenerator implements AutoCloseable {
         VoxelTile volume=null;
         if(inspectVolume || forcedVoxel) {
             var range=voxelRange(request.key,maxY);
-            var snapshot=inspectVolume?LoadedVoxelSnapshot.capture(world,request.key,range.minY(),range.maxY(),request.cancelled):null;
+            ExistingTreeBlocks snapshot=null;
+            if(inspectVolume){if(request.trees.volume==null)request.trees.volume=sampler.volumeSource(request.key,request.cancelled);CachePause.waitFor(request.trees.volume);snapshot=WorldgenProfiler.await(request.trees.volume::join);}
             if(snapshot!=null || forcedVoxel || !request.heightmaps) {
                 volume=VoxelTile.generate(columns,range,snapshot==null?null:snapshot::state,request.cancelled);
                 type=TileRepresentationSelector.select(request.key,sampler.seaLevel(),maxY,request.threshold,
@@ -142,12 +149,14 @@ public final class TileGenerator implements AutoCloseable {
     public dev.faraway.k7q4m9.lod.cache.TileCacheData dimensionData(Request request,WorldTerrainSampler terrain,
                         dev.faraway.k7q4m9.lod.cache.TileCacheData cached) {
         if(cached!=null && cached.dimension()!=null)return cached;
-        var volume=WorldgenProfiler.measure(Phase.NOISE,() -> terrain.sampleDimension(request.key,request.cancelled));
-        var blocks=new HashMap<BlockPos,BlockState>();
-        if(request.generateStructures && supportsStructures(request.key))
-            decorations(request,terrain,false,null,blocks::putAll,true);
         boolean islands=world.terrainShape()==WorldDefinition.TerrainShape.END;
-        if(request.key.spacing()<=2 && (islands || request.generateTrees)) {
+        var end=islands?WorldgenProfiler.measure(Phase.NOISE,()->terrain.sampleEnd(request.key,request.cancelled)):null;
+        var volume=end==null?WorldgenProfiler.measure(Phase.NOISE,() -> terrain.sampleDimension(request.key,request.cancelled)):end.terrain();
+        var blocks=new HashMap<BlockPos,BlockState>();
+        boolean authoritative=end!=null && end.covers(request.key);
+        if(!authoritative && request.generateStructures && supportsStructures(request.key))
+            decorations(request,terrain,false,null,blocks::putAll,true);
+        if(!authoritative && request.key.spacing()<=(islands?4:2) && (islands || request.generateTrees)) {
             int minX=request.key.originX(),minZ=request.key.originZ(),maxX=minX+request.key.blocks()-1,maxZ=minZ+request.key.blocks()-1;
             var sampler=structureSampler.get();
             int size=DetachedDecorationSampler.TREE_REGION_BLOCKS,margin=DetachedDecorationSampler.TREE_WRITE_MARGIN;
@@ -156,8 +165,9 @@ public final class TileGenerator implements AutoCloseable {
                 for(int x=Math.floorDiv(minX-margin,size);x<=Math.floorDiv(maxX+margin,size);x++) {
                     if(request.cancelled.getAsBoolean())throw new CancellationException();
                     var region=new TileKey(x,z,1,size/TileKey.CELLS);
-                    var result=decorationCache.get(region,request.generateStructures,true,terrain.scratchTerrainMode(),limit,
-                        () -> sampler.generateTreeRegion(region,request.generateStructures,request.stopped)).result();
+                    var result=decorationCache.get(region,request.generateStructures,islands?request.generateTrees:true,terrain.scratchTerrainMode(),limit,
+                        () -> islands?sampler.generateEndRegion(region,request.generateStructures,request.generateTrees,request.stopped)
+                            :sampler.generateTreeRegion(region,request.generateStructures,request.stopped)).result();
                     for(var block:result.blocks().entrySet()) {
                         var pos=block.getKey();
                         if(pos.getX()<minX || pos.getX()>maxX || pos.getZ()<minZ || pos.getZ()>maxZ)continue;
@@ -166,6 +176,7 @@ public final class TileGenerator implements AutoCloseable {
                     }
                 }
         }
+        if(end!=null){end.replaceSources(blocks);if(!request.generateTrees)blocks.entrySet().removeIf(e->e.getValue().is(net.minecraft.world.level.block.Blocks.CHORUS_PLANT)||e.getValue().is(net.minecraft.world.level.block.Blocks.CHORUS_FLOWER));}
         return dev.faraway.k7q4m9.lod.cache.TileCacheData.dimension(volume,Map.copyOf(blocks));
     }
 
@@ -311,7 +322,7 @@ public final class TileGenerator implements AutoCloseable {
     }
     @Override public void close() {
         decorationCache.clear();
-        if(existingTrees!=null)existingTrees.clear();
+        shared.close();
         treeRegions.close();
         terrainCache.clear();
     }

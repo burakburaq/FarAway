@@ -14,14 +14,17 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 
 /** Opt-in timings. Scoped work is exclusive; latency and wait rows are separate. */
 public final class WorldgenProfiler {
+    public enum Counter { RAW_CHUNKS, DENSITY_REQUESTED_POINTS, DENSITY_BANDS, SURFACE_SAMPLES, BATCH_GROUPS, BATCH_SAMPLES, SCHEDULER_CANDIDATES, SCHEDULER_SELECTED, SOURCE_SURFACE_SAMPLES, VOXEL_SEGMENTS, END_PATCH_BUILDS, END_PATCH_HITS, END_COLUMNS, END_EMPTY_TERRAIN_TILES, SURFACE_PROFILE_READS, SURFACE_PROFILE_BUILDS, TREE_PREPARATIONS, NATIVE_SURFACE_CHUNKS, FULL_SURFACE_CHUNKS }
+    public static void count(Counter counter,long amount){var session=current;if(session!=null&&amount>0){session.counters[counter.ordinal()].add(amount);session.counterWindow[counter.ordinal()].add(amount);}}
+    private static java.util.concurrent.atomic.LongAdder[] counters(){var result=new java.util.concurrent.atomic.LongAdder[Counter.values().length];for(int i=0;i<result.length;i++)result[i]=new java.util.concurrent.atomic.LongAdder();return result;}
     public enum Phase {
         TOTAL, ACTIVE, GENERATION, REQUEST_QUEUE, WORKER_QUEUE, STAGE_WAIT, DISK_LOAD, LIGHT_WAIT, GPU_WAIT, CACHE_WAIT, POOL_WAIT, POOL_READY_QUEUE, UPLOAD_QUEUE,
         NOISE, SURFACE, SCRATCH_TERRAIN, LOADED_SURFACE, CARVERS, BIOMES, BIOME_COLOR, ORES, ORE_VEINS, TREES, TREE_CANDIDATES,
-        TREE_LIVE_READ, TREE_DISK_READ, TREE_REGION_READ, TREE_REGION_GENERATE, TREE_FILTER, TREE_MESH, TREE_MESH_HIT, VEGETATION, LAKES, STRUCTURE_STARTS, STRUCTURE_REFERENCES,
+        TREE_LIVE_READ, TREE_DISK_READ, SOURCE_LIVE_READ, SOURCE_DISK_READ, TREE_REGION_READ, TREE_REGION_GENERATE, TREE_FILTER, TREE_MESH, TREE_MESH_HIT, VEGETATION, LAKES, STRUCTURE_STARTS, STRUCTURE_REFERENCES,
         STRUCTURE_PLACEMENT, STRUCTURE_FILTER, STRUCTURE_MESH, HEIGHTMAPS, LIGHT_PREP, LIGHT_PROPAGATE, LIGHT_BATCH,
         SPAWN, FINALIZE, TERRAIN_MESH, DECORATION_MESH, OPTIMIZE, UPLOAD, CACHE_HIT, OTHER_FEATURES, OTHER;
 
-        boolean latency() { return ordinal()<=UPLOAD_QUEUE.ordinal() || this==TREE_LIVE_READ || this==TREE_DISK_READ; }
+        boolean latency() { return ordinal()<=UPLOAD_QUEUE.ordinal() || this==TREE_LIVE_READ || this==TREE_DISK_READ || this==SOURCE_LIVE_READ || this==SOURCE_DISK_READ; }
     }
     private static final int PHASES=Phase.values().length;
     private static final long WINDOW=10_000_000_000L, PARTIAL_TTL=30_000_000_000L;
@@ -258,6 +261,7 @@ public final class WorldgenProfiler {
     private record Slow(String where,long[] values,BitSet seen) {}
 
     private static final class Session {
+        final java.util.concurrent.atomic.LongAdder[] counters=WorldgenProfiler.counters(),counterWindow=WorldgenProfiler.counters();
         final long started=System.nanoTime();
         final WorldgenCacheProfile cacheProfile=new WorldgenCacheProfile(started);
         final Map<ChunkAccess,Work> running=new ConcurrentHashMap<>();
@@ -318,6 +322,7 @@ public final class WorldgenProfiler {
                 window.clear();
             }
             snapshot.forEach((group,stats) -> FarAwayClient.LOGGER.info("FarAway worldgen {} n={} {}",group,stats.count,stats.compact()));
+            var counts=new StringBuilder();for(var metric:Counter.values()){long n=counterWindow[metric.ordinal()].sumThenReset();if(n!=0)counts.append(metric).append('=').append(n).append(' ');}if(!counts.isEmpty())FarAwayClient.LOGGER.info("FarAway generation counters {}",counts);
         }
 
         synchronized String finish() {
@@ -338,6 +343,7 @@ public final class WorldgenProfiler {
                             .append(ms(slow.values()[phase.ordinal()])).append('\n');
                 }));
             cacheProfile.append(out);
+            out.append("\ngeneration_counter\tcount\n");for(var metric:Counter.values())out.append(metric).append('\t').append(counters[metric.ordinal()].sum()).append('\n');
             return out.toString();
         }
     }

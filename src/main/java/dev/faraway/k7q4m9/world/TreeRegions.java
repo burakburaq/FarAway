@@ -29,7 +29,31 @@ public final class TreeRegions implements AutoCloseable {
     private record MeshKey(TileKey region,long snapshot,boolean structures,LodSettings.ScratchTerrain scratch,
                            boolean opaque,boolean binary,int palette,int blend,Set<BlockPos> excluded) {}
     private static final class Mesh {
-        final Future<TileMesh> result=new Future<>();long bytes;
+        final Future<TileMesh> result=new Future<>();
+        CompletableFuture<Void> changed=CompletableFuture.completedFuture(null);
+        CompletableFuture<?> dependency;
+        Preparation preparation;
+        boolean busy;long bytes;
+    }
+    /** Incomplete shared work survives a tile yielding its worker to a cache dependency. */
+    private static final class Preparation {
+        final Map<BlockPos,BlockState> blocks=new HashMap<>();
+        final Map<Long,Integer> colors=new HashMap<>();
+        final List<TileKey> sources=new ArrayList<>();
+        int nextSource,nextColor;
+        long[] columns;
+        Preparation(TileKey region,ExistingTreeBlocks existing) {
+            if(!existing.covers(region.originX(),region.originZ(),region.originX()+63,region.originZ()+63)){
+                int margin=DetachedDecorationSampler.TREE_WRITE_MARGIN,size=DetachedDecorationSampler.TREE_REGION_BLOCKS;
+                for(int z=Math.floorDiv(region.originZ()-margin,size);z<=Math.floorDiv(region.originZ()+63+margin,size);z++)
+                    for(int x=Math.floorDiv(region.originX()-margin,size);x<=Math.floorDiv(region.originX()+63+margin,size);x++){
+                        var source=new TileKey(x,z,1,2);
+                        if(!existing.covers(Math.max(region.originX(),source.originX()-margin),Math.max(region.originZ(),source.originZ()-margin),
+                            Math.min(region.originX()+63,source.originX()+size+margin-1),Math.min(region.originZ()+63,source.originZ()+size+margin-1)))sources.add(source);
+                    }
+            }
+        }
+        long bytes(){return 256+96L*blocks.size()+48L*colors.size()+32L*sources.size()+(columns==null?0:8L*columns.length);}
     }
     private final WorldDefinition world;
     private final LodDiskCache disk;
@@ -83,51 +107,85 @@ public final class TreeRegions implements AutoCloseable {
         var excluded=new HashSet<BlockPos>();
         for(var pos:structureBlocks.keySet())if(inside(region,pos))excluded.add(pos);
         var key=new MeshKey(region,existing.fingerprint(),structures,scratch,opaque,binary,TextureMaterial.revision(),LodSettings.get().biomeBlendMaxLod(),Set.copyOf(excluded));
-        Mesh item;
-        synchronized(this){item=meshes.get(key);}
-        if(item!=null){meshHits.increment();try(var phase=WorldgenProfiler.scope(Phase.TREE_MESH_HIT)){return item.result.read(Kind.TREE_MESH,key);}}
-
-        var blocks=new HashMap<BlockPos,BlockState>();
-        if(!existing.covers(region.originX(),region.originZ(),region.originX()+63,region.originZ()+63)){
-            int margin=DetachedDecorationSampler.TREE_WRITE_MARGIN,size=DetachedDecorationSampler.TREE_REGION_BLOCKS;
-            for(int z=Math.floorDiv(region.originZ()-margin,size);z<=Math.floorDiv(region.originZ()+63+margin,size);z++)
-                for(int x=Math.floorDiv(region.originX()-margin,size);x<=Math.floorDiv(region.originX()+63+margin,size);x++){
-                    check(cancelled);var source=new TileKey(x,z,1,2);
-                    if(existing.covers(Math.max(region.originX(),source.originX()-margin),Math.max(region.originZ(),source.originZ()-margin),
-                        Math.min(region.originX()+63,source.originX()+size+margin-1),Math.min(region.originZ()+63,source.originZ()+size+margin-1)))continue;
-                    var data=raw(source,structures,scratch,()->sampler.generateTreeRegion(source,structures,stopped));
-                    try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
-                        for(var block:data.entrySet())if(inside(region,block.getKey())&&!existing.contains(block.getKey()))blocks.put(block.getKey(),block.getValue());
-                    }
+        for(;;){
+            check(cancelled);Mesh item;CompletableFuture<?> wait;
+            synchronized(this){
+                if(closed)throw new CancellationException();
+                item=meshes.get(key);
+                if(item==null){item=new Mesh();item.preparation=new Preparation(region,existing);meshes.put(key,item);WorldgenProfiler.count(WorldgenProfiler.Counter.TREE_PREPARATIONS,1);}
+                else meshHits.increment();
+                if(item.result.isDone())return item.result.read(Kind.TREE_MESH,key);
+                wait=item.busy?item.changed:item.dependency!=null&&!item.dependency.isDone()?item.dependency:null;
+                if(wait==null){item.busy=true;item.changed=new CompletableFuture<>();item.dependency=null;}
+            }
+            if(wait!=null){CachePause.waitFor(wait);var dependency=wait;WorldgenProfiler.await(dependency::join);continue;}
+            try(var flight=item.result.build(Kind.TREE_MESH)){
+                var progress=item.preparation;
+                prepare(progress,region,existing,sampler,terrain,structures,scratch,excluded,stopped);
+                TileMesh result;
+                try(var guard=CachePause.producing();var phase=WorldgenProfiler.scope(Phase.TREE_MESH)){
+                    result=new DecorationMeshBuilder().buildTrees(region,progress.blocks,
+                        (x,z)->progress.colors.getOrDefault(net.minecraft.world.level.ChunkPos.pack(x,z),0xffffff),opaque,stopped,binary,TileMesh.Format.PACKED_QUADS);
                 }
+                synchronized(this){
+                    if(meshes.get(key)==item){bytes-=item.bytes;item.bytes=result.heapBytes()+128+32L*key.excluded().size();bytes+=item.bytes;}
+                    item.preparation=null;meshBuilds.increment();
+                }
+                item.result.complete(result);return result;
+            }catch(CachePause.Pending pending){
+                synchronized(this){
+                    item.dependency=pending.result();
+                    if(meshes.get(key)==item){bytes-=item.bytes;item.bytes=item.preparation.bytes();bytes+=item.bytes;}
+                }
+                throw pending;
+            }catch(Throwable failure){
+                synchronized(this){if(meshes.remove(key,item))bytes-=item.bytes;}
+                item.result.completeExceptionally(failure);
+                return item.result.read(Kind.TREE_MESH,key);
+            }finally{
+                CompletableFuture<Void> wake;
+                synchronized(this){item.busy=false;wake=item.changed;trim();}
+                wake.complete(null);
+            }
         }
-        try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
-            existing.addTo(blocks,region.originX()-1,region.originZ()-1,region.originX()+64,region.originZ()+64,cancelled);blocks.keySet().removeAll(excluded);
+    }
+    private void prepare(Preparation progress,TileKey region,ExistingTreeBlocks existing,DetachedDecorationSampler sampler,
+                         WorldTerrainSampler terrain,boolean structures,LodSettings.ScratchTerrain scratch,Set<BlockPos> excluded,BooleanSupplier stopped){
+        while(progress.nextSource<progress.sources.size()){
+            check(stopped);var source=progress.sources.get(progress.nextSource);
+            var data=raw(source,structures,scratch,()->sampler.generateTreeRegion(source,structures,stopped));
+            try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
+                for(var block:data.entrySet())if(inside(region,block.getKey())&&!existing.contains(block.getKey()))progress.blocks.put(block.getKey(),block.getValue());
+            }
+            progress.nextSource++;
         }
-        // Resolve yielding surface dependencies before claiming the mesh producer.
-        var colors=new HashMap<Long,Integer>();
-        for(var block:blocks.entrySet())if(block.getValue().is(net.minecraft.tags.BlockTags.LEAVES)){
-            check(cancelled);var pos=block.getKey();long column=net.minecraft.world.level.ChunkPos.pack(pos.getX(),pos.getZ());
-            if(!colors.containsKey(column))colors.put(column,terrain.sample(pos.getX(),pos.getZ(),1).foliageColor());
+        if(progress.columns==null){
+            try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
+                existing.addTo(progress.blocks,region.originX()-1,region.originZ()-1,region.originX()+64,region.originZ()+64,stopped);
+                progress.blocks.keySet().removeAll(excluded);
+                var columns=new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+                for(var block:progress.blocks.entrySet())if(block.getValue().is(net.minecraft.tags.BlockTags.LEAVES)){
+                    var pos=block.getKey();columns.add(net.minecraft.world.level.ChunkPos.pack(pos.getX(),pos.getZ()));
+                }
+                progress.columns=columns.toLongArray();
+            }
         }
-        boolean owner=false;
-        synchronized(this){if(closed)throw new CancellationException();item=meshes.get(key);if(item==null){item=new Mesh();meshes.put(key,item);owner=true;}else meshHits.increment();}
-        if(owner)try(var guard=CachePause.producing();var flight=item.result.build(Kind.TREE_MESH);var phase=WorldgenProfiler.scope(Phase.TREE_MESH)){
-            var result=new DecorationMeshBuilder().buildTrees(region,blocks,(x,z)->colors.getOrDefault(net.minecraft.world.level.ChunkPos.pack(x,z),0xffffff),opaque,stopped,binary,TileMesh.Format.PACKED_QUADS);
-            synchronized(this){if(meshes.get(key)==item){item.bytes=result.heapBytes()+128+32L*key.excluded().size();bytes+=item.bytes;trim();}}
-            item.result.complete(result);meshBuilds.increment();synchronized(this){trim();}
-        }catch(Throwable failure){synchronized(this){if(meshes.remove(key,item))bytes-=item.bytes;}item.result.completeExceptionally(failure);}
-        return owner?item.result.join():item.result.read(Kind.TREE_MESH,key);
+        while(progress.nextColor<progress.columns.length){
+            check(stopped);long column=progress.columns[progress.nextColor];var pos=net.minecraft.world.level.ChunkPos.unpack(column);
+            progress.colors.put(column,terrain.sample(pos.x(),pos.z(),1).foliageColor());progress.nextColor++;
+        }
     }
     private static boolean inside(TileKey region,BlockPos pos){return pos.getX()>=region.originX()-1&&pos.getX()<=region.originX()+64&&pos.getZ()>=region.originZ()-1&&pos.getZ()<=region.originZ()+64;}
     private static void check(BooleanSupplier cancelled){if(cancelled.getAsBoolean())throw new CancellationException();}
     private void trim(){
         long limit=limit();var ri=raw.entrySet().iterator();while(bytes>limit&&ri.hasNext()){var item=ri.next().getValue();if(item.result.isDone()){bytes-=item.bytes;ri.remove();}}
-        var mi=meshes.entrySet().iterator();while(bytes>limit&&mi.hasNext()){var item=mi.next().getValue();if(item.result.isDone()){bytes-=item.bytes;mi.remove();}}
+        var mi=meshes.entrySet().iterator();while(bytes>limit&&mi.hasNext()){var item=mi.next().getValue();if(!item.busy&&item.result.isDone()){bytes-=item.bytes;mi.remove();}}
+        // Under pressure unfinished preparations can be discarded; callers await their dependency/change signal, never this unfinished result.
+        mi=meshes.entrySet().iterator();while(bytes>limit&&mi.hasNext()){var item=mi.next().getValue();if(!item.busy&&!item.result.isDone()){bytes-=item.bytes;mi.remove();}}
     }
     public synchronized void invalidate(long chunk){
         var pos=net.minecraft.world.level.ChunkPos.unpack(chunk);var it=meshes.entrySet().iterator();
         while(it.hasNext()){var entry=it.next();var region=entry.getKey().region();if(region.originX()<=pos.getMaxBlockX()&&region.originX()+64>pos.getMinBlockX()&&region.originZ()<=pos.getMaxBlockZ()&&region.originZ()+64>pos.getMinBlockZ()){bytes-=entry.getValue().bytes;it.remove();}}
     }
-    public synchronized void close(){closed=true;for(var item:raw.values())item.result.completeExceptionally(new CancellationException());for(var item:meshes.values())item.result.completeExceptionally(new CancellationException());raw.clear();meshes.clear();bytes=0;}
+    public synchronized void close(){closed=true;for(var item:raw.values())item.result.completeExceptionally(new CancellationException());for(var item:meshes.values()){item.result.completeExceptionally(new CancellationException());item.changed.completeExceptionally(new CancellationException());}raw.clear();meshes.clear();bytes=0;}
 }

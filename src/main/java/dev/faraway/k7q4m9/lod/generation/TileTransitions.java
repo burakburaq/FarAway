@@ -22,7 +22,7 @@ public final class TileTransitions {
         }
     }
     private static final class Node {
-        final int x,z,size;Node[] children;boolean needed,exact;TileKey ready,fallback,selected;boolean split;
+        final int x,z,size;Node[] children;boolean needed,exact;TileKey ready,background,fallback,bridge,selected;boolean split;
         Node(int x,int z,int size){this.x=x;this.z=z;this.size=size;}
         Node child(int i){if(children==null)children=new Node[4];if(children[i]==null)children[i]=new Node(x*2+(i&1),z*2+(i>>1),size/2);return children[i];}
     }
@@ -44,6 +44,33 @@ public final class TileTransitions {
         for(var entry:result.entrySet())drawables.add(new Drawable(entry.getKey(),merge(entry.getValue())));
         return List.copyOf(drawables);
     }
+    public static List<Drawable> resolveDual(Set<TileKey> previous,Set<TileKey> view,Set<TileKey> background,Set<TileKey> resident,Set<TileKey> deferred){
+        return resolveDual(previous,view,background,resident,deferred,Set.of());
+    }
+    public static List<Drawable> resolveDual(Set<TileKey> previous,Set<TileKey> view,Set<TileKey> background,Set<TileKey> resident,Set<TileKey> deferred,Set<TileKey> bridges){
+        var roots=new LinkedHashMap<Long,Node>();
+        for(var key:background){var n=insert(roots,key,true);n.exact=true;if(resident.contains(key))n.background=key;}
+        for(var key:view){var n=insert(roots,key,true);n.exact=true;if(resident.contains(key))n.ready=key;}
+        for(var key:deferred)insert(roots,key,true).exact=true;
+        for(var key:previous)if(resident.contains(key)){var n=insert(roots,key,false);if(n.fallback==null||key.spacing()<n.fallback.spacing())n.fallback=key;}
+        for(var key:bridges)if(resident.contains(key)){var n=insert(roots,key,true);n.bridge=key;n.exact=true;}
+        var result=new LinkedHashMap<TileKey,List<Clip>>();
+        for(var n:roots.values()){selectDual(n,null,false);emit(n,result);}
+        var output=new ArrayList<Drawable>();for(var e:result.entrySet())output.add(new Drawable(e.getKey(),merge(e.getValue())));return List.copyOf(output);
+    }
+    private static void selectDual(Node n,TileKey inherited,boolean whole){
+        if(!whole&&!n.needed)return;
+        if(n.ready!=null){n.selected=n.ready;return;}
+        boolean needed=whole||n.exact;
+        var fallback=finer(n.fallback,inherited);
+        var source=n.bridge!=null?finer(n.bridge,fallback):n.background!=null?n.background:fallback;
+        if(n.children==null){if(needed)n.selected=source;return;}
+        for(int i=0;i<4;i++)if(n.children[i]!=null||needed)selectDual(n.child(i),source,needed);
+        TileKey first=n.children[0]==null?null:n.children[0].selected;boolean uniform=true;
+        for(var child:n.children)if(child!=null&&(child.split||!Objects.equals(first,child.selected))){uniform=false;break;}else if(child==null&&first!=null){uniform=false;break;}
+        if(uniform)n.selected=first;else n.split=true;
+    }
+    private static TileKey finer(TileKey a,TileKey b){return a==null?b:b==null||a.spacing()<=b.spacing()?a:b;}
     private static void select(Node n,TileKey inherited,boolean whole){
         if(!whole&&!n.needed)return;
         if(n.ready!=null){n.selected=n.ready;return;}

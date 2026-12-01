@@ -203,5 +203,6 @@ public final class VanillaCoverage {
     public interface ChunkBorderRevision {
         long faraway$borderRevision();
         default long faraway$treeRevision(){return Long.MIN_VALUE;}
+        default long faraway$stateRevision(){return Long.MIN_VALUE;}
     }
 }

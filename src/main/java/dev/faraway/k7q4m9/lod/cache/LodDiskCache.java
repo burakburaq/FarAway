@@ -138,7 +138,7 @@ public final class LodDiskCache implements AutoCloseable {
     private final Thread thread;
     private final CompletableFuture<Void> predecessor;
     private final CompletableFuture<Void> stopped=new CompletableFuture<>();
-    private volatile boolean closing;
+    private volatile boolean closing,abandonPending;
     private volatile CompletableFuture<Void> clearing,metricsReset;
     private CompletableFuture<Void> clearPrerequisite;
     private volatile Stats stats=new Stats(0,0,0,0,4096,0,0,0,new long[19],0,0,0,0,0,0,0,0,0,0);
@@ -172,11 +172,12 @@ public final class LodDiskCache implements AutoCloseable {
     public long epoch() { return epoch.get(); }
     public Stats stats() { return stats; }
 
-    public synchronized boolean read(Key key,long token,BooleanSupplier current,Consumer<Hit> result) {
+    public synchronized boolean read(Key key,long token,BooleanSupplier current,Consumer<Hit> result){return read(key,token,current,()->0,result);}
+    public synchronized boolean read(Key key,long token,BooleanSupplier current,java.util.function.IntSupplier priority,Consumer<Hit> result) {
         return !closing && readers.enqueue(key,token,current,hit -> {
             if(hit==null && !closing && valid(token) && current.getAsBoolean())misses.incrementAndGet();
             result.accept(hit);
-        },true);
+        },true,priority);
     }
 
     public synchronized CompletableFuture<TileCacheData> readForBenchmark(Key key,BooleanSupplier current) {
@@ -317,6 +318,7 @@ public final class LodDiskCache implements AutoCloseable {
                         synchronized(this) { metricsReset=null; }
                         reset.complete(null);
                     }
+                    if(abandonPending)break;
                     if(nextTrafficSample==0 || now-nextTrafficSample>=0)sampleTraffic(now);
                     boolean changed=!cfg.equals(previousSettings);
                     if(changed) {
@@ -356,7 +358,7 @@ public final class LodDiskCache implements AutoCloseable {
             while((job=jobs.poll())!=null)job.discard();
             ReadAccess access;
             while((access=accesses.poll())!=null)if(access.migration!=null)release(access.migration);
-            try { flushAccessTimes(settings.get()); }
+            try { if(!abandonPending)flushAccessTimes(settings.get()); }
             catch(SQLException | IOException error) { warn("Disk access timestamps could not be flushed",error); }
             for(var db:databases.values()) {
                 try { checkpoint(db); }
@@ -398,6 +400,9 @@ public final class LodDiskCache implements AutoCloseable {
         }
         return readSources;
     }
+
+    /** Stop admitting work and discard queued writes; any active transaction finishes on its owner thread. */
+    public synchronized void suspend() {abandonPending=true;epoch.incrementAndGet();closing=true;wake();}
 
     @Override public synchronized void close() { closing=true;wake(); }
 

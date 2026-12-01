@@ -32,6 +32,9 @@ public final class DiskCacheCheck {
         try {
             checkBlockPalette(save.resolve("palette-check.dat"));
             checkLegacySurfacePayload();
+            var header=java.nio.ByteBuffer.allocate(4096).order(java.nio.ByteOrder.BIG_ENDIAN);header.putInt(0,2<<8|1);header.putInt(1023*4,5<<8|2);header.putInt(31*4,1<<8|1);
+            var region=save.resolve("r.-1.-1.mca");Files.write(region,header.array());var present=dev.faraway.k7q4m9.world.SourceChunks.readHeader(region);
+            require(present.cardinality()==2&&present.get(0)&&present.get(1023)&&!present.get(31),"MCA location indexing must reject header sectors and preserve region corner entries");
             checkTreeRegions(Files.createDirectory(save.resolve("trees")));
             checkMigrationAndClear(save);
             checkQuotaShrink(save);
@@ -137,6 +140,18 @@ public final class DiskCacheCheck {
         var offsets=new int[columns+1];
         Arrays.fill(offsets,stride+2,offsets.length,1);
         var end=new dev.faraway.k7q4m9.lod.tiles.DimensionTile.End(offsets,new short[]{(short)(64<<8|40)});
+        var empty=TileCacheData.dimension(new dev.faraway.k7q4m9.lod.tiles.DimensionTile.End(new int[columns+1],new short[0]),java.util.Map.of());
+        var emptyBytes=empty.encode();
+        require(emptyBytes.length<32,"An empty End tile must use a constant-sized payload");
+        require(TileCacheData.decode(tile,emptyBytes).dimension() instanceof dev.faraway.k7q4m9.lod.tiles.DimensionTile.End decodedEmpty
+            && decodedEmpty.intervals().length==0 && decodedEmpty.offsets().length==columns+1,"Empty End tiles must retain their grid on decode");
+        var stackedOffsets=new int[columns+1];Arrays.fill(stackedOffsets,stride+2,stackedOffsets.length,2);
+        var stacked=new dev.faraway.k7q4m9.lod.tiles.DimensionTile.End(stackedOffsets,new short[]{(short)(13<<8|10),(short)(22<<8|20)});
+        var endBuilder=new dev.faraway.k7q4m9.lod.mesh.DimensionMeshBuilder();
+        for(boolean binary:new boolean[]{false,true})for(var format:dev.faraway.k7q4m9.lod.mesh.TileMesh.Format.values()){
+            var stackedMesh=endBuilder.build(tile,stacked,()->false,binary,format);
+            require(stackedMesh.triangleCount()==24 && stackedMesh.minY()==10 && stackedMesh.maxY()==22,"End meshes must preserve both islands, lower faces and vertical bounds");
+        }
         var solid=new long[columns*2];
         var lava=new long[solid.length];
         solid[(stride+1)*2]=1;

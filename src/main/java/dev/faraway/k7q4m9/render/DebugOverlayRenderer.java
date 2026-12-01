@@ -19,6 +19,7 @@ import dev.faraway.k7q4m9.lod.ByteBudget;
 import dev.faraway.k7q4m9.lod.mesh.TileMesh.MeshPerimeter;
 import dev.faraway.k7q4m9.lod.planning.DirectLodPlanner.Plan;
 import dev.faraway.k7q4m9.lod.tiles.TileKey;
+import dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable;
 import dev.faraway.k7q4m9.render.PreviewRenderer.LodColors;
 import dev.faraway.k7q4m9.render.TileVisibility.TileFootprintEdges;
 import java.nio.ByteBuffer;
@@ -104,7 +105,7 @@ final class DebugOverlayRenderer {
     private final ByteBudget gpuMemory;
     private volatile PlannedOutlines plannedOutlines=PlannedOutlines.EMPTY;
     private Plan acceptedPlan;
-    private Set<TileKey> displayedTiles=Set.of();
+    private List<Drawable> displayedRegions=List.of();
     private boolean showPlannedLods;
     private int outlineMode=-1,minLod=-1,maxLod=-1;
 
@@ -112,22 +113,22 @@ final class DebugOverlayRenderer {
         this.gpuMemory=gpuMemory;
     }
 
-    void updatePlan(Plan plan,Set<TileKey> displayed,LodSettings.Values settings,int x,int z,int seaLevel) {
+    void updatePlan(Plan plan,List<Drawable> displayed,LodSettings.Values settings,int x,int z,int seaLevel) {
         if(plan==null) {
             clearPlan();
             return;
         }
         boolean show=settings.showPlannedLods();
         int mode=settings.previewMode(),min=settings.minLodVisible(),max=settings.maxLodVisible();
-        if(plan==acceptedPlan && (!show || displayed.equals(displayedTiles)) && show==showPlannedLods
-            && mode==outlineMode && min==minLod && max==maxLod) return;
+        if(plan==acceptedPlan && (!show || displayed==displayedRegions) && show==showPlannedLods
+            && mode==outlineMode && min==minLod && max==maxLod && seaLevel==plannedOutlines.seaLevel()) return;
         var planned=TileOutlines.squares(plan.leaves());
         var squares=!show?List.<TileOutlines.Square>of():displayed.isEmpty()?planned:TileOutlines.pendingOnly(planned,displayed);
         var edges=plan==acceptedPlan && mode==outlineMode && min==minLod && max==maxLod
             ?plannedOutlines.edges():mode>=2?TileOutlines.build(planned,min,max):List.<TileOutlines.Edge>of();
         plannedOutlines=new PlannedOutlines(squares,edges,x,z,seaLevel);
         acceptedPlan=plan;
-        displayedTiles=displayed;
+        displayedRegions=displayed;
         showPlannedLods=show;
         outlineMode=mode;
         minLod=min;
@@ -136,7 +137,7 @@ final class DebugOverlayRenderer {
 
     void clearPlan() {
         acceptedPlan=null;
-        displayedTiles=Set.of();
+        displayedRegions=List.of();
         plannedOutlines=PlannedOutlines.EMPTY;
     }
 
@@ -354,7 +355,7 @@ final class DebugOverlayRenderer {
                 var anchor=new Matrix4f().setColumn(0,new Vector4f(previewChunkX,previewChunkZ,0,0));
                 pass.setUniform("DynamicTransforms",profiledTransform(transform,new Vector4f(1),new Vector3f(),anchor));
                 pass.setUniform("FarAwayLodColors",previewPalette);
-                pass.setVertexBuffer(0,previewTiles.slice());pass.draw(4,previewTileCount,0,0);
+                pass.setVertexBuffer(0,previewTiles.slice());pass.draw(8,previewTileCount,0,0);
             }
             if(plannedEdges) {
                 pass.setPipeline(RenderSystem.getCompiledPipeline(FRUSTUM_EDGES_OVERLAY));RenderSystem.bindDefaultUniforms(pass);

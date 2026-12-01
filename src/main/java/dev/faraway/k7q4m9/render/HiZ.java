@@ -125,7 +125,7 @@ public final class HiZ implements AutoCloseable {
         long bytes=0;for(int m=0;m<lv;m++)bytes+=4L*Math.max(1,pw>>m)*Math.max(1,ph>>m);
         var lease=budget.tryReserve(bytes);if(lease==null)throw new GeometryArena.BudgetUnavailable();
         int replacement=glGenTextures();try{glBindTexture(GL_TEXTURE_2D,replacement);glTexStorage2D(GL_TEXTURE_2D,lv,GL_R32F,pw,ph);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAX_LEVEL,lv-1);}catch(RuntimeException e){glDeleteTextures(replacement);lease.close();throw e;}
-        int old=pyramid;var oldLease=textureMemory;if(old!=0)glDeleteTextures(old);if(oldLease!=null)RenderSystem.queueFencedTask(oldLease::close);pyramid=replacement;textureMemory=lease;width=w;height=h;paddedWidth=pw;paddedHeight=ph;levels=lv;
+        int old=pyramid;var oldLease=textureMemory;if(old!=0)glDeleteTextures(old);if(oldLease!=null)GpuRetirement.defer(oldLease::close);pyramid=replacement;textureMemory=lease;width=w;height=h;paddedWidth=pw;paddedHeight=ph;levels=lv;
     }
     int program(String name){
         int shader=glCreateShader(GL_COMPUTE_SHADER),p=glCreateProgram();
@@ -142,7 +142,7 @@ public final class HiZ implements AutoCloseable {
         end();profile.close();counters.close();
         if(commandData!=null){MemoryUtil.memFree(commandData);MemoryUtil.memFree(idData);commandData=idData=null;}
         var retired=new ArrayList<>(frames);frames.clear();var lease=textureMemory;textureMemory=null;
-        if(!retired.isEmpty()||lease!=null)RenderSystem.queueFencedTask(()->{for(var f:retired)f.close();if(lease!=null)lease.close();});
+        if(!retired.isEmpty()||lease!=null)GpuRetirement.defer(()->{for(var f:retired)f.close();if(lease!=null)lease.close();});
         if(pyramid!=0)glDeleteTextures(pyramid);pyramid=0;
         for(int p:new int[]{reduce,test,commands})if(p!=0)glDeleteProgram(p);reduce=test=commands=0;
         if(sampler!=0)glDeleteSamplers(sampler);sampler=0;uniforms.clear();unavailable=false;
@@ -153,6 +153,13 @@ public final class HiZ implements AutoCloseable {
         final int texture,sampler;final int[] ssbo=new int[5],images=new int[2],mips=new int[2],access=new int[2],format=new int[2],layered=new int[2],layer=new int[2];final long[] start=new long[5],size=new long[5];
         State(){glActiveTexture(GL_TEXTURE0);texture=glGetInteger(GL_TEXTURE_BINDING_2D);sampler=glGetIntegeri(GL_SAMPLER_BINDING,0);for(int i=0;i<5;i++){ssbo[i]=glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING,i);start[i]=glGetInteger64i(GL_SHADER_STORAGE_BUFFER_START,i);size[i]=glGetInteger64i(GL_SHADER_STORAGE_BUFFER_SIZE,i);}for(int i=0;i<2;i++){images[i]=glGetIntegeri(GL_IMAGE_BINDING_NAME,i);mips[i]=glGetIntegeri(GL_IMAGE_BINDING_LEVEL,i);access[i]=glGetIntegeri(GL_IMAGE_BINDING_ACCESS,i);format[i]=glGetIntegeri(GL_IMAGE_BINDING_FORMAT,i);layered[i]=glGetIntegeri(GL_IMAGE_BINDING_LAYERED,i);layer[i]=glGetIntegeri(GL_IMAGE_BINDING_LAYER,i);}}
         public void close(){for(int i=0;i<5;i++){if(ssbo[i]!=0&&size[i]>0)glBindBufferRange(GL_SHADER_STORAGE_BUFFER,i,ssbo[i],start[i],size[i]);else glBindBufferBase(GL_SHADER_STORAGE_BUFFER,i,ssbo[i]);}glBindBuffer(GL_SHADER_STORAGE_BUFFER,generic);for(int i=0;i<2;i++)glBindImageTexture(i,images[i],mips[i],layered[i]!=0,layer[i],access[i],format[i]);glBindBuffer(GL_COPY_READ_BUFFER,read);glBindBuffer(GL_COPY_WRITE_BUFFER,copy);glActiveTexture(GL_TEXTURE0);glBindTexture(GL_TEXTURE_2D,texture);glBindSampler(0,sampler);glActiveTexture(active);glUseProgram(program);}
+    }
+
+    static final class BufferState implements AutoCloseable {
+        final int program=glGetInteger(GL_CURRENT_PROGRAM),read=glGetInteger(GL_COPY_READ_BUFFER_BINDING),copy=glGetInteger(GL_COPY_WRITE_BUFFER_BINDING),generic=glGetInteger(GL_SHADER_STORAGE_BUFFER_BINDING);
+        final int[] buffers=new int[5];final long[] starts=new long[5],sizes=new long[5];
+        BufferState(){for(int i=0;i<5;i++){buffers[i]=glGetIntegeri(GL_SHADER_STORAGE_BUFFER_BINDING,i);starts[i]=glGetInteger64i(GL_SHADER_STORAGE_BUFFER_START,i);sizes[i]=glGetInteger64i(GL_SHADER_STORAGE_BUFFER_SIZE,i);}}
+        public void close(){for(int i=0;i<5;i++)if(buffers[i]!=0&&sizes[i]>0)glBindBufferRange(GL_SHADER_STORAGE_BUFFER,i,buffers[i],starts[i],sizes[i]);else glBindBufferBase(GL_SHADER_STORAGE_BUFFER,i,buffers[i]);glBindBuffer(GL_SHADER_STORAGE_BUFFER,generic);glBindBuffer(GL_COPY_READ_BUFFER,read);glBindBuffer(GL_COPY_WRITE_BUFFER,copy);glUseProgram(program);}
     }
 
     /** Configurable asynchronous HUD sampling. Only completed, dedicated 64-byte result buffers are read. */
@@ -197,7 +204,7 @@ public final class HiZ implements AutoCloseable {
         boolean collecting(){return collecting!=null&&!suppressed;}
         void begin(HiZ owner,long[] samples,ByteBudget budget){
             collecting=null;packedWeights.clear();if(!dev.faraway.k7q4m9.diagnostics.Diagnostics.enabled())return;if(disabled||System.nanoTime()<nextSample)return;
-            try(var state=new HiZ.State()){
+            try(var state=new HiZ.BufferState()){
                 poll();nextSample=System.nanoTime()+periodNanos;if(samples==null)return;
                 if(program==0)program=owner.program("hiz_counters");
                 count=samples.length;this.samples=samples;
@@ -216,7 +223,7 @@ public final class HiZ implements AutoCloseable {
         void finish(GpuBuffer visibility,long active,long frustum,long calls){
             var job=collecting;collecting=null;if(job==null)return;job.diagnosticsEpoch=dev.faraway.k7q4m9.diagnostics.Diagnostics.epoch();job.sequence=++sequence;job.activeTriangles=active;job.frustumTriangles=frustum;job.drawCalls=calls;
             var data=MemoryUtil.memAlloc(count*24).order(ByteOrder.nativeOrder());
-            try(var state=new HiZ.State()){
+            try(var state=new HiZ.BufferState()){
                 for(int i=0;i<count;i++)data.putLong(fixed[i]).putLong(tested[i]).putLong(samples[i]);data.flip();
                 glBindBuffer(GL_COPY_WRITE_BUFFER,((GlBuffer)job.input).handle());glBufferSubData(GL_COPY_WRITE_BUFFER,0,data);
                 if(!packedWeights.isEmpty()) {
@@ -249,7 +256,7 @@ public final class HiZ implements AutoCloseable {
         }
         private void disable(RuntimeException e){close();disabled=true;dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("Hi-Z HUD counters unavailable; culling remains enabled",e);}
         public void close(){if(packedProgram!=0){glDeleteProgram(packedProgram);packedProgram=0;}packedWeights.clear();collecting=null;samples=null;snapshot=null;nextSample=0;disabled=suppressed=false;sequence=lastRead=0;
-            var retired=new ArrayList<>(jobs);jobs.clear();if(!retired.isEmpty())RenderSystem.queueFencedTask(()->retired.forEach(Job::close));
+            var retired=new ArrayList<>(jobs);jobs.clear();if(!retired.isEmpty())GpuRetirement.defer(()->retired.forEach(Job::close));
             if(program!=0)glDeleteProgram(program);program=0;
         }
     }

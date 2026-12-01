@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.LongAdder;
 public final class WorldgenCacheProfile {
     public enum Kind {
         DENSE_SURFACE, LAVA_LAKES, VEGETATION_BIOMES, DETACHED_TERRAIN,
-        TREE_REGION, TREE_MESH, STRUCTURE_PATCH, STRUCTURE_CANDIDATE, STRUCTURE_INDEX, SELECTED_SURFACE
+        TREE_REGION, TREE_MESH, STRUCTURE_PATCH, STRUCTURE_CANDIDATE, STRUCTURE_INDEX, SELECTED_SURFACE, END_TERRAIN, SURFACE_PROFILE, BIOME_TINT
     }
 
     record Job(long id,String group,String location) {
@@ -57,10 +57,13 @@ public final class WorldgenCacheProfile {
             this.kind=kind;
         }
 
-        public V read(Object key) throws InterruptedException,ExecutionException {
+        public V read(Object key) throws InterruptedException,ExecutionException {return read(key,true);}
+        /** Worker-owned samplers must execute only the callable captured by their own cache insertion. */
+        public V await(Object key) throws InterruptedException,ExecutionException {return read(key,false);}
+        private V read(Object key,boolean produce) throws InterruptedException,ExecutionException {
             Work work=WorldgenProfiler.activeWork();
             boolean ready=work!=null && isDone();
-            run();
+            if(produce)run();
             if(!isDone() && CachePause.allowed()) CachePause.waitFor(completionSignal());
             if(work==null) return get();
             var flight=entry.flight;

@@ -1,6 +1,7 @@
 package dev.faraway.k7q4m9.render;
 
 import dev.faraway.k7q4m9.lod.tiles.TileKey;
+import dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -36,24 +37,32 @@ public final class TileOutlines {
         return x | (z<<23) | ((long)sot<<46) | ((long)square.lod()<<51);
     }
 
-    /** Hide regions fully displayed at their target LOD, independent of tile sizes. */
-    public static List<Square> pendingOnly(List<Square> squares, Set<TileKey> displayed) {
+    /** Applied regions are non-overlapping. Only same-LOD clipped coverage hides a goal. */
+    public static List<Square> pendingOnly(List<Square> squares, List<Drawable> displayed) {
         var coveredArea = new HashMap<TileKey, Long>();
-        for (var tile : displayed) {
-            long area = (long) tile.blocks() * tile.blocks();
-            for (var region = tile; region != null; region = parent(region)) {
-                coveredArea.merge(region, area, Long::sum);
-            }
+        var sources = new HashMap<TileKey, Drawable>();
+        for (var draw : displayed) {
+            var tile=draw.key();sources.put(tile,draw);
+            long area=0;
+            for(var clip:draw.clips())area+=(long)(clip.maxX()-clip.minX())*(clip.maxZ()-clip.minZ());
+            for(var region=tile;region!=null;region=parent(region))coveredArea.merge(region,area,Long::sum);
         }
         var pending = new ArrayList<Square>();
         for (var square : squares) {
-            var tile = square.region();
-            var target = new TileKey(tile.x(), tile.z(), 1 << square.lod(), tile.sizeSpacing());
-            boolean covered = coveredArea.getOrDefault(target, 0L) >= (long) target.blocks() * target.blocks();
-            for (var region = target; !covered && region != null; region = parent(region)) {
-                covered = displayed.contains(region);
+            var tile=square.region();
+            var target=new TileKey(tile.x(),tile.z(),1<<square.lod(),tile.sizeSpacing());
+            long needed=(long)target.blocks()*target.blocks(),area=coveredArea.getOrDefault(target,0L);
+            // Descendants are summed above; enclosing sources contribute only their actual intersection.
+            for(var region=parent(target);area<needed&&region!=null;region=parent(region)) {
+                var draw=sources.get(region);if(draw==null)continue;
+                long x=(long)target.originX()-region.originX(),z=(long)target.originZ()-region.originZ();
+                for(var clip:draw.clips()) {
+                    long width=Math.max(0,Math.min(x+target.blocks(),clip.maxX())-Math.max(x,clip.minX()));
+                    long depth=Math.max(0,Math.min(z+target.blocks(),clip.maxZ())-Math.max(z,clip.minZ()));
+                    area+=width*depth;
+                }
             }
-            if (!covered) pending.add(square);
+            if(area<needed)pending.add(square);
         }
         return List.copyOf(pending);
     }

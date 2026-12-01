@@ -16,7 +16,9 @@ import java.util.concurrent.TimeUnit;
 public final class TileCoordinator implements AutoCloseable {
     public record Request(Set<TileKey> roots, double x, double y, double z, int minY, int maxY,
                           int height, double fov, double pixels, int budget, double radius,
-                          LodScatter.Config scatter, ScreenSpaceLod projection, int lower, int upper) {
+                          LodScatter.Config scatter, ScreenSpaceLod projection, int lower, int upper,double baseFov,int backgroundLower,int backgroundUpper,boolean screenSpace,LodSettings.GenerationPriority order) {
+        public Request(Set<TileKey> roots,double x,double y,double z,int minY,int maxY,int height,double fov,double pixels,int budget,double radius,LodScatter.Config scatter,ScreenSpaceLod projection,int lower,int upper,double baseFov,int backgroundLower,int backgroundUpper,boolean screenSpace){this(roots,x,y,z,minY,maxY,height,fov,pixels,budget,radius,scatter,projection,lower,upper,baseFov,backgroundLower,backgroundUpper,screenSpace,LodSettings.GenerationPriority.VIEW_FIRST);}
+        public Request(Set<TileKey> roots,double x,double y,double z,int minY,int maxY,int height,double fov,double pixels,int budget,double radius,LodScatter.Config scatter,ScreenSpaceLod projection,int lower,int upper){this(roots,x,y,z,minY,maxY,height,fov,pixels,budget,radius,scatter,projection,lower,upper,fov,14,14,true);}
         public Request { roots = Set.copyOf(roots); }
 
         private boolean compatible(Request other) {
@@ -24,7 +26,7 @@ public final class TileCoordinator implements AutoCloseable {
                 && minY == other.minY && maxY == other.maxY && height == other.height
                 && fov == other.fov && pixels == other.pixels && budget == other.budget
                 && radius == other.radius && scatter.equals(other.scatter)
-                && lower == other.lower && upper == other.upper
+                && lower == other.lower && upper == other.upper && baseFov==other.baseFov && backgroundLower==other.backgroundLower && backgroundUpper==other.backgroundUpper && screenSpace==other.screenSpace && order==other.order
                 && (projection == null) == (other.projection == null);
         }
 
@@ -44,7 +46,14 @@ public final class TileCoordinator implements AutoCloseable {
     private final CoveragePlanner coverage = new CoveragePlanner();
     private ScreenSpaceLod projection;
     private java.util.concurrent.ScheduledThreadPoolExecutor executor;
-    private Future<DirectLodPlanner.Plan> future;
+    private record Bundle(Request input,DirectLodPlanner.Plan view,DirectLodPlanner.Plan background,DirectLodPlanner.Plan combined) {}
+    private Bundle bundle;
+    private double baseFov=Double.NaN;
+    public void setBaseFov(double value){baseFov=value;}
+    public DirectLodPlanner.Plan acceptedPlan(){return accepted;}
+    public DirectLodPlanner.Plan viewPlan(){return bundle==null?null:bundle.view();}
+    public DirectLodPlanner.Plan backgroundPlan(){return bundle==null?null:bundle.background();}
+    private Future<Bundle> future;
     private Request running;
     private Request acceptedInput;
     private DirectLodPlanner.Plan accepted;
@@ -68,7 +77,7 @@ public final class TileCoordinator implements AutoCloseable {
         }
         var request = new Request(roots, x, y, z, minY, maxY, height, fov, pixels,
             tileBudget, radiusChunks * 16.0, scatter, projection,
-            settings.lodLowerTolerance(), settings.lodUpperTolerance());
+            settings.lodLowerTolerance(), settings.lodUpperTolerance(),Double.isFinite(baseFov)?baseFov:fov,settings.generation().scheduler().backgroundCoarsen(),settings.generation().scheduler().backgroundRefine(),settings.screenSpaceLod(),settings.generation().priority());
         return update(request, settings.asyncLodPlanning(), settings.lodPlanHz());
     }
 
@@ -82,8 +91,8 @@ public final class TileCoordinator implements AutoCloseable {
         }
         if (future != null && future.isDone()) {
             try {
-                accepted = future.get();
-                acceptedInput = running;
+                var result=future.get();
+                if(latest.same(result.input()))adopt(result);
             } catch (CancellationException ignored) {
                 // Cancelled work does not replace the accepted plan.
             } catch (InterruptedException interrupted) {
@@ -96,7 +105,7 @@ public final class TileCoordinator implements AutoCloseable {
         }
         boolean hardChange = !latest.compatible(acceptedInput);
         if (future == null && !latest.same(acceptedInput) && (hardChange || now >= nextStart)) {
-            Set<TileKey> previous = accepted == null ? Set.of() : accepted.leaves();
+            Bundle previous=bundle;
             nextStart = now + (long) (1_000_000_000.0 / hz);
             if (async) {
                 if (executor == null) {
@@ -106,8 +115,7 @@ public final class TileCoordinator implements AutoCloseable {
                 running = latest;
                 future = executor.submit(() -> calculate(latest, previous));
             } else {
-                accepted = calculate(latest, previous);
-                acceptedInput = latest;
+                adopt(calculate(latest, previous));
             }
         }
         return accepted;
@@ -129,23 +137,45 @@ public final class TileCoordinator implements AutoCloseable {
     public DirectLodPlanner.Plan updateOwned(double x,double y,double z,int minY,int maxY,int radius,int height,double fov,double pixels,LodSettings.Values settings,LodScatter.Config scatter) {
         int budget=planningTileLimit(LodSettings.toBytes(settings.heapGiB()==0?LodSettings.maxHeapGiB():settings.heapGiB()));
         var roots=coverage.update((int)Math.floor(x),(int)Math.floor(z),TileKey.WORLD?1:radius,Math.max(64,budget));
-        var request=new Request(roots,x,y,z,minY,maxY,height,fov,pixels,budget,radius*16.0,scatter,projection,settings.lodLowerTolerance(),settings.lodUpperTolerance());
-        accepted=calculate(request,accepted==null?Set.of():accepted.leaves());acceptedInput=request;return accepted;
+        var request=new Request(roots,x,y,z,minY,maxY,height,fov,pixels,budget,radius*16.0,scatter,projection,settings.lodLowerTolerance(),settings.lodUpperTolerance(),Double.isFinite(baseFov)?baseFov:fov,settings.generation().scheduler().backgroundCoarsen(),settings.generation().scheduler().backgroundRefine(),settings.screenSpaceLod(),settings.generation().priority());
+        if(bundle==null||!request.same(bundle.input()))adopt(calculate(request,bundle));return accepted;
     }
     /** Scheduler-owner commit: subsequent hysteresis uses the refinement that actually reached the GPU. */
     public DirectLodPlanner.Plan acceptRefinement(TileKey source,TileKey finer){
-        if(accepted!=null)accepted=accepted.acceptRefinement(source,finer);
+        if(bundle!=null)adopt(new Bundle(bundle.input(),bundle.view().acceptRefinement(source,finer),bundle.background().acceptRefinement(source,finer),null));
         return accepted;
     }
-    private static DirectLodPlanner.Plan calculate(Request request, Set<TileKey> previous) {
-        var planner = new DirectLodPlanner(request.scatter());
-        planner.setProjection(request.projection());
-        planner.setHistory(previous, request.lower(), request.upper());
-        return planner.plan(request.roots(), request.x(), request.y(), request.z(),
-            request.minY(), request.maxY(), request.height(), request.fov(),
-            request.pixels(), request.budget(), request.radius());
+    private void adopt(Bundle result){
+        if(result.combined()==null)result=new Bundle(result.input(),result.view(),result.background(),combine(result.view(),result.background()));
+        bundle=result;accepted=result.combined();acceptedInput=result.input();
     }
-
+    private static DirectLodPlanner.Plan combine(DirectLodPlanner.Plan view,DirectLodPlanner.Plan background){
+        var leaves=new java.util.HashSet<>(background.leaves());leaves.addAll(view.leaves());
+        var deferred=new java.util.HashSet<>(background.deferred());deferred.addAll(view.deferred());
+        var refinements=new java.util.HashMap<>(background.refinements());refinements.putAll(view.refinements());
+        var order=new java.util.ArrayList<>(view.nearestFirst());for(var key:background.nearestFirst())if(!view.leaves().contains(key))order.add(key);
+        return new DirectLodPlanner.Plan(leaves,deferred,order,view.budgetLimited()||background.budgetLimited(),refinements);
+    }
+    private static boolean sameBackground(Request a,Request b){
+        return b!=null&&a.roots().equals(b.roots())&&a.x()==b.x()&&a.y()==b.y()&&a.z()==b.z()&&a.minY()==b.minY()&&a.maxY()==b.maxY()&&a.height()==b.height()&&a.pixels()==b.pixels()&&a.budget()==b.budget()&&a.radius()==b.radius()&&a.baseFov()==b.baseFov()&&a.scatter().equals(b.scatter())&&a.backgroundLower()==b.backgroundLower()&&a.backgroundUpper()==b.backgroundUpper();
+    }
+    private static Bundle calculate(Request request,Bundle previous){
+        int budget=Math.max(64,request.budget()/2);
+        var oldView=previous==null?null:previous.view();var oldBackground=previous==null?null:previous.background();
+        DirectLodPlanner.Plan background=request.order()==LodSettings.GenerationPriority.REVERSE?background(request,previous,budget):null;
+        var viewPlanner=new DirectLodPlanner(request.scatter());
+        if(request.screenSpace())viewPlanner.setProjection(request.projection());
+        if(request.projection()!=null)viewPlanner.setCoverage(key->request.projection().intersects(key,request.minY(),request.maxY()));
+        viewPlanner.setHistory(oldView==null?Set.of():oldView.leaves(),request.lower(),request.upper());
+        var view=viewPlanner.plan(request.roots(),request.x(),request.y(),request.z(),request.minY(),request.maxY(),request.height(),request.screenSpace()?request.fov():request.baseFov(),request.pixels(),budget,request.radius());
+        if(background==null)background=background(request,previous,budget);
+        return new Bundle(request,view,background,combine(view,background));
+    }
+    private static DirectLodPlanner.Plan background(Request request,Bundle previous,int budget){
+        if(previous!=null&&sameBackground(request,previous.input()))return previous.background();
+        var bg=new DirectLodPlanner(request.scatter());bg.setHistory(previous==null?Set.of():previous.background().leaves(),request.backgroundLower(),request.backgroundUpper());
+        return bg.plan(request.roots(),request.x(),request.y(),request.z(),request.minY(),request.maxY(),request.height(),request.baseFov(),request.pixels(),budget,request.radius());
+    }
     @Override public void close() {
         closed = true;
         if (future != null) future.cancel(true);

@@ -40,11 +40,11 @@ public final class ClientOptionLocks {
         vanilla=values;
     }
 
-    public static boolean enabled() { return LodSettings.get().lockedOptions(); }
+    public static boolean enabled() { return LodSettings.active() && LodSettings.get().lockedOptions(); }
 
     public static boolean hiding() {
         var settings=LodSettings.get();
-        return settings.lockedOptions() && settings.hideLockedOptions();
+        return settings.masterEnabled() && settings.lockedOptions() && settings.hideLockedOptions();
     }
 
     public static void settingsApplied(LodSettings.Values previous) {
@@ -53,10 +53,10 @@ public final class ClientOptionLocks {
         var next=current.generation();
         boolean renderChanged=old.vanillaRenderDistance()!=next.vanillaRenderDistance();
         boolean simulationChanged=old.vanillaSimulationDistance()!=next.vanillaSimulationDistance();
-        boolean lockChanged=previous.lockedOptions()!=current.lockedOptions();
+        boolean lockChanged=(previous.masterEnabled()&&previous.lockedOptions())!=(current.masterEnabled()&&current.lockedOptions());
         if(!renderChanged && !simulationChanged && !lockChanged)return;
         var client=Minecraft.getInstance();
-        if(!current.lockedOptions() && (renderChanged || simulationChanged)) {
+        if(current.masterEnabled() && !current.lockedOptions() && (renderChanged || simulationChanged)) {
             if(renderChanged)client.options.renderDistance().set(next.vanillaRenderDistance());
             if(simulationChanged)client.options.simulationDistance().set(next.vanillaSimulationDistance());
             client.options.save();
@@ -69,7 +69,7 @@ public final class ClientOptionLocks {
     }
 
     public static Object vanillaValue(Object option) {
-        if(OPTIONS_IO.get()!=null)return null;
+        if(!LodSettings.active() || OPTIONS_IO.get()!=null)return null;
         if(enabled()) {
             var generation=LodSettings.get().generation();
             if(option==renderDistanceOption)return generation.vanillaRenderDistance();
@@ -121,6 +121,7 @@ public final class ClientOptionLocks {
         private Mipmap() {}
 
         public static MipmapMode effectiveMode(LodSettings.Values settings) {
+            if(!settings.masterEnabled())return MipmapMode.OFF;
             var requested=settings.mipmapMode();
             return requested==MipmapMode.GLOBAL && !settings.lockedOptions()?MipmapMode.LOD_ONLY:requested;
         }

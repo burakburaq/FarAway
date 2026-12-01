@@ -43,6 +43,7 @@ public final class DiagnosticsCommands {
     }
 
     public void prepareFrame() {
+        if(!LodSettings.active())return;
         long now=System.nanoTime();
         if(previousHudEpoch!=Diagnostics.epoch()){previousHudEpoch=Diagnostics.epoch();previousHudFrame=0;hudFrameCount=hudFrameNext=0;}
         if(!Diagnostics.enabled()||Minecraft.getInstance().level==null){previousHudFrame=0;return;}
@@ -85,10 +86,11 @@ public final class DiagnosticsCommands {
         nextHudCapture=now+Diagnostics.period();long token=Diagnostics.epoch();
         var client=Minecraft.getInstance();var settings=LodSettings.get();var preview=session.renderer();
         var metrics=preview.hudMetrics();var resource=preview.metrics();var counters=preview.hiZCounters();var stages=preview.triangleStages();
+        var commandStats=preview.commandStats();
         var cacheConfig=LodSettings.diskCache();var cache=cacheConfig.detailsHud()?session.diskCacheHudStats():null;
-        var scheduler=preview.schedulerSnapshot().diagnostics();var pool=preview.tileGenPoolSnapshot();
+        var planSnapshot=preview.schedulerSnapshot();var scheduler=planSnapshot.diagnostics();var pool=preview.tileGenPoolSnapshot();
         var timings=preview.lodTimingSnapshot();var types=preview.representationTimingSnapshot();
-        long calls=preview.drawCallsPerSecond(),indirect=preview.indirectCommandsPerFrame(),workers=preview.activeWorkerLimit(),workerLimit=LodSettings.workerLimit();
+        long calls=preview.drawCallsPerSecond(),workers=preview.activeWorkerLimit(),workerLimit=LodSettings.workerLimit();
         long used=Runtime.getRuntime().totalMemory()-Runtime.getRuntime().freeMemory(),maximum=Runtime.getRuntime().maxMemory();
         int fps=client.getFps();long[] frameTimes=java.util.Arrays.copyOf(hudFrameTimes,hudFrameCount);boolean hiZ=LodSettings.hiZActive();
         long prePlanes=preview.prePlaneTiles(),preVoxels=preview.preVoxelTiles();
@@ -122,8 +124,16 @@ public final class DiagnosticsCommands {
                 }
             }
             if(settings.advancedHud()){
-                right.add("Draw Calls/f: "+groupDigits(stages.calls()));right.add("Draw Calls/s: "+groupDigits(calls));right.add("Indirect Commands/f: "+groupDigits(indirect));right.add("");
+                right.add("Draw Calls/f: "+groupDigits(stages.calls()));right.add("Draw Calls/s: "+groupDigits(calls));
+                right.add("Draw Commands/f: "+(commandStats.available()?groupDigits(commandStats.submitted()):"--"));
+                right.add("Command Slots/f: "+groupDigits(commandStats.candidates()));
+                right.add("Non-empty Commands/f: "+(commandStats.available()?groupDigits(commandStats.live()):"--"));
+                long removed=settings.renderTiles()&&settings.drawCalls()?Math.max(0,commandStats.candidates()-commandStats.submitted()):0;
+                right.add("Compacted Away/f: "+(commandStats.available()?groupDigits(removed):"--"));
+                right.add("Empty Slots: "+(commandStats.available()?String.format(locale,"%.1f%%",commandStats.emptyPercent()):"--"));right.add("");
                 right.addAll(Diagnostics.snapshot().lines());right.addAll(schedulerHudLines(scheduler,now));
+                long p0Ready=0,p1Ready=0;for(var key:planSnapshot.viewWanted())if(planSnapshot.retained().contains(key))p0Ready++;for(var key:planSnapshot.backgroundWanted())if(planSnapshot.retained().contains(key))p1Ready++;
+                right.add("P0 View: "+p0Ready+"/"+planSnapshot.viewWanted().size()+" ready");right.add("P1 Surroundings: "+p1Ready+"/"+planSnapshot.backgroundWanted().size()+" ready");
                 if(settings.generation().poolEnabled()){right.add("");right.add("Waiting Tiles: "+pool.waiting()+"/"+pool.limit());right.add(String.format(locale,"Waiting Tile Memory: %.1f/%d MB",pool.bytes()/1048576.0,pool.byteLimit()/1048576));}
             }
             if(settings.hiZDetailsHud()){
@@ -150,7 +160,7 @@ public final class DiagnosticsCommands {
         lines.add("Persistent Cache");
         lines.add("Total Disk Usage: "+cacheSize(total));
         lines.add("Database: "+cacheSize(database)+"/"+quota+usedPercent);
-        if(hud.migrationActive())lines.add(String.format(locale,"Migration: %.0f tiles/s ⋅ %.2f MB/s",
+        if(hud.migrationActive())lines.add(String.format(locale,"Migration: %.0f tiles/s â‹… %.2f MB/s",
             hud.migrations().tilesPerSecond(),hud.migrations().bytesPerSecond()/1048576.0));
         lines.add(cacheQueue("Write queue",hud.pendingWrites(),hud.writeQueueBytes(),hud.writeBudgetBytes()));
         lines.add(cacheQueue("Read queue",hud.pendingReads(),read.queueBytes(),read.budgetBytes()));
@@ -158,12 +168,12 @@ public final class DiagnosticsCommands {
         lines.add("");
         lines.add("Database Write (30s avg)");
         lines.add(cacheRate("Write",hud.writes()));
-        lines.add(String.format(locale,"Encode: %.2fms ⋅ Commit: %.2fms",hud.encodeMs(),hud.commitBatchMs()));
+        lines.add(String.format(locale,"Encode: %.2fms â‹… Commit: %.2fms",hud.encodeMs(),hud.commitBatchMs()));
         lines.add("");
         lines.add("Database Read (30s avg)");
         lines.add(cacheRate("Read",hud.reads()));
         lines.add(String.format(locale,"Queue Wait: %.2fms",read.queueMs()));
-        lines.add(String.format(locale,"Search: %.2fms ⋅ Decode: %.2fms",read.queryBatchMs(),read.decodeMs()));
+        lines.add(String.format(locale,"Search: %.2fms â‹… Decode: %.2fms",read.queryBatchMs(),read.decodeMs()));
         return java.util.List.copyOf(lines);
     }
 
@@ -179,17 +189,18 @@ public final class DiagnosticsCommands {
     }
 
     private static String cacheRate(String name,dev.faraway.k7q4m9.lod.cache.LodDiskCache.Rate rate) {
-        return String.format(java.util.Locale.ROOT,"%s: %.1f tiles/s ⋅ %.2f KB/s",name,rate.tilesPerSecond(),rate.bytesPerSecond()/1024.0);
+        return String.format(java.util.Locale.ROOT,"%s: %.1f tiles/s â‹… %.2f KB/s",name,rate.tilesPerSecond(),rate.bytesPerSecond()/1024.0);
     }
 
     private static String cacheQueue(String name,int count,long used,long budget) {
-        return String.format(java.util.Locale.ROOT,"%s: %d tiles ⋅ %.1f/%.0f MB",name,count,used/1048576.0,budget/1048576.0);
+        return String.format(java.util.Locale.ROOT,"%s: %d tiles â‹… %.1f/%.0f MB",name,count,used/1048576.0,budget/1048576.0);
     }
 
     public void register() {
         KeyBindings.register();
         net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry.addLast(
             net.minecraft.resources.Identifier.parse("faraway:performance"),(graphics,delta) -> {
+                if(!LodSettings.active())return;
                 var client=Minecraft.getInstance();
                 if(client.level!=null && Freecam.active() && !client.gui.hud.isHidden()) {
                     String multiplier=String.format(java.util.Locale.ROOT,"Speed Multiplier: %.2f",Freecam.speedExponent());
@@ -207,8 +218,8 @@ public final class DiagnosticsCommands {
             while((shortcut=KeyBindings.poll())!=null) {
                 if(client.level==null || client.gui.screen()!=null)continue;
                 switch(shortcut) {
-                    case FREECAM -> Freecam.toggleFreecam();
-                    case DEBUGCAM -> Freecam.toggle();
+                    case FREECAM -> {if(LodSettings.active())Freecam.toggleFreecam();}
+                    case DEBUGCAM -> {if(LodSettings.active())Freecam.toggle();}
                     case SETTINGS -> openLodSettings=true;
                 }
             }
@@ -216,6 +227,7 @@ public final class DiagnosticsCommands {
         });
         if (Boolean.getBoolean("faraway.streamingSmoke")) ClientTickEvents.END_CLIENT_TICK.register(this::smokeTick);
         LevelRenderEvents.END_MAIN.register(context -> {
+            if(!LodSettings.active())return;
             long now = System.nanoTime();
             recorder.frame(now);
             var client=Minecraft.getInstance();
@@ -228,14 +240,14 @@ public final class DiagnosticsCommands {
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, context) -> {
             var faraway=dispatcher.register(literal("faraway")
                 .then(literal("settings").executes(c -> { openLodSettings=true; return 1; }))
-                .then(literal("clear").executes(c -> {
+                .then(literal("clear").requires(c -> LodSettings.active()).executes(c -> {
                     var source=c.getSource();
                     session.clearTilesAndMetrics().thenRun(() -> Minecraft.getInstance().execute(() -> {
                         source.sendFeedback(Component.literal("FarAway tiles cleared."));
                     }));
                     return 1;
                 }))
-                .then(literal("cache").then(literal("clear").executes(c -> {
+                .then(literal("cache").then(literal("clear").requires(c -> LodSettings.active()).executes(c -> {
                     var client=Minecraft.getInstance();
                     var source=c.getSource();
                     session.clearDiskCache(client).whenComplete((ignored,failure) -> client.execute(() -> {
@@ -244,7 +256,7 @@ public final class DiagnosticsCommands {
                     }));
                     return 1;
                 })))
-                .then(literal("test")
+                .then(literal("test").requires(c -> LodSettings.active())
                     .then(literal("compression")
                         .executes(c -> startCompression(c.getSource(),false))
                         .then(literal("write-only").executes(c -> startCompression(c.getSource(),true))))
@@ -279,6 +291,12 @@ public final class DiagnosticsCommands {
     void onLevelChanged(Minecraft client) {
         nextHudCapture=0;readyHud=HudSnapshot.EMPTY;laidOutHud=null;hudLayout=java.util.List.of();
         if(recorder.active()) save(client,recorder.stop(),"interrupted-level-change");
+    }
+
+    void disabled() {
+        nextHudCapture=0;previousHudFrame=0;hudFrameCount=hudFrameNext=0;
+        readyHud=HudSnapshot.EMPTY;laidOutHud=null;hudLayout=java.util.List.of();
+        if(recorder.active())recorder.stop();
     }
 
     void finishOnStop(Minecraft client) {

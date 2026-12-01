@@ -60,6 +60,7 @@ public final class PreviewRenderer {
     private java.util.List<dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable> drawableSource;
     private final java.util.Set<GpuTile> activeDrawableSources=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private final java.util.Map<TileKey,dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable> appliedRegions=new java.util.HashMap<>();
+    private volatile java.util.List<dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable> appliedPreviewRegions=java.util.List.of();
     private final java.util.Set<GpuTile> regionOwners=java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
     private boolean retentionCleanupNeeded;
     private final java.util.List<GpuTile> pinnedRetirements=new ArrayList<>();
@@ -102,6 +103,7 @@ public final class PreviewRenderer {
     private volatile int hudResidentTiles;
     private volatile long residentTriangles,drawnTriangles;
     private long frameIndirectCommands;
+    public CommandCompactor.Stats commandStats(){return geometryArena.packed.commandStats();}
     public long indirectCommandsPerFrame(){return frameIndirectCommands;}
     private long activeTriangles,frustumTriangles,backfaceTriangles,frameDrawCalls,cachedActiveTriangles,cachedFrustumTriangles;
     private final dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.DrawCallWindow drawCallWindow=new dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.DrawCallWindow();
@@ -149,7 +151,7 @@ public final class PreviewRenderer {
     }
     public long reset() {
         debugOverlay.reset();hiZ.counters.close();gpuProfile.reset(); nextWorkloadSample=0;
-        visibleScratch.clear();drawableTiles.clear();activeDrawableSources.clear();regionOwners.clear();flushPinnedRetirements();appliedRegions.clear();retentionCleanupNeeded=false;residentIndex.clear();residentTimingIndex.clear();residentTimingList=java.util.List.of();timingMetadataDirty=hiZMetadataDirty=true;hiZIds.clear();hiZBounds.clear();hiZSamples=new long[0];drawableSource=null;drawableDirty=true;uploadTimer.close();Diagnostics.reset();
+        visibleScratch.clear();drawableTiles.clear();activeDrawableSources.clear();regionOwners.clear();flushPinnedRetirements();appliedRegions.clear();appliedPreviewRegions=java.util.List.of();retentionCleanupNeeded=false;residentIndex.clear();residentTimingIndex.clear();residentTimingList=java.util.List.of();timingMetadataDirty=hiZMetadataDirty=true;hiZIds.clear();hiZBounds.clear();hiZSamples=new long[0];drawableSource=null;drawableDirty=true;uploadTimer.close();Diagnostics.reset();
         tickProfileStart=tickPlanNs=tickPlanMaxNs=tickPreviewNs=tickPreviewMaxNs=tickProfileCount=0;
         nextTimingSnapshotNanos=renderProfileStart=profileFrames=profilePrepareFrames=profileCoverageNs=profileCoverageMaxNs=profileRenderNs=profileRenderMaxNs=profileUploadNs=profileUploadMaxNs=0;
         profileTerrainNs=profileTerrainMaxNs=profileWaterNs=profileWaterMaxNs=0;
@@ -241,13 +243,14 @@ public final class PreviewRenderer {
         var p=view.position();var r=view.rotation();
         var camera=new dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.Camera(p.x,p.y,p.z,-r.m02(),-r.m12(),-r.m22(),
             Freecam.planWidth(client.getWindow().getWidth()),Freecam.planHeight(client.getWindow().getHeight()),
-            Freecam.planFov(client.gameRenderer.mainCamera().getFov()),settings.screenSpaceLod()?Freecam.lodProjection():null);
+            Freecam.planFov(client.gameRenderer.mainCamera().getFov()),Freecam.lodProjection(),client.options.fov().get());
         int minY=client.level.getMinY(),maxY=client.level.getMaxY()+1;
         active.publish(camera,radiusChunks,4096,client.getFps(),settings,
-            settings.generation().priority()==LodSettings.GenerationPriority.VIEW_FIRST?key->inSelectionView(tileBounds(key,minY,maxY),view):null);
+            key->inSelectionView(tileBounds(key,minY,maxY),view));
     }
     public dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot schedulerSnapshot(){var active=streaming;return active==null?dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.EMPTY:active.snapshot();}
     private void tick(Minecraft client) {
+        if(!LodSettings.active())return;
         var settings=dev.faraway.k7q4m9.client.LodSettings.get();
         gpuMemory.setLimit(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveVramGiB()));
         var active=streaming;
@@ -281,18 +284,20 @@ public final class PreviewRenderer {
         try {
             dev.faraway.k7q4m9.lod.planning.DirectLodPlanner.Plan shared;
             if(active!=null) shared=active.acceptedPlan();
+            else if(!settings.planTiles()) shared=previewPlanning.acceptedPlan();
             else {
                 var scatter=new dev.faraway.k7q4m9.lod.planning.LodScatter.Config(settings.scatterStrength(),
                     settings.scatterScale(),settings.scatterSeedOffset(),settings.noiseBottom(),settings.noiseTop(),
                     settings.scatterMode(),settings.noiseEnabled());
                 int screenHeight=dev.faraway.k7q4m9.client.Freecam.planHeight(client.getWindow().getHeight());
                 double fov=dev.faraway.k7q4m9.client.Freecam.planFov(client.gameRenderer.mainCamera().getFov());
-                previewPlanning.setProjection(settings.screenSpaceLod()?dev.faraway.k7q4m9.client.Freecam.lodProjection():null);
+                previewPlanning.setBaseFov(client.options.fov().get());
+                previewPlanning.setProjection(dev.faraway.k7q4m9.client.Freecam.lodProjection());
                 shared=previewPlanning.update(camera.getX(),camera.getY(),camera.getZ(),client.level.getMinY(),
                     client.level.getMaxY(),LodSettings.renderDistance(settings,client.level.dimension()),screenHeight,fov,settings.samplePixels(),
                     settings,scatter);
             }
-            var displayed=active==null?java.util.Set.<TileKey>of():active.displayedTiles();
+            var displayed=active!=null&&settings.renderTiles()&&settings.drawCalls()?appliedPreviewRegions:java.util.List.<dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable>of();
             previewSeaLevel=client.level.getSeaLevel();
             debugOverlay.updatePlan(shared,displayed,settings,camera.getX(),camera.getZ(),previewSeaLevel);
         } catch(IllegalArgumentException invalid) { debugOverlay.clearPlan(); }
@@ -340,6 +345,8 @@ public final class PreviewRenderer {
             for(var entry:prepared.entrySet())entry.getKey().compactQuads.commitViews(entry.getValue());
             regionOwners.removeIf(tile->!tile.compactQuads.hasRegionViews());
             drawableTiles.clear();drawableTiles.addAll(candidate);activeDrawableSources.clear();activeDrawableSources.addAll(candidate);appliedRegions.clear();appliedRegions.putAll(regions);
+            // Publish only after all region views have committed; no per-tick copy or GPU-readback.
+            appliedPreviewRegions=streaming==null?java.util.List.of():source;
             flushPinnedRetirements();drawableSource=source;drawableDirty=false;hiZMetadataDirty=true;retentionCleanupNeeded=true;visibleCacheValid=false;
         }
         if(hiZMetadataDirty){
@@ -353,7 +360,14 @@ public final class PreviewRenderer {
         }
     }
 
+    private boolean previousDiagnostics=true;
     private void prepareFrameContents() {
+        var preparationSettings=LodSettings.get();
+        if(!LodSettings.hiZActive()||preparationSettings.wireframe())releaseHiZ();
+        boolean diagnosticState=Diagnostics.enabled();
+        if(previousDiagnostics&&!diagnosticState){hiZ.counters.close();gpuProfile.reset();}
+        previousDiagnostics=diagnosticState;
+        GpuRetirement.flush();
         mipmappedBlockAtlas.update();
         geometryArena.beginFrame();
         debugOverlay.prepareFrame(LodSettings.get());
@@ -532,7 +546,6 @@ public final class PreviewRenderer {
     public void renderOpaque(RenderPass pass,CameraRenderState camera) {
         if(!LodSettings.get().renderTiles()) {dev.faraway.k7q4m9.client.Freecam.captureView(camera);renderGenPreview(pass,camera);return;}
         if(!LodSettings.hiZActive() && geometryArena!=null && PackedArena.supported()) {
-            releaseHiZ();
             long[] samples=null;if(LodSettings.get().triangleHudMode()!=LodSettings.TriangleHudMode.OFF && hiZ.counters.due()){samples=hiZSamples;}
             hiZ.counters.begin(hiZ,samples,gpuMemory);
         }
@@ -945,6 +958,7 @@ public final class PreviewRenderer {
         releaseHiZ();reset(); FarAwayView.distanceBlocks=0; retire();
         retireCoverage(coverageBuffer); retireCoverage(emptyCoverageBuffer);
         coverageBuffer=null; emptyCoverageBuffer=null;
+        GpuRetirement.flush();
     }
 
     private static final class GpuTile implements AutoCloseable,DebugOverlayRenderer.FrustumTile {

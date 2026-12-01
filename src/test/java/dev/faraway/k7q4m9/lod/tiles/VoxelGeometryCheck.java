@@ -49,6 +49,7 @@ public final class VoxelGeometryCheck {
         };
         var surface=Columns.generate(key,sampler,() -> false,true);
         var range=new VoxelTile.VerticalRange(-2,5,1);
+        checkSegmentReference(surface,range);
         var stone=net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();
         var air=net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();
         var solid=VoxelTile.generate(surface,range,(x,y,z) -> stone,() -> false);
@@ -117,6 +118,33 @@ public final class VoxelGeometryCheck {
                 check(mesh.minY()==original.minY() && mesh.maxY()==original.maxY(),"Dimension bounds must be independent of format");
             }
         }
+    }
+
+    private static void checkSegmentReference(Columns surface,VoxelTile.VerticalRange range){
+        int stride=surface.cells()+2,layers=range.layers(),plane=stride*stride;
+        var stone=net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();var air=net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();var granite=net.minecraft.world.level.block.Blocks.GRANITE.defaultBlockState();
+        for(int seed=1;seed<=3;seed++){
+            var states=new net.minecraft.world.level.block.state.BlockState[plane*layers];boolean[] outside=new boolean[states.length];int[] queue=new int[states.length];int head=0,tail=0;
+            for(int y=0;y<layers;y++)for(int z=0;z<stride;z++)for(int x=0;x<stride;x++){
+                long hash=VegetationField.hash(seed,x*131+y,z);int at=(y*stride+z)*stride+x;
+                states[at]=range.minY()+y*range.step()>=surface.terrainSurface(x-1,z-1)||(hash&7)<3?air:(hash&8)==0?stone:granite;
+                if(states[at]==air&&(x==0||z==0||x==stride-1||z==stride-1||y==layers-1)){outside[at]=true;queue[tail++]=at;}
+            }
+            while(head<tail){int at=queue[head++],x=at%stride,z=at/stride%stride,y=at/plane;for(int d:new int[]{x>0?-1:0,x+1<stride?1:0,z>0?-stride:0,z+1<stride?stride:0,y>0?-plane:0,y+1<layers?plane:0}){int next=at+d;if(d!=0&&states[next]==air&&!outside[next]){outside[next]=true;queue[tail++]=next;}}}
+            var tile=VoxelTile.generate(surface,range,(x,y,z)->states[((y-range.minY())/range.step()*stride+z+1)*stride+x+1],()->false);
+            var writer=TileMesh.Format.INDEXED.writer(surface.key());
+            int[][] directions={{-1,0,0},{1,0,0},{0,-1,0},{0,1,0},{0,0,-1},{0,0,1}};
+            for(int y=0;y<layers;y++)for(int z=0;z<stride;z++)for(int x=0;x<stride;x++){
+                int at=(y*stride+z)*stride+x;check(tile.solid(x-1,y,z-1)==(states[at]!=air)&&tile.visibleAir(x-1,y,z-1)==outside[at],"Segment connectivity must match dense flood fill, including sealed air runs");
+                if(x==0||z==0||x==stride-1||z==stride-1||states[at]==air)continue;
+                for(int f=0;f<6;f++){var d=directions[f];int ny=y+d[1];boolean visible=ny<0||ny>=layers||outside[(ny*stride+z+d[2])*stride+x+d[0]];
+                    if(visible&&(f!=2||y>0)){int material=TextureMaterial.block(states[at],f);writer.quad(f,(x-1)*(float)surface.key().spacing(),range.minY()+y*(float)range.step(),(z-1)*(float)surface.key().spacing(),surface.key().spacing(),range.step(),surface.key().spacing(),writer.color(material==0?surface.surfaceColor(x-1,z-1):0xffffff,material+1,f));}
+                }
+            }
+            var reference=writer.finish(surface.key(),new byte[0],new byte[0],range.minY(),range.maxY());
+            for(boolean binary:new boolean[]{false,true})sameSurface(reference,new VoxelMeshBuilder().build(tile,()->false,binary,TileMesh.Format.PACKED_QUADS),"Segment-derived faces must equal independent dense-reference geometry");
+        }
+        var synthetic=VoxelTile.generate(surface,range,null,()->false);check(synthetic.bytes()<5L*stride*stride*layers,"Synthetic columns must avoid dense occupancy and exterior arrays");
     }
 
     private static void checkBinaryMasks() {

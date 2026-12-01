@@ -45,13 +45,26 @@ final class DiskCacheReaders implements AutoCloseable {
         this.valid=valid;this.accessed=accessed;this.warn=warn;this.wake=wake;
     }
 
-    boolean enqueue(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,boolean trackAccess) {
+    boolean enqueue(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,boolean trackAccess){return enqueue(key,token,current,result,trackAccess,()->0);}
+    boolean enqueue(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,boolean trackAccess,java.util.function.IntSupplier priority) {
         if(pending.incrementAndGet()>MAX_REQUESTS) { pending.decrementAndGet();return false; }
-        queue.add(new Request(key,token,current,result,trackAccess,System.nanoTime(),new HashMap<>()));
+        queue.add(new Request(key,token,current,result,trackAccess,System.nanoTime(),new HashMap<>(),priority));
         wake.run();
         return true;
     }
 
+    private Request pollPriority(){
+        for(;;){Request best=null;for(var item:queue)if(best==null||item.priority.getAsInt()<best.priority.getAsInt()||item.priority.getAsInt()==best.priority.getAsInt()&&item.enqueued<best.enqueued)best=item;
+            if(best==null)return null;if(queue.remove(best))return best;}
+    }
+    private record DecodeJob(Request request,Runnable action){}
+    private final ConcurrentLinkedDeque<DecodeJob> decodeQueue=new ConcurrentLinkedDeque<>();
+    private void submitDecode(Request request,Runnable action){
+        var job=new DecodeJob(request,action);decodeQueue.add(job);
+        Runnable run=()->{for(;;){DecodeJob best=null;for(var item:decodeQueue)if(best==null||item.request.priority.getAsInt()<best.request.priority.getAsInt()||item.request.priority.getAsInt()==best.request.priority.getAsInt()&&item.request.enqueued<best.request.enqueued)best=item;
+            if(best==null)return;if(decodeQueue.remove(best)){best.action.run();return;}}};
+        try{decoders.execute(run);}catch(RejectedExecutionException stopped){run.run();}
+    }
     void configure(DiskCacheSettings.Workers config) {
         readerLimit=config.read();
         resize(readers,readerLimit);
@@ -83,7 +96,7 @@ final class DiskCacheReaders implements AutoCloseable {
         while(active.get()<readerLimit) {
             var batch=new LinkedHashMap<String,Request>();
             while(batch.size()<BATCH_SIZE) {
-                var request=queue.poll();
+                var request=pollPriority();
                 if(request==null)break;
                 if(!allowed(request)) { finish(request,null);continue; }
                 if((!batch.isEmpty() && !batch.firstEntry().getValue().key.dimension().equals(request.key.dimension()))
@@ -172,7 +185,7 @@ final class DiskCacheReaders implements AutoCloseable {
                             remaining.remove(id);
                             queueNanos.add(started-request.enqueued);
                             queuedSamples.increment();
-                            decoders.execute(() -> decode(request,data,selected,lease));
+                            submitDecode(request,() -> decode(request,data,selected,lease));
                         } catch(SQLException | RuntimeException failure) {
                             lease.close();
                             if(!remaining.containsKey(id))finish(request,null);
@@ -284,7 +297,7 @@ final class DiskCacheReaders implements AutoCloseable {
     }
 
     private record Request(LodDiskCache.Key key,long token,BooleanSupplier current,Consumer<LodDiskCache.Hit> result,
-                           boolean trackAccess,long enqueued,Map<Source,Long> rejected) {}
+                           boolean trackAccess,long enqueued,Map<Source,Long> rejected,java.util.function.IntSupplier priority) {}
     private record Deferred(Request request,long version) {}
     private record EncodedRead(Source source,Double generationMs,long createdAt,int rawSize,long crc,byte[] blob) {}
 

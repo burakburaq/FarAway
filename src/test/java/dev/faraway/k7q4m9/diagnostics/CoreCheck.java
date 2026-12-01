@@ -5,6 +5,10 @@ import dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.RollingTimingWindow;
 import dev.faraway.k7q4m9.diagnostics.FrameRecorder.GameFpsRecorder;
 import dev.faraway.k7q4m9.diagnostics.RenderProfile.TimingWindow;
 
+import dev.faraway.k7q4m9.lod.generation.StagedLodRefinement;
+import dev.faraway.k7q4m9.lod.generation.TileTransitions;
+import dev.faraway.k7q4m9.lod.tiles.TileKey;
+
 /** Focused acceptance checks; no game, GPU or timing-sensitive sleeps. */
 public final class CoreCheck {
     public static void main(String[] args) throws Exception {
@@ -19,9 +23,59 @@ public final class CoreCheck {
         checkFreecam();
         checkWorldGeneration();
         checkTileTransitions();
+        checkStagedRefinement();
+        checkDualPlans();
         checkFrameRecording();
         checkMemoryBudgets();
         System.out.println("FarAway core checks passed");
+    }
+
+    private static void checkStagedRefinement() {
+        var coarse=new TileKey(0,0,1<<18);
+        var target=new TileKey(3,5,1<<10,1<<9); // 16 samples per side, 16,384 blocks.
+        var bridge=new TileKey(0,0,1<<14,1<<13);
+        require(StagedLodRefinement.chain(coarse.spacing(),target).equals(java.util.List.of(bridge)),"LOD18 -> LOD10 with 16 samples must first generate LOD14 over one complete coarse cell");
+        var tiny=new TileKey(0,0,4,2);
+        var chain=StagedLodRefinement.chain(coarse.spacing(),tiny);
+        require(chain.stream().map(k->Integer.numberOfTrailingZeros(k.spacing())).toList().equals(java.util.List.of(14,10,6)),"Large jumps must build only the required nested chain");
+        require(StagedLodRefinement.chain(256,new TileKey(0,0,32,1)).size()==3,"Single-sample targets must still make bounded progress using bridges of at least two samples");
+        require(StagedLodRefinement.chain(1024,target).isEmpty(),"Targets at least as wide as the old sample need no bridge");
+        var negative=new TileKey(-1,-1,1<<10,1<<9);
+        require(StagedLodRefinement.chain(1<<18,negative).equals(java.util.List.of(new TileKey(-1,-1,1<<14,1<<13))),"Negative bridge positions must use floor division");
+        var stages=new StagedLodRefinement();var previous=java.util.List.of(TileTransitions.Drawable.full(coarse));
+        var cached=new java.util.HashSet<>(java.util.Set.of(coarse,target));
+        var pending=stages.update(java.util.Set.of(target),previous,cached);
+        require(pending.blocked().contains(target)&&pending.owners().keySet().equals(java.util.Set.of(bridge)),"Even cached final geometry must wait for its mandatory bridge");
+        cached.add(bridge);
+        var ready=stages.update(java.util.Set.of(target),previous,cached);
+        require(ready.blocked().isEmpty()&&ready.bridges().contains(bridge)&&ready.owners().keySet().equals(java.util.Set.of(target)),"Only a GPU-resident bridge unlocks the next stage");
+        var resolved=TileTransitions.resolveDual(java.util.Set.of(coarse),java.util.Set.of(target),java.util.Set.of(coarse),cached,java.util.Set.of(),ready.bridges());
+        require(resolved.stream().anyMatch(d->d.key().equals(target))&&resolved.stream().anyMatch(d->d.key().equals(bridge)),"The bridge must remain around the final tile rather than clipping a fraction out of the original sample");
+        long area=0,bridgeArea=0;
+        for(var draw:resolved)for(var c:draw.clips()) {
+            long a=(long)(c.maxX()-c.minX())*(c.maxZ()-c.minZ());area+=a;
+            if(draw.key().equals(bridge))bridgeArea+=a;
+            if(draw.key().equals(coarse))require(c.minX()>=bridge.blocks()||c.minZ()>=bridge.blocks(),"No original coarse geometry may remain inside the replaced cell");
+        }
+        require(area==(long)coarse.blocks()*coarse.blocks()&&bridgeArea==(long)bridge.blocks()*bridge.blocks()-(long)target.blocks()*target.blocks(),"Cell replacement must preserve exact area and leave the bridge's remaining cells visible");
+        var sibling=new TileKey(4,5,1<<10,1<<9);
+        var shared=new StagedLodRefinement().update(java.util.Set.of(target,sibling),previous,java.util.Set.of(coarse));
+        require(shared.owners().size()==1&&shared.owners().get(bridge).equals(java.util.Set.of(target,sibling)),"Neighbouring goals must share one bridge and retain both priority owners");
+        var serial=new StagedLodRefinement();var held=new java.util.HashSet<>(java.util.Set.of(coarse,tiny));
+        for(int i=0;i<chain.size();i++) {
+            var step=serial.update(java.util.Set.of(tiny),previous,held);
+            require(step.blocked().contains(tiny)&&step.owners().keySet().equals(java.util.Set.of(chain.get(i))),"Downstream work must not run before the next mandatory bridge is GPU ready");
+            held.add(chain.get(i));
+        }
+        require(serial.update(java.util.Set.of(tiny),previous,held).blocked().isEmpty(),"The final goal must unlock after the complete chain");
+        require(serial.update(java.util.Set.of(),previous,held).owners().isEmpty(),"A replaced camera plan must release obsolete bridge dependencies");
+        var away=java.util.List.of(new TileTransitions.Drawable(coarse,java.util.List.of(new TileTransitions.Clip(1<<18,0,2<<18,1<<18))));
+        require(new StagedLodRefinement().update(java.util.Set.of(target),away,java.util.Set.of(coarse)).goals()==0,"Only actual coarse ownership clips may seed refinement, not a tile's hidden footprint");
+        var smallSource=new TileKey(0,0,1<<13,1<<8);
+        var smallGoal=new TileKey(0,0,1<<6,1<<5);
+        var inside=java.util.List.of(new TileTransitions.Drawable(smallSource,java.util.List.of(new TileTransitions.Clip(0,0,2048,8192))),new TileTransitions.Drawable(coarse,java.util.List.of(new TileTransitions.Clip(2048,0,4096,8192))));
+        var expanded=new StagedLodRefinement().update(java.util.Set.of(smallGoal),inside,java.util.Set.of(coarse,smallSource));
+        require(expanded.owners().keySet().stream().allMatch(k->k.blocks()==1<<18),"A bridge touching a coarser neighbouring owner must expand to cover a complete cell there too");
     }
 
     private static void checkIdleRefinements() {
@@ -229,7 +283,7 @@ public final class CoreCheck {
         require(imprecise.trigger(imprecise,zero)==null,"Float rotation matrices must not trigger zero-threshold replanning when unchanged");
         var key=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,1);
         var keys=new java.util.HashSet<dev.faraway.k7q4m9.lod.tiles.TileKey>();keys.add(key);var progress=new int[19][2];progress[0][0]=1;
-        var snapshot=new dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot(1,keys,keys,keys,null,0,0,0,false,0,0,0,0,progress,dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.Diagnostics.EMPTY,new java.util.ArrayList<>(keys),java.util.List.of(),java.util.List.of());
+        var snapshot=new dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot(1,keys,keys,keys,null,0,0,0,false,0,0,0,0,progress,dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.Diagnostics.EMPTY,new java.util.ArrayList<>(keys),java.util.List.of(),java.util.List.of(),keys,keys);
         keys.clear();progress[0][0]=9;snapshot.progress()[0][0]=7;
         require(snapshot.drawn().contains(key) && snapshot.drawableKeys().contains(key) && snapshot.progress()[0][0]==1,"Published snapshots must not change through caller-owned sets or progress arrays");
         try(var coordinator=new dev.faraway.k7q4m9.lod.planning.TileCoordinator()) {
@@ -289,11 +343,17 @@ public final class CoreCheck {
         var outlineSquares=java.util.List.of(new dev.faraway.k7q4m9.render.TileOutlines.Square(outlineTarget,0));
         var displayedChildren=new java.util.HashSet<dev.faraway.k7q4m9.lod.tiles.TileKey>();
         for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++)displayedChildren.add(new dev.faraway.k7q4m9.lod.tiles.TileKey(dx,dz,1,1));
-        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,displayedChildren).isEmpty(),"All displayed same-LOD children must hide their target outline");
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,displayedChildren.stream().map(TileTransitions.Drawable::full).toList()).isEmpty(),"All displayed same-LOD children must hide their target outline");
         displayedChildren.remove(new dev.faraway.k7q4m9.lod.tiles.TileKey(1,1,1,1));
-        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,displayedChildren).size()==1,"Partial target coverage must retain the outline");
-        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,java.util.Set.of(new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,2,2))).size()==1,"A displayed different LOD must retain the target outline");
-        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,java.util.Set.of(new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,1,4))).isEmpty(),"A larger displayed same-LOD tile must hide the outline");
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,displayedChildren.stream().map(TileTransitions.Drawable::full).toList()).size()==1,"Partial target coverage must retain the outline");
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,java.util.List.of(TileTransitions.Drawable.full(new TileKey(0,0,2,2)))).size()==1,"A displayed different LOD must retain the target outline");
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,java.util.List.of(TileTransitions.Drawable.full(new TileKey(0,0,1,4)))).isEmpty(),"A larger displayed same-LOD tile must hide the outline");
+        var clippedParent=new TileTransitions.Drawable(new TileKey(0,0,1,4),java.util.List.of(new TileTransitions.Clip(0,0,32,64)));
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,java.util.List.of(clippedParent)).size()==1,"A clipped same-LOD parent must not hide an incompletely covered goal");
+        var outside=new TileTransitions.Drawable(new TileKey(0,0,1,4),java.util.List.of(new TileTransitions.Clip(64,0,128,128)));
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,java.util.List.of(outside)).size()==1,"Clipped area outside the goal must not count as coverage");
+        var joined=java.util.List.of(clippedParent,TileTransitions.Drawable.full(new TileKey(1,0,1)),TileTransitions.Drawable.full(new TileKey(1,1,1)));
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(outlineSquares,joined).isEmpty(),"Disjoint applied parent clips and children must jointly cover the target");
 
         var direct=new dev.faraway.k7q4m9.lod.planning.DirectLodPlanner();
         var independentTile=new dev.faraway.k7q4m9.lod.tiles.TileKey(-2,3,4,2);
@@ -333,7 +393,7 @@ public final class CoreCheck {
         for(var square:previewSquares) levelsBySize.computeIfAbsent(square.region().blocks(),ignored -> new java.util.HashSet<>()).add(square.lod());
         require(levelsBySize.values().stream().anyMatch(levels -> levels.size()>1),"Preview must allow different LOD colors for the same SOT");
         require(previewSquares.stream().allMatch(square -> square.lod()>=Integer.numberOfTrailingZeros(square.region().sizeSpacing())-(square.lod()>=4?1:0) && square.lod()<=Integer.numberOfTrailingZeros(square.region().sizeSpacing())+1),"Preview SOT must preserve the near layout and allow far tile coalescing");
-        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(previewSquares,actualPreviewPlan.leaves()).isEmpty(),"Fully displayed tiles must hide planned LOD outlines");
+        require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(previewSquares,actualPreviewPlan.leaves().stream().map(TileTransitions.Drawable::full).toList()).isEmpty(),"Fully displayed tiles must hide planned LOD outlines");
 
         var root=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,64);
         var roots=java.util.Set.of(root);
@@ -423,6 +483,36 @@ public final class CoreCheck {
         dev.faraway.k7q4m9.lod.tiles.VoxelGeometryCheck.run();
     }
 
+    private static void checkDualPlans(){
+        var bg=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,2,2);var view=bg.child(0,0);
+        var regions=dev.faraway.k7q4m9.lod.generation.TileTransitions.resolveDual(java.util.Set.of(bg),java.util.Set.of(view),java.util.Set.of(bg),java.util.Set.of(bg,view),java.util.Set.of());
+        long area=0,viewArea=0;for(var region:regions)for(var clip:region.clips()){long n=(long)(clip.maxX()-clip.minX())*(clip.maxZ()-clip.minZ());area+=n;if(region.key().equals(view))viewArea+=n;}
+        require(area==4096&&viewArea==1024,"P0 must replace only its ready footprint without double drawing P1");
+        var overlay=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,1,2);
+        var complete=dev.faraway.k7q4m9.lod.generation.TileTransitions.resolveDual(java.util.Set.of(bg),java.util.Set.of(overlay),java.util.Set.of(bg),java.util.Set.of(bg,overlay),java.util.Set.of());
+        require(complete.size()==1&&complete.getFirst().key().equals(overlay),"P0 must own equal overlapping footprints");
+        var pending=dev.faraway.k7q4m9.lod.generation.TileTransitions.resolveDual(java.util.Set.of(bg),java.util.Set.of(overlay),java.util.Set.of(bg),java.util.Set.of(bg),java.util.Set.of());
+        require(pending.size()==1&&pending.getFirst().key().equals(bg),"Ready P1 must cover pending P0");
+        var mode=dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.VIEW_FIRST;
+        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(view,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),mode)==0,"View First must prioritize P0");
+        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(bg,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.REVERSE)==0,"Reverse must prioritize P1");
+        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(bg,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.NEAREST_FIRST)==0,"Nearest First must give both plans the same tier");
+        var defaults=dev.faraway.k7q4m9.client.LodSettings.defaults();require(defaults.lodLowerTolerance()==7&&defaults.lodUpperTolerance()==7&&defaults.generation().scheduler().backgroundRefine()==14&&defaults.generation().scheduler().backgroundCoarsen()==14,"Independent P0/P1 hysteresis defaults");
+        var roots=java.util.Set.of(new dev.faraway.k7q4m9.lod.tiles.TileKey(0,-1,16),new dev.faraway.k7q4m9.lod.tiles.TileKey(-1,-1,16));
+        var rotation=new org.joml.Matrix4f().rotationX((float)Math.toRadians(45));
+        var wide=new dev.faraway.k7q4m9.lod.planning.methods.ScreenSpaceLod(new org.joml.Matrix4f().perspective((float)Math.toRadians(70),1920f/1080,.05f,90000000).mul(rotation),0,100,0,0,1920,1080);
+        var zoom=new dev.faraway.k7q4m9.lod.planning.methods.ScreenSpaceLod(new org.joml.Matrix4f().perspective((float)Math.toRadians(2),1920f/1080,.05f,90000000).mul(rotation),0,100,0,0,1920,1080);
+        var scatter=new dev.faraway.k7q4m9.lod.planning.LodScatter.Config(0,4,0);
+        try(var coordinator=new dev.faraway.k7q4m9.lod.planning.TileCoordinator()){
+            var a=new dev.faraway.k7q4m9.lod.planning.TileCoordinator.Request(roots,0,100,0,0,128,1080,70,3,4096,4096,scatter,wide,7,7,70,14,14,true);
+            coordinator.update(a,false,5);var background=coordinator.backgroundPlan();
+            var b=new dev.faraway.k7q4m9.lod.planning.TileCoordinator.Request(roots,0,100,0,0,128,1080,2,3,4096,4096,scatter,zoom,7,7,70,14,14,true);
+            coordinator.update(b,false,5);
+            require(coordinator.backgroundPlan()==background,"Zoom-only changes must reuse P1 without recalculation");
+            for(var key:coordinator.viewPlan().leaves())require(zoom.intersects(key,0,128),"P0 must not request tiles wholly outside its frustum");
+            require(!coordinator.viewPlan().leaves().isEmpty(),"Zoomed P0 must keep visible targets");
+        }
+    }
     private static void checkTileTransitions() {
         var oldSameRegion=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,2,1);
         var newSameRegion=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,1,1);
@@ -549,7 +639,9 @@ public final class CoreCheck {
         require(first == planner.update(-2,-2,64,128), "Movement within a camera chunk reuses bounded coverage");
         boolean refused=false;
         try { planner.update(0,0,1_000_000,128); } catch(IllegalArgumentException expected) { refused=true; }
-        require(refused, "A huge flat-grid request must be refused before allocating its tile set");
+        if(TileKey.WORLD)require(!refused&&planner.update(0,0,1_000_000,128).size()==TileKey.WorldGrid.tileCount(),
+            "World-grid coverage must remain bounded by the fixed world roots regardless of render distance");
+        else require(refused, "A huge flat-grid request must be refused before allocating its tile set");
     }
 
     private static void checkMemorySettingsMigration() throws Exception {
@@ -557,9 +649,18 @@ public final class CoreCheck {
         var file=directory.resolve("faraway-lod.properties");
         var loader=net.fabricmc.loader.api.FabricLoader.getInstance();
         var config=loader.getClass().getDeclaredField("configDir");config.setAccessible(true);var previous=config.get(loader);config.set(loader,directory);
+        var launcherField=net.fabricmc.loader.impl.launch.FabricLauncherBase.class.getDeclaredField("launcher");launcherField.setAccessible(true);
+        var previousLauncher=launcherField.get(null);boolean[] development={true};
+        launcherField.set(null,java.lang.reflect.Proxy.newProxyInstance(CoreCheck.class.getClassLoader(),
+            new Class<?>[]{net.fabricmc.loader.impl.launch.FabricLauncher.class},(proxy,method,args)->{
+                if(method.getName().equals("isDevelopment"))return development[0];
+                throw new UnsupportedOperationException(method.getName());
+            }));
         dev.faraway.k7q4m9.client.LodSettings.Values original=null;
         try {
             original=dev.faraway.k7q4m9.client.LodSettings.get();
+            var defaults=dev.faraway.k7q4m9.client.LodSettings.defaults();
+            require(defaults.generation().progressiveTransitions()&&defaults.generation().commandCompaction(),"Progressive transitions and compaction must default to On");
             var load=dev.faraway.k7q4m9.client.LodSettings.class.getDeclaredMethod("load");load.setAccessible(true);
             var planSettings=new java.util.Properties();
             planSettings.setProperty("heapGiB","1");
@@ -676,8 +777,36 @@ public final class CoreCheck {
             dev.faraway.k7q4m9.client.LodSettings.setRenderDistance(128);
             var changed=dev.faraway.k7q4m9.client.LodSettings.get();
             require(changed.adaptiveLods() && changed.vramGiB()==1 && changed.showPlannedLods() && changed.previewMode()==3 && dev.faraway.k7q4m9.client.LodSettings.activeWorkers()==changed.workers(),"Distance changes must preserve Adaptive and VRAM; Max must use the worker limit");
+            development[0]=false;
+            require(!dev.faraway.k7q4m9.client.LodSettings.devToolsAvailable(),"Production must not expose DevTools");
+            var production=new java.util.Properties();
+            production.setProperty("samplePixels","1");production.setProperty("renderDistance","256");
+            production.setProperty("generationEffort","0");production.setProperty("generationPriority","REVERSE");
+            production.setProperty("heapGiB","1");production.setProperty("vramGiB","1");
+            production.setProperty("diskCache.codec","LZ4");production.setProperty("diskCache.level","3");
+            production.setProperty("diskCache.capacity","EXTENDED");production.setProperty("workers","invalid-hidden-value");
+            production.setProperty("progressiveTransitions","false");production.setProperty("commandCompaction","false");
+            production.setProperty("drawCalls","false");production.setProperty("p0RefineTolerance","bad");
+            production.setProperty("diskCache.readWorkers","4");production.setProperty("diskCache.detailsHud","true");
+            var release=readSettings(production,file,load);
+            require(release.samplePixels()==1&&release.renderDistance()==256&&release.performance()==0&&release.heapGiB()==1&&release.vramGiB()==1,
+                "Production must preserve Basic/Advanced settings despite invalid hidden preferences");
+            require(release.generation().priority()==dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.REVERSE,
+                "Production must preserve the Advanced generation priority");
+            var publicFields=java.util.Set.of("samplePixels","renderDistance","heapGiB","vramGiB","enabled","biomeBlendMaxLod","lodDistanceFog","performance","opaqueLeaves","adaptiveMaxLod","renderTiles","adaptiveLods","anisotropicFiltering","randomizedTextures","masterEnabled","planTiles","generation");
+            for(var field:release.getClass().getRecordComponents())if(!publicFields.contains(field.getName()))
+                require(field.getAccessor().invoke(release).equals(field.getAccessor().invoke(defaults)),"Hidden production default mismatch: "+field.getName());
+            var cache=dev.faraway.k7q4m9.client.LodSettings.diskCache();
+            require(cache.workers().equals(dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.DEFAULT.workers())&&!cache.detailsHud()
+                && cache.profile().equals(new dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.Profile(dev.faraway.k7q4m9.lod.cache.DiskCacheSettings.Codec.LZ4,3)),
+                "Production cache tools must use defaults while the public compression profile survives");
+            dev.faraway.k7q4m9.client.LodSettings.save(lowVram,cache);
+            require(dev.faraway.k7q4m9.client.LodSettings.get().generation().scheduler().equals(defaults.generation().scheduler()),
+                "Production save must normalize hidden options as well as load");
         } finally {
+            development[0]=true;
             if(original!=null)dev.faraway.k7q4m9.client.LodSettings.save(original);
+            launcherField.set(null,previousLauncher);
             config.set(loader,previous);java.nio.file.Files.deleteIfExists(file);java.nio.file.Files.deleteIfExists(directory);
         }
     }

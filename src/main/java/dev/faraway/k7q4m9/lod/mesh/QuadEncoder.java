@@ -48,41 +48,43 @@ public final class QuadEncoder implements TileMesh.Writer {
     @Override public void quad(int face,float x,float y,float z,float dx,float dy,float dz,int a,int b,int c,int d){
         int mode=shade,type=kind;shade=0;kind=0;
         if(face<0||face>5)throw new IllegalArgumentException("Invalid face");
-        float[] start={x,y,z},length={dx,dy,dz};int n=face/2,u=n==0?2:0,v=n==1?2:1;
-        if(length[u]<=0||length[v]<=0)return;
-        for(float value:new float[]{x,y,z,dx,dy,dz})if(!Float.isFinite(value))throw new IllegalArgumentException("Non-finite quad");
-        float step=n==1?quantum(spacing,dx,dz):quantum(spacing,length[u]),ys=n==1?1:quantum(1,dy);
+        int n=face/2,u=n==0?2:0,v=n==1?2:1;
+        float lengthU=u==0?dx:dz,lengthV=v==1?dy:dz;
+        if(lengthU<=0||lengthV<=0)return;
+        if(!Float.isFinite(x)||!Float.isFinite(y)||!Float.isFinite(z)||!Float.isFinite(dx)||!Float.isFinite(dy)||!Float.isFinite(dz))throw new IllegalArgumentException("Non-finite quad");
+        float step=n==1?quantum(spacing,dx,dz):quantum(spacing,lengthU,lengthU),ys=n==1?1:quantum(1,dy,dy);
         // Only the face plane matters on the normal axis; the owning-cell boundary is reconstructed.
-        float plane=start[n]+((face&1)!=0?length[n]:0);
-        start[n]=plane-((face&1)!=0?(n==1?ys:step):0);
-        if(yBase==null)yBase=(float)Math.floor(start[1]);
-        int width=exact(length[u]/step),height=exact(length[v]/(v==1?ys:step));
+        float plane=(n==0?x:n==1?y:z)+((face&1)!=0?(n==0?dx:n==1?dy:dz):0);
+        float normalStart=plane-((face&1)!=0?(n==1?ys:step):0);
+        if(n==0)x=normalStart;else if(n==1)y=normalStart;else z=normalStart;
+        if(yBase==null)yBase=(float)Math.floor(y);
+        int width=exact(lengthU/step),height=exact(lengthV/(v==1?ys:step));
+        var appearance=new Appearance(a,b,c,d,mode);
         for(int iv=0;iv<height;){
-            float[] p=start.clone();p[v]+=iv*(v==1?ys:step);
-            long yCell=(long)Math.floor((p[1]-yBase)/ys),zCell=(long)Math.floor(p[2]/step);
+            float py=y+(v==1?iv*ys:0),pz=z+(v==2?iv*step:0);
+            long yCell=(long)Math.floor((py-yBase)/ys),zCell=(long)Math.floor(pz/step);
             int h=Math.min(height-iv,Math.min(n==1?128:4096,(v==1?4096-Math.floorMod(yCell,4096):128-Math.floorMod(zCell,128))));
             for(int iu=0;iu<width;){
-                float[] q=p.clone();q[u]+=iu*step;
-                long xCell=(long)Math.floor(q[0]/step),zzCell=(long)Math.floor(q[2]/step),yyCell=(long)Math.floor((q[1]-yBase)/ys);
+                float qx=x+(u==0?iu*step:0),qz=pz+(u==2?iu*step:0);
+                long xCell=(long)Math.floor(qx/step),zzCell=(long)Math.floor(qz/step),yyCell=(long)Math.floor((py-yBase)/ys);
                 int w=Math.min(width-iu,Math.min(128,128-Math.floorMod(u==0?xCell:zzCell,128)));
-                var frame=new Frame(Math.floorDiv(xCell,128)*128f*step+(q[0]-xCell*step),yBase+Math.floorDiv(yyCell,4096)*4096f*ys+(q[1]-yBase-yyCell*ys),Math.floorDiv(zzCell,128)*128f*step+(q[2]-zzCell*step),step,ys,type);
-                var appearance=new Appearance(a,b,c,d,mode);var part=current.get(frame);
+                var frame=new Frame(Math.floorDiv(xCell,128)*128f*step+(qx-xCell*step),yBase+Math.floorDiv(yyCell,4096)*4096f*ys+(py-yBase-yyCell*ys),Math.floorDiv(zzCell,128)*128f*step+(qz-zzCell*step),step,ys,type);
+                var part=current.get(frame);
                 if(part==null || (!part.appearances.containsKey(appearance)&&part.appearances.size()>=Math.min(65536,MeshUpload.maxPaletteEntries))){part=new Part(frame);parts.add(part);current.put(frame,part);}
-                int id=part.appearances.computeIfAbsent(appearance,ignored->partSize(current.get(frame)));
+                var known=part.appearances.get(appearance);int id=known==null?part.appearances.size():known;if(known==null)part.appearances.put(appearance,id);
                 long word=(long)Math.floorMod(xCell,128)|((long)Math.floorMod(zzCell,128)<<7)|((long)Math.floorMod(yyCell,4096)<<14)|((long)(w-1)<<26)|((long)(h-1)<<33)|((long)face<<45)|((long)id<<48);
                 float relativePlane=plane-(n==0?frame.x:n==1?frame.y:frame.z);
                 part.groups.computeIfAbsent(new Plane(face,relativePlane*((face&1)==0?-1:1)),ignored->new LongArrayList()).add(word);part.count++;
-                float bottom=n==1?plane:q[1],top=n==1?plane:q[1]+h*ys;part.low=Math.min(part.low,bottom);part.high=Math.max(part.high,top);
+                float bottom=n==1?plane:py,top=n==1?plane:py+h*ys;part.low=Math.min(part.low,bottom);part.high=Math.max(part.high,top);
                 iu+=w;
             }
             iv+=h;
         }
     }
-    private static int partSize(Part part){return part.appearances.size();}
     private static int exact(float value){if(value<1||value>Integer.MAX_VALUE||value!=Math.rint(value))throw new IllegalArgumentException("Invalid quad extent: "+value);return (int)value;}
-    private static float quantum(float initial,float... values){
+    private static float quantum(float initial,float first,float second){
         float step=initial;
-        for(;;){boolean fits=true;for(float value:values)if(value/step!=Math.rint(value/step)){fits=false;break;}if(fits)return step;step*=.5f;if(step<0x1p-20f)throw new IllegalArgumentException("Quad precision exceeds float geometry contract");}
+        for(;;){if(first/step==Math.rint(first/step)&&second/step==Math.rint(second/step))return step;step*=.5f;if(step<0x1p-20f)throw new IllegalArgumentException("Quad precision exceeds float geometry contract");}
     }
     @Override public TileMesh finish(TileKey key,byte[] fallback,byte[] water,int minY,int maxY){
         if(fallback.length!=0||water.length!=0)throw new IllegalArgumentException("Quad producers must not expand triangles");

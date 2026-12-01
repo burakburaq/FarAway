@@ -203,7 +203,7 @@ public final class RenderProfile {
             FarAwayClient.LOGGER.warn("FarAway GPU timestamps unavailable; CPU profiling remains active",failure);
             release();
         }
-        private void release() { var old=pool; pool=null; if(old!=null) RenderSystem.queueFencedTask(old::close); }
+        private void release() { var old=pool; pool=null; if(old!=null) dev.faraway.k7q4m9.render.GpuRetirement.defer(old::close); }
         public void reset() { release(); java.util.Arrays.fill(pending,false); active=-1; frame=0; unavailable=false; }
     }
 
@@ -219,6 +219,7 @@ public final class RenderProfile {
             for(var bean:ManagementFactory.getGarbageCollectorMXBeans()) if(bean instanceof NotificationEmitter emitter) {
                 try {
                     emitter.addNotificationListener((notification,handback) -> {
+                        if(!dev.faraway.k7q4m9.client.LodSettings.active())return;
                         if(!GarbageCollectionNotificationInfo.GARBAGE_COLLECTION_NOTIFICATION.equals(notification.getType())) return;
                         var info=GarbageCollectionNotificationInfo.from((javax.management.openmbean.CompositeData)notification.getUserData());
                         var gc=info.getGcInfo();

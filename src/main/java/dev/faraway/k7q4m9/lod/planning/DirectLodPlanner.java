@@ -14,15 +14,22 @@ import java.util.List;
 /** Plans leaf tiles directly from projected sample spacing, without generating ancestors. */
 public final class DirectLodPlanner {
     private ScreenSpaceLod projection;
+    private java.util.function.Predicate<TileKey> coverage=key->true;
+    public void setCoverage(java.util.function.Predicate<TileKey> value){coverage=value;}
     public void setProjection(ScreenSpaceLod value) { projection=value; }
     private final java.util.Map<TileKey,Integer> history=new java.util.HashMap<>();
     private int lowerTolerance,upperTolerance;
     public void setHistory(Set<TileKey> previous,int lower,int upper) {
         lowerTolerance=lower;upperTolerance=upper;history.clear();
-        for(var tile:previous) {
-            int lod=Integer.numberOfTrailingZeros(tile.spacing());
-            for(var region=new TileKey(tile.x(),tile.z(),tile.sizeSpacing());;region=new TileKey(Math.floorDiv(region.x(),2),Math.floorDiv(region.z(),2),region.sizeSpacing()*2)) {
-                history.merge(region,lod,Math::min);if(region.sizeSpacing()==262144)break;
+        for(var tile:previous)history.put(new TileKey(tile.x(),tile.z(),tile.sizeSpacing()),Integer.numberOfTrailingZeros(tile.spacing()));
+        for(int size=1;size<262144;size*=2){
+            var parents=new java.util.HashSet<TileKey>();
+            for(var key:history.keySet())if(key.sizeSpacing()==size)parents.add(new TileKey(Math.floorDiv(key.x(),2),Math.floorDiv(key.z(),2),size*2));
+            for(var parent:parents){int min=18;boolean complete=true;
+                for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++){
+                    var lod=history.get(new TileKey(parent.x()*2+dx,parent.z()*2+dz,size));if(lod==null)complete=false;else min=Math.min(min,lod);
+                }
+                if(complete)history.putIfAbsent(parent,min);
             }
         }
     }
@@ -62,7 +69,7 @@ public final class DirectLodPlanner {
         var distance=new DistanceLod(x,y,z,minY,maxY,scale);
         LodMethod method=projection==null?distance:projection.withFallback(distance);
         var leaves=new LinkedHashSet<TileKey>();
-        for(var root:roots) if(intersects(root,x,z,radiusBlocks)) leaves.add(root);
+        for(var root:roots) if(intersects(root,x,z,radiusBlocks)&&coverage.test(root)) leaves.add(root);
         var candidates=new PriorityQueue<Candidate>(Comparator.comparingDouble(Candidate::distance)
             .thenComparingInt(c -> -c.key().spacing()).thenComparingInt(c -> c.key().x()).thenComparingInt(c -> c.key().z()));
         for(var root:leaves) offer(candidates,root,distance,method,samplePixels);
@@ -72,7 +79,7 @@ public final class DirectLodPlanner {
             if(!leaves.remove(parent)) continue;
             for(int dz=0;dz<2;dz++) for(int dx=0;dx<2;dx++) {
                 var child=parent.child(dx,dz);
-                if(!intersects(child,x,z,radiusBlocks)) continue;
+                if(!intersects(child,x,z,radiusBlocks)||!coverage.test(child)) continue;
                 leaves.add(child);
                 offer(candidates,child,distance,method,samplePixels);
             }
@@ -93,7 +100,7 @@ public final class DirectLodPlanner {
         ordered.sort(Comparator.comparingDouble((TileKey key) -> distance.distance(key))
             .thenComparingInt(TileKey::spacing).thenComparingInt(TileKey::x).thenComparingInt(TileKey::z));
         var refinements=new java.util.HashMap<TileKey,TileKey>();
-        if(!budgetLimited&&projection!=null&&!history.isEmpty()&&upperTolerance>0)for(var tile:leaves){
+        if(!budgetLimited&&!history.isEmpty()&&upperTolerance>0)for(var tile:leaves){
             int held=Integer.numberOfTrailingZeros(tile.spacing()),raw=select(tile,method.allowed(tile,samplePixels));
             // Only an actual hysteresis hold qualifies; budget-deferred and normally coarse tiles do not.
             if(raw<held&&allowedLod(tile,method,samplePixels)>=held&&held>0)
@@ -137,7 +144,7 @@ public final class DirectLodPlanner {
     private int allowedLod(TileKey key,LodMethod method,double pixels) {
         double allowed=method.allowed(key,pixels);
         int selected=select(key,allowed);
-        if(projection==null || history.isEmpty())return selected;
+        if(history.isEmpty())return selected;
         Integer previous=null;
         for(var region=new TileKey(key.x(),key.z(),key.sizeSpacing());;region=new TileKey(Math.floorDiv(region.x(),2),Math.floorDiv(region.z(),2),region.sizeSpacing()*2)) {
             previous=history.get(region);if(previous!=null || region.sizeSpacing()==262144)break;

@@ -32,6 +32,7 @@ final class ClientSession implements AutoCloseable {
     private final java.util.Map<Path,CompletableFuture<Void>> closingCaches=new java.util.HashMap<>();
     private long worldSession;
     private boolean autoStarted,closed;
+    private boolean enabled=LodSettings.active();
     private CompletableFuture<Void> cacheClear;
     private boolean observedGpuSampling=LodSettings.get().gpuSurfaceSampling();
     private boolean observedGpuUnavailable;
@@ -42,19 +43,38 @@ final class ClientSession implements AutoCloseable {
         return preview;
     }
 
+    void setEnabled(boolean value) {
+        if(closed || enabled==value)return;
+        enabled=value;
+        if(!value) {
+            worldSession++;worldResources=null;level=null;autoStarted=false;
+            CompressionTest.cancel();Freecam.disable();
+            preview.close();
+            if(diskCache!=null)diskCache.suspend();
+            closeDiskCache();GpuSurfaceSampler.close();
+            RenderProfile.INSTANCE.reset();
+        } else {
+            changeLevel(Minecraft.getInstance().level);
+            autoStarted=false;
+        }
+    }
+
     void register(Consumer<Minecraft> onLevelChanged) {
         preview.register();
         ResourceLoader.get(PackType.CLIENT_RESOURCES).registerReloadListener(
             Identifier.parse("faraway:render_revision"),
             (ResourceManagerReloadListener) resources -> {
+                if(!LodSettings.active())return;
                 var client=Minecraft.getInstance();
                 client.execute(() -> reloadTextures(client));
             });
         ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client,next) -> {
-            if(!closed && changeLevel(next)) onLevelChanged.accept(client);
+            if(!closed && LodSettings.active() && changeLevel(next)) onLevelChanged.accept(client);
         });
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             if(closed) return;
+            if(enabled!=LodSettings.active())setEnabled(LodSettings.active());
+            if(!enabled)return;
             // Returning to the title screen can clear client.level without firing the level-change event.
             if(changeLevel(client.level)) onLevelChanged.accept(client);
             tick(client);
@@ -90,7 +110,7 @@ final class ClientSession implements AutoCloseable {
 
     private LodDiskCache localCache(Minecraft client) {
         var server=client.getSingleplayerServer();
-        if(server==null || client.level==null)return null;
+        if(!enabled || server==null || client.level==null)return null;
         var save=server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
         if(!save.equals(cacheSave)) {
             closeDiskCache();
@@ -140,7 +160,7 @@ final class ClientSession implements AutoCloseable {
     }
 
     private void reloadTextures(Minecraft client) {
-        if(closed) return;
+        if(closed || !enabled || !LodSettings.active()) return;
         boolean resume=preview.isStreaming();
         int radius=preview.metrics().radiusChunks();
         clearTiles();
@@ -175,7 +195,7 @@ final class ClientSession implements AutoCloseable {
             preview.close();
             autoStarted=false;
         }
-        if((settings.enabled() || settings.renderTiles()) && !Boolean.getBoolean("faraway.streamingSmoke")
+        if((settings.enabled() || settings.renderTiles() || settings.planTiles()) && !Boolean.getBoolean("faraway.streamingSmoke")
             && level!=null && client.player!=null && client.getSingleplayerServer()!=null && !autoStarted) {
             autoStarted=true;
             FarAwayClient.LOGGER.info("Automatically starting FarAway world coverage for session {}",worldSession);
@@ -184,7 +204,7 @@ final class ClientSession implements AutoCloseable {
     }
 
     void startCoverage(Minecraft client,int radius) {
-        if(closed || clearingDiskCache()) return;
+        if(closed || !enabled || !LodSettings.active() || clearingDiskCache()) return;
         if(TileKey.WORLD && preview.isStreaming()) {
             preview.setRadius(radius);
             FarAwayClient.LOGGER.info("FarAway draw radius changed to {} chunks; resident LODs retained",radius);
@@ -197,7 +217,7 @@ final class ClientSession implements AutoCloseable {
         long token=preview.reset(), expectedSession=worldSession;
         server.submit(() -> WorldDefinition.capture(Objects.requireNonNull(server.getLevel(dimension))))
             .whenComplete((world,failure) -> client.execute(() -> {
-                if(closed || client.level!=activeLevel || worldSession!=expectedSession || preview.epoch()!=token) return;
+                if(closed || !enabled || !LodSettings.active() || client.level!=activeLevel || worldSession!=expectedSession || preview.epoch()!=token) return;
                 if(failure!=null) { FarAwayClient.LOGGER.error("Terrain start rejected",failure); return; }
                 var cache=localCache(client);
                 var clientResources=client.getResourceManager();

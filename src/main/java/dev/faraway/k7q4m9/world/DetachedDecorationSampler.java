@@ -75,6 +75,13 @@ public final class DetachedDecorationSampler {
         return generate(key,true,false,cancelled);
     }
 
+    private boolean endTrees=true,endStructures=true;
+    public Result generateEndRegion(TileKey key,boolean structures,boolean trees,BooleanSupplier cancelled) {
+        if(world.terrainShape()!=WorldDefinition.TerrainShape.END)throw new IllegalStateException("End feature options on a different dimension");
+        if(endTrees!=trees || endStructures!=structures){endTrees=trees;endStructures=structures;biomeTrees.clear();}
+        return generate(key,structures,true,cancelled);
+    }
+
     public Result generateTreeRegion(TileKey key,boolean includeStructures,BooleanSupplier cancelled) {
         return generate(key,includeStructures,true,cancelled);
     }
@@ -266,8 +273,9 @@ public final class DetachedDecorationSampler {
 
     private boolean dimensionFeature(String id) {
         return switch(world.terrainShape()) {
-            case END -> id.equals("minecraft:chorus_plant") || id.equals("minecraft:end_island_decorated")
-                || id.equals("minecraft:end_gateway_return");
+            case END -> id.equals("minecraft:end_island_decorated")
+                || endTrees && id.equals("minecraft:chorus_plant")
+                || endStructures && (id.equals("minecraft:end_spike") || id.equals("minecraft:end_gateway_return"));
             case NETHER -> id.equals("minecraft:crimson_fungi") || id.equals("minecraft:warped_fungi")
                 || id.equals("minecraft:basalt_pillar") || id.equals("minecraft:large_basalt_columns")
                 || id.equals("minecraft:small_basalt_columns") || id.equals("minecraft:glowstone")

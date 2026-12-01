@@ -51,8 +51,10 @@ public final class DetachedTerrainCache {
                     var built=build.get();
                     var source=built.getSections();
                     var sections=new LevelChunkSection[source.length];
-                    for(int i=0;i<source.length;i++) sections[i]=source[i].copy();
-                    Heightmap.primeHeightmaps(built,MAPS);
+                    // The producer transfers its private scratch chunk; only consumers need mutable copies.
+                    System.arraycopy(source,0,sections,0,source.length);
+                    var missing=java.util.EnumSet.copyOf(MAPS);missing.removeIf(built::hasPrimedHeightmap);
+                    if(!missing.isEmpty())Heightmap.primeHeightmaps(built,missing);
                     var heightmaps=new java.util.EnumMap<Heightmap.Types,long[]>(Heightmap.Types.class);
                     for(var type:MAPS) heightmaps.put(type,built.getOrCreateHeightmapUnprimed(type).getRawData().clone());
                     snapshot=new Snapshot(sections,heightmaps);
@@ -76,7 +78,8 @@ public final class DetachedTerrainCache {
             throw error;
         }
         var sections=new LevelChunkSection[snapshot.sections().length];
-        for(int i=0;i<sections.length;i++) sections[i]=snapshot.sections()[i].copy();
+        for(int i=0;i<sections.length;i++){var section=snapshot.sections()[i];sections[i]=section.hasOnlyAir()
+            ?new LevelChunkSection(containers.createForBlockStates(),section.getBiomes().copy()):section.copy();}
         var result=new ProtoChunk(pos,UpgradeData.EMPTY,sections,new ProtoChunkTicks<>(),new ProtoChunkTicks<>(),world.heights(),containers,null);
         result.setPersistedStatus(ChunkStatus.TERRAIN);
         for(var type:MAPS) result.setHeightmap(type,snapshot.heightmaps().get(type));
@@ -97,9 +100,10 @@ public final class DetachedTerrainCache {
         public static ProtoChunk build(ProtoChunk target,WorldTerrainSampler sampler,BooleanSupplier cancelled) {
             var pos=new BlockPos.MutableBlockPos();int min=sampler.minY(),max=sampler.maxY();
             int ox=target.getPos().x()*16,oz=target.getPos().z()*16;
+            var columns=sampler.placementColumns(target.getPos(),cancelled);
             for(int z=0;z<16;z++) for(int x=0;x<16;x++) {
                 if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
-                var column=sampler.placementColumn(ox+x,oz+z);
+                var column=columns[z*16+x];
                 var sample=column.sample();
                 int terrainY=sample.terrainTopY();
                 if(sample.terrain()) {

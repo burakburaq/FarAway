@@ -46,6 +46,7 @@ abstract class CameraMixin {
     }
     @Inject(method="extractRenderState",at=@At("TAIL"))
     private void farawayRange(CameraRenderState state,DeltaTracker delta,CallbackInfo ci) {
+        if(!dev.faraway.k7q4m9.client.LodSettings.active())return;
         int distance=FarAwayView.distanceBlocks;
         var shape=dev.faraway.k7q4m9.client.Freecam.frustum();
         if(shape!=null) {

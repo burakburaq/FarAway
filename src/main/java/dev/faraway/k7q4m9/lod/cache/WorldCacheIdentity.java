@@ -24,6 +24,7 @@ public final class WorldCacheIdentity {
     public static String compute(WorldDefinition world,ResourceManager server,ResourceManager client) throws IOException {
         var hash=sha256();
         add(hash,GENERATION_SCHEMA);
+        if(world.terrainShape()==WorldDefinition.TerrainShape.END)add(hash,"end-cells-2");
         add(hash,world.sourceLevel().dimension().identifier().toString());
         add(hash,world.seed()+":"+world.heights().getMinY()+":"+world.heights().getHeight());
         add(hash,ChunkGenerator.CODEC.encodeStart(RegistryOps.create(JsonOps.INSTANCE,world.registries()),world.generator()).getOrThrow().toString());

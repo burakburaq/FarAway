@@ -17,6 +17,7 @@ public final class GpuSurfaceSampler {
     private GpuSurfaceSampler() {}
     public static boolean unavailable() { return unsupported; }
     public static Measurement sample(int x,int z,int width,int depth,int spacing,long seed,int min,int max,int sea,BooleanSupplier cancelled) {
+        if(!dev.faraway.k7q4m9.client.LodSettings.active())throw new CancellationException();
         if(unsupported) return null;
         var future=new CompletableFuture<Measurement>();
         var job=new Job(x,z,width,depth,spacing,seed,min,max,sea,System.nanoTime(),future);

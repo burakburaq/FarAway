@@ -14,6 +14,7 @@ public final class Diagnostics {
         UPLOAD("GPU upload submission (CPU)",Domain.TASK), GPU_UPLOAD("GPU upload transfer",Domain.TASK),
         SCHEDULER("Scheduler",Domain.TASK), MESH("Mesh generation",Domain.TASK), READBACK("Hi-Z readback (CPU)",Domain.TASK),
         PYRAMID("Hi-Z depth pyramid",Domain.GPU), OCCLUSION("Occlusion culling",Domain.GPU),
+        COMPACTION("Draw command compaction",Domain.GPU), COMMAND_READBACK("Command statistics readback (CPU)",Domain.TASK),
         COMMANDS("Backface / draw commands",Domain.GPU), OPAQUE("Opaque rendering + commands",Domain.GPU),
         FRUSTUM("Frustum selection (CPU)",Domain.TASK);
         public final String label;public final Domain domain;

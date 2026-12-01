@@ -32,10 +32,10 @@ public final class ExistingTreeBlocks {
     private record Chunk(int minY,LevelChunkSection[] sections,long version) {}
     private static final Map<ServerLevel,java.util.List<java.lang.ref.WeakReference<Storage>>> OWNERS=new java.util.WeakHashMap<>();
     public static void changed(net.minecraft.world.level.Level level,BlockPos pos,BlockState old,BlockState state) {
-        if(!(level instanceof ServerLevel server)||old==null||old==state||!isTree(old)&&!isTree(state))return;
+        if(!(level instanceof ServerLevel server)||old==null||old==state)return;
         var targets=new java.util.ArrayList<Storage>();
         synchronized(OWNERS){var list=OWNERS.get(server);if(list!=null)list.removeIf(ref->{var storage=ref.get();if(storage!=null)targets.add(storage);return storage==null;});}
-        for(var storage:targets)storage.invalidate(ChunkPos.pack(pos.getX()>>4,pos.getZ()>>4));
+        for(var storage:targets)if(storage.whole||isTree(old)||isTree(state))storage.invalidate(ChunkPos.pack(pos.getX()>>4,pos.getZ()>>4));
     }
     private final Map<Long,Chunk> chunks;
 
@@ -51,6 +51,8 @@ public final class ExistingTreeBlocks {
         private final PalettedContainerFactory containers;
         private final LinkedHashMap<Long,Read> cache=new LinkedHashMap<>(64,.75f,true);
         private final AtomicBoolean readFailureLogged=new AtomicBoolean();
+        private final boolean whole;
+        private final java.util.concurrent.atomic.AtomicLong revision=new java.util.concurrent.atomic.AtomicLong();
         private record Live(CompletableFuture<Chunk> future,long created) {}
         private record Snapshot(java.lang.ref.WeakReference<net.minecraft.world.level.chunk.LevelChunk> source,long revision,Chunk chunk) {}
         private final LinkedHashMap<Long,Live> live=new LinkedHashMap<>(64,.75f,true);
@@ -61,6 +63,10 @@ public final class ExistingTreeBlocks {
         private volatile boolean closed;
 
         public Storage(WorldDefinition world) {
+            this(world,false);
+        }
+        public Storage(WorldDefinition world,boolean whole) {
+            this.whole=whole;
             level=world.sourceLevel();
             containers=PalettedContainerFactory.create(world.registries());
             synchronized(OWNERS){OWNERS.computeIfAbsent(level,ignored->new java.util.ArrayList<>()).add(new java.lang.ref.WeakReference<>(this));}
@@ -87,7 +93,7 @@ public final class ExistingTreeBlocks {
             }
             if(schedule)level.getServer().execute(this::capturePending);
             return CompletableFuture.allOf(loaded.values().toArray(CompletableFuture[]::new)).thenCompose(ignored->{
-            if(work!=null)work.add(Phase.TREE_LIVE_READ,System.nanoTime()-liveStart);
+            if(work!=null)work.add(whole?Phase.SOURCE_LIVE_READ:Phase.TREE_LIVE_READ,System.nanoTime()-liveStart);
             check(cancelled);if(closed)throw new CancellationException();
             var chunks=new HashMap<Long,Chunk>();
             loaded.forEach((key,future)->{var chunk=future.getNow(null);if(chunk!=null)chunks.put(key,chunk);});
@@ -101,7 +107,7 @@ public final class ExistingTreeBlocks {
             }
             long diskStart=System.nanoTime();
             return CompletableFuture.allOf(reads.values().toArray(CompletableFuture[]::new)).thenApply(ready->{
-                if(work!=null&&!reads.isEmpty())work.add(Phase.TREE_DISK_READ,System.nanoTime()-diskStart);
+                if(work!=null&&!reads.isEmpty())work.add(whole?Phase.SOURCE_DISK_READ:Phase.TREE_DISK_READ,System.nanoTime()-diskStart);
                 for(var entry:reads.entrySet()) {
                     check(cancelled);
                     entry.getValue().join().ifPresent(chunk -> chunks.put(entry.getKey(),chunk));
@@ -118,13 +124,13 @@ public final class ExistingTreeBlocks {
                 if(closed)throw new CancellationException();
                 var pos=ChunkPos.unpack(entry.getKey());var chunk=level.getChunkSource().getChunkNow(pos.x(),pos.z());
                 if(chunk==null){entry.getValue().complete(null);continue;}
-                long revision=chunk instanceof dev.faraway.k7q4m9.render.VanillaCoverage.ChunkBorderRevision r?r.faraway$treeRevision():Long.MIN_VALUE;
+                long revision=chunk instanceof dev.faraway.k7q4m9.render.VanillaCoverage.ChunkBorderRevision r?(whole?r.faraway$stateRevision():r.faraway$treeRevision()):Long.MIN_VALUE;
                 Snapshot old;synchronized(this){old=snapshots.get(entry.getKey());}
                 if(old!=null&&old.source().get()==chunk&&revision!=Long.MIN_VALUE&&old.revision()==revision){entry.getValue().complete(old.chunk());continue;}
                 var sections=new LevelChunkSection[chunk.getSections().length];
                 for(int i=0;i<sections.length;i++) {
                     var section=chunk.getSection(i);
-                    if(hasTrees(section)) sections[i]=section.copy();
+                    if(whole||hasTrees(section)) sections[i]=section.copy();
                 }
                 var snapshot=new Chunk(chunk.getMinY(),sections,SNAPSHOTS.incrementAndGet());
                 synchronized(this){snapshots.put(entry.getKey(),new Snapshot(new java.lang.ref.WeakReference<>(chunk),revision,snapshot));trimLive();}
@@ -135,7 +141,9 @@ public final class ExistingTreeBlocks {
             while(snapshots.size()>CACHE_LIMIT)snapshots.remove(snapshots.keySet().iterator().next());
             var it=live.entrySet().iterator();while(live.size()>CACHE_LIMIT&&it.hasNext())if(it.next().getValue().future().isDone())it.remove();
         }
-        private synchronized void invalidate(long chunk){if(closed)return;cache.remove(chunk);live.remove(chunk);snapshots.remove(chunk);dirty.add(chunk);}
+        private synchronized void invalidate(long chunk){if(closed)return;cache.remove(chunk);live.remove(chunk);snapshots.remove(chunk);dirty.add(chunk);revision.incrementAndGet();}
+        public void chunkAvailabilityChanged(long chunk){invalidate(chunk);}
+        public long revision(){return revision.get();}
         public boolean hasChanges(){return !dirty.isEmpty();}
         public java.util.Set<Long> drainChanges(){var result=new java.util.HashSet<Long>();for(var key:dirty)if(dirty.remove(key))result.add(key);return result;}
 
@@ -170,7 +178,7 @@ public final class ExistingTreeBlocks {
             for(var section:data.sectionData()) {
                 int index=section.y()-minSection;
                 var blocks=section.chunkSection();
-                if(index>=0 && index<sections.length && hasTrees(blocks)) sections[index]=blocks;
+                if(index>=0 && index<sections.length && (whole||hasTrees(blocks))) sections[index]=blocks;
             }
             return Optional.of(new Chunk(level.getMinY(),sections,SNAPSHOTS.incrementAndGet()));
         }
@@ -183,6 +191,10 @@ public final class ExistingTreeBlocks {
     }
 
     public boolean contains(BlockPos pos) { return chunks.containsKey(ChunkPos.pack(pos.getX()>>4,pos.getZ()>>4)); }
+    public boolean hasChunk(int x,int z){return chunks.containsKey(ChunkPos.pack(x>>4,z>>4));}
+    public BlockState state(int x,int y,int z){var chunk=chunks.get(ChunkPos.pack(x>>4,z>>4));if(chunk==null)return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();int section=Math.floorDiv(y-chunk.minY(),16);if(section<0||section>=chunk.sections().length||chunk.sections()[section]==null)return net.minecraft.world.level.block.Blocks.AIR.defaultBlockState();return chunk.sections()[section].getBlockState(x&15,y&15,z&15);}
+    public net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome(int x,int y,int z){var c=chunks.get(ChunkPos.pack(x>>4,z>>4));if(c==null)return null;int i=Math.floorDiv(y-c.minY(),16);return i>=0&&i<c.sections().length&&c.sections()[i]!=null?c.sections()[i].getNoiseBiome((x>>2)&3,(y>>2)&3,(z>>2)&3):null;}
+    public int topY(int x,int z){var c=chunks.get(ChunkPos.pack(x>>4,z>>4));if(c==null)throw new IllegalArgumentException("Missing source chunk");for(int i=c.sections().length-1;i>=0;i--){var section=c.sections()[i];if(section==null||section.hasOnlyAir())continue;for(int y=15;y>=0;y--)if(!section.getBlockState(x&15,y,z&15).isAir())return c.minY()+i*16+y;}return c.minY()-1;}
     public long fingerprint(){long value=0;for(var e:chunks.entrySet())value+=VegetationField.hash(e.getValue().version(),(int)(long)e.getKey(),(int)(e.getKey()>>>32));return value;}
     public long heapBytes(){long n=128+64L*chunks.size();for(var c:chunks.values()){n+=32+8L*c.sections().length;for(var section:c.sections())if(section!=null)n+=65536;}return n;}
 

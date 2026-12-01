@@ -2,7 +2,7 @@ package dev.faraway.k7q4m9.lod.tiles;
 
 public record TileKey(int x, int z, int spacing, int sizeSpacing) {
     public static final int CELLS = 32;
-    public static final boolean WORLD = Boolean.getBoolean("faraway.worldGrid");
+    public static final boolean WORLD = Boolean.parseBoolean(System.getProperty("faraway.worldGrid","true"));
     public static final int SPACING = WORLD ? WorldGrid.SPACING : 16;
     public static final int BLOCKS = CELLS * SPACING;
     public TileKey(int x, int z) { this(x,z,SPACING); }

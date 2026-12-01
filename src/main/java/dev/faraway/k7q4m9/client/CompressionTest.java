@@ -28,6 +28,7 @@ public final class CompressionTest {
     }
 
     static int start(Minecraft client,ClientSession session,boolean writeOnly,Consumer<Component> feedback,Consumer<String> error) {
+        if(!LodSettings.active()){error.accept("FarAway is disabled.");return 0;}
         if(session.clearingDiskCache()) { error.accept("FarAway is clearing the disk cache.");return 0; }
         if(active!=null) { error.accept("A compression test is already running.");return 0; }
         var server=client.getSingleplayerServer();

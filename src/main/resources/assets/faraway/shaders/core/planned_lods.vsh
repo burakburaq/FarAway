@@ -20,10 +20,12 @@ void main() {
     int sot = int((PackedHigh >> 14u) & 31u);
     int lod = int((PackedHigh >> 19u) & 31u);
 
-    const vec2 corners[4] = vec2[4](vec2(0, 0), vec2(1, 1), vec2(1, 0), vec2(0, 1));
+    const vec2 corners[8] = vec2[8](
+        vec2(0, 0), vec2(1, 0), vec2(1, 0), vec2(1, 1),
+        vec2(1, 1), vec2(0, 1), vec2(0, 1), vec2(0, 0));
     ivec2 chunkOffset = ivec2(signedChunk(x), signedChunk(z)) - ivec2(TextureMat[0].xy);
     float size = float(32 << sot);
-    vec2 local = vec2(chunkOffset * 16) + size * corners[gl_VertexIndex];
+    vec2 local = vec2(chunkOffset * 16) + size * mix(vec2(0.05), vec2(0.95), corners[gl_VertexIndex]);
     gl_Position = ProjMat * ModelViewMat * vec4(local.x, 0.0, local.y, 1.0);
 
     uint rgb = LodColors[lod >> 2][lod & 3];

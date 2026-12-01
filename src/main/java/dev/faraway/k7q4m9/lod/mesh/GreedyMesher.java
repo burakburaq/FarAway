@@ -64,6 +64,15 @@ public final class GreedyMesher {
     public static final class Faces {
         private record Group(int face,int plane,int material,int color) {}
         private final HashMap<Group,HashSet<Long>> groups=new HashMap<>();
+        private static final class Spans {final java.util.TreeMap<Integer,it.unimi.dsi.fastutil.ints.IntArrayList> edges=new java.util.TreeMap<>();int min=Integer.MAX_VALUE,max=Integer.MIN_VALUE;
+            void add(int u,int v,int w,int h){min=Math.min(min,u);max=Math.max(max,u+w);edge(v,u,w,1);edge(v+h,u,w,-1);}
+            void edge(int y,int u,int w,int sign){var list=edges.computeIfAbsent(y,k->new it.unimi.dsi.fastutil.ints.IntArrayList());list.add(u);list.add(w);list.add(sign);}
+        }
+        private final HashMap<Group,Spans> spans=new HashMap<>();
+        public void add(int x,int y,int z,int dx,int dy,int dz,int face,int material,int color){
+            int plane=face<2?x:face<4?y:z,u=face<2?z:x,v=face<2||face>=4?y:z,w=face<2?dz:dx,h=face<2||face>=4?dy:dz;
+            if(w>0&&h>0)spans.computeIfAbsent(new Group(face,plane,material,color),g->new Spans()).add(u,v,w,h);
+        }
 
         public void add(int x,int y,int z,int face,int material,int color) {
             int plane=face<2?x:face<4?y:z;
@@ -86,7 +95,22 @@ public final class GreedyMesher {
                     emit.emit(group.face,group.plane,u,v,w,h,group.material,group.color);
                 }
             }
+            for(var entry:spans.entrySet()){
+                var group=entry.getKey();var s=entry.getValue();var edges=new java.util.ArrayList<>(s.edges.entrySet());
+                int[] active=new int[s.max-s.min];boolean[] previous=null;int start=0,end=0;
+                for(int i=0;i<edges.size()-1;i++){
+                    check(cancelled);var values=edges.get(i).getValue();
+                    for(int e=0;e<values.size();e+=3)for(int u=values.getInt(e)-s.min;u<values.getInt(e)-s.min+values.getInt(e+1);u++)active[u]+=values.getInt(e+2);
+                    var row=new boolean[active.length];for(int u=0;u<row.length;u++)row[u]=active[u]>0;
+                    int y=edges.get(i).getKey(),next=edges.get(i+1).getKey();
+                    if(previous!=null&&!java.util.Arrays.equals(previous,row)){emitBand(previous,s.min,start,end,group,emit);previous=null;}
+                    if(previous==null){previous=row;start=y;}end=next;
+                }
+                if(previous!=null)emitBand(previous,s.min,start,end,group,emit);
+            }
+            groups.clear();spans.clear();
         }
+        private static void emitBand(boolean[] row,int min,int low,int high,Group g,FaceRectangle emit){for(int u=0;u<row.length;){if(!row[u]){u++;continue;}int end=u+1;while(end<row.length&&row[end])end++;emit.emit(g.face,g.plane,u+min,low,end-u,high-low,g.material,g.color);u=end;}}
         private static long pack(int u,int v) {return ((long)u<<32)|(v&0xffffffffL);}
     }
 

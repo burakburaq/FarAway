@@ -5,6 +5,7 @@ import net.minecraft.world.level.block.Blocks;
 /** Check that the optimized structure halo never omits required adjacent chunks. */
 public final class StructureMaskCheck {
     public static void run() {
+        checkSharedSurfaceCache();
         boolean[][] active={{true,false},{false,false}};
         var terrain=DetachedDecorationSampler.expandedMask(active,1);
         var biomes=DetachedDecorationSampler.expandedMask(terrain,1);
@@ -31,5 +32,27 @@ public final class StructureMaskCheck {
         var lava=scan.column(-64);
         if(lava.topY()!=70 || lava.wet() || !lava.surface().is(Blocks.LAVA))
             throw new AssertionError("Lava height and material must survive without entering the water mesh");
+    }
+    private static void checkSharedSurfaceCache() {
+        var cache=new WorldTerrainSampler.ChunkCache<Integer,Integer>(dev.faraway.k7q4m9.diagnostics.WorldgenCacheProfile.Kind.SURFACE_PROFILE,2);
+        var entered=new java.util.concurrent.CountDownLatch(1);var release=new java.util.concurrent.CountDownLatch(1);
+        var builds=new java.util.concurrent.atomic.AtomicInteger();
+        try(var worker=java.util.concurrent.Executors.newSingleThreadExecutor()){
+            var producer=worker.submit(()->{var owner=Thread.currentThread();return cache.get(1,()->{
+                if(Thread.currentThread()!=owner)throw new AssertionError("Surface callable moved to a foreign sampler worker");
+                builds.incrementAndGet();entered.countDown();if(!release.await(3,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("Cache producer stalled");return 42;
+            });});
+            if(!entered.await(3,java.util.concurrent.TimeUnit.SECONDS))throw new AssertionError("Cache producer never started");
+            java.util.concurrent.CompletableFuture<?> signal=null;
+            try(var ignored=CachePause.allow(true)){
+                try{cache.get(1,()->{throw new AssertionError("Duplicated surface producer");});throw new AssertionError("Pool reader must yield rather than block");}
+                catch(CachePause.Pending pending){signal=pending.result();}
+            }finally{release.countDown();}
+            if(producer.get(3,java.util.concurrent.TimeUnit.SECONDS)!=42)throw new AssertionError("Wrong shared surface result");
+            signal.get(3,java.util.concurrent.TimeUnit.SECONDS);
+            if(cache.get(1,()->0)!=42||builds.get()!=1)throw new AssertionError("Completed surface profile was rebuilt");
+            try{cache.get(2,()->{throw new IllegalStateException("failed build");});throw new AssertionError("Expected failed profile");}catch(IllegalStateException expected){}
+            if(cache.get(2,()->7)!=7)throw new AssertionError("A failed profile must be retryable");
+        }catch(Exception failure){throw new AssertionError("Shared surface cache check failed",failure);}finally{release.countDown();}
     }
 }

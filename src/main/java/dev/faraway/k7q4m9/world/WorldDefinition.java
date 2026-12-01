@@ -33,6 +33,9 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
         return noise.minY()+noise.height()-1;
     }
 
+    public int lodMinY(){return terrainShape==TerrainShape.END?heights.getMinY():terrainMinY();}
+    public int lodMaxY(){return terrainShape==TerrainShape.END?heights.getMaxY():terrainMaxY();}
+
     public boolean detachedDecorations() { return mode!=Mode.LOADED_CHUNKS; }
     public NoiseBasedChunkGenerator noiseGenerator() { return (NoiseBasedChunkGenerator)generator; }
 

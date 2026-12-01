@@ -19,6 +19,7 @@ public sealed interface DimensionTile permits DimensionTile.End,DimensionTile.Ne
         @Override public int maxY() { return 128; }
         @Override public long bytes() { return 48L+offsets.length*4L+intervals.length*2L; }
         @Override public void write(DataOutputStream out) throws IOException {
+            if(intervals.length==0){out.writeByte(3);return;}
             out.writeByte(1);
             out.writeInt(intervals.length);
             for(int i=1;i<offsets.length;i++)out.writeByte(offsets[i]-offsets[i-1]);
@@ -72,6 +73,7 @@ public sealed interface DimensionTile permits DimensionTile.End,DimensionTile.Ne
 
     static DimensionTile read(DataInputStream in,int columns) throws IOException {
         int type=in.readUnsignedByte();
+        if(type==3)return new End(new int[Math.addExact(columns,1)],new short[0]);
         if(type==1) {
             int count=in.readInt();
             if(count<0 || count>64L*columns || columns+2L*count>in.available())throw new IOException("Invalid End intervals");

@@ -24,9 +24,11 @@ const ivec3 corners[24]=ivec3[24](
  ivec3(0,0,0),ivec3(0,1,0),ivec3(1,0,0),ivec3(1,1,0),
  ivec3(1,0,1),ivec3(1,1,1),ivec3(0,0,1),ivec3(0,1,1));
 void decode(uvec2 q){
- uint groupTile=texelFetch(QuadGroups,gl_DrawID*2).z;
+ // Compacted draws carry tile identity in baseVertex. Attributes are instanced;
+ // the low two vertex-ID bits still select the same four corners.
+ uint groupTile=gl_VertexIndex>=4?uint(gl_VertexIndex/4-1):texelFetch(QuadGroups,gl_DrawID*2).z;
  uvec4 tile=texelFetch(QuadTiles,int(groupTile)*6),appearance=texelFetch(QuadTiles,int(groupTile)*6+1);
- int face=int((q.y>>13u)&7u),corner=gl_VertexIndex;
+ int face=int((q.y>>13u)&7u),corner=gl_VertexIndex&3;
  uvec4 coordinate=texelFetch(QuadTiles,int(groupTile)*6+2),surface=texelFetch(QuadTiles,int(groupTile)*6+3),source=texelFetch(QuadTiles,int(groupTile)*6+4);
  float spacing=uintBitsToFloat(tile.w),vertical=uintBitsToFloat(coordinate.x);vec3 fraction=uintBitsToFloat(coordinate.yzw);
  float w=float(((q.x>>26u)|((q.y&1u)<<6u))+1u),h=float(((q.y>>1u)&4095u)+1u);

@@ -79,7 +79,7 @@ public final class PackedArena {
     }
     PackedArena(GeometryArena owner,ByteBudget budget){this.owner=owner;this.budget=budget;}
     void releaseIdleCamera(){if(pages.isEmpty()){releaseCamera();owner.releaseSurfaces();}}
-    void beginFrame(){cameraFrame=(cameraFrame+1)%3;cameraPhase=0;cameraReady=false;for(var p:pages){p.refresh();p.usedCommands=false;p.commandAt=0;}}
+    void beginFrame(){cameraFrame=(cameraFrame+1)%3;cameraPhase=0;cameraReady=false;for(var p:pages){p.refresh();p.compactor.beginFrame(p.groupCapacity,LodSettings.get().generation().commandCompaction());p.usedCommands=false;p.commandAt=0;}}
     private static GpuBuffer buffer(String label,int usage,int size){return RenderSystem.getDevice().createBuffer(()->label,usage|GpuBuffer.USAGE_COPY_DST,size);}
     private static int handle(GpuBuffer b){return ((com.mojang.renderpearl.backend.opengl.GlBuffer)b).handle();}
     final class Slot implements AutoCloseable {
@@ -133,7 +133,7 @@ public final class PackedArena {
         }
     }
     Slot upload(TileMesh mesh) {
-        if(mesh.upload()==null)mesh.prepareUpload(()->false);var upload=mesh.upload();var d=upload.compact;if(d==null)return null;ensureCameraBuffer();
+        if(mesh.upload()==null)mesh.prepareUpload(()->false);var upload=mesh.upload();var d=upload.compact;if(d==null || d.count()==0)return null;ensureCameraBuffer();
         var frames=upload.frames;
         var maps=owner.surfaces();maps.buffer();var surface=maps.upload(upload.surface);
         try {
@@ -156,9 +156,11 @@ public final class PackedArena {
             }catch(RuntimeException e){slot.close();throw e;}
         }finally{if(surface!=null)surface.close();}
     }
+    CommandCompactor.Stats commandStats(){long candidates=0,live=0,submitted=0,at=Long.MAX_VALUE;boolean any=false,available=true;for(var page:pages){var s=page.compactor.stats();if(s.candidates()==0)continue;any=true;candidates+=s.candidates();live+=s.live();submitted+=s.submitted();at=Math.min(at,s.sampledAt());available&=s.available();}return new CommandCompactor.Stats(candidates,live,LodSettings.get().drawCalls()?submitted:0,at==Long.MAX_VALUE?0:at,any&&available);}
     void clearVisible(){for(var p:pages)for(var slot:p.slots)slot.visible=false;}
     final class Page implements AutoCloseable {
         int quadCapacity,colorCapacity,appearanceCapacity,groupCapacity,tileCapacity;
+        final CommandCompactor compactor=new CommandCompactor(budget);
         final boolean budgetReduced;
         GpuBuffer quads,colors,appearances,tiles,groups,commands,states;
         final GpuBuffer index;final ByteBudget.Reservation indexLease;
@@ -208,7 +210,7 @@ public final class PackedArena {
             String[] names={"quads","colors","appearances","groups","tiles"};AdaptiveBuffer.Ranges[] ranges={qRange,colorRange,appearanceRange,groupRange,tileRange};
             var resources=new ArrayList<dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats.Resource>();
             for(int i=0;i<5;i++)resources.add(new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats.Resource(names[i],storage[i].capacity,ranges[i].end(),live[i],live[i],ranges[i].largestHole()));
-            long bytes=24;for(var b:storage)bytes+=b.bytes();return new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats.Usage(bytes,slots.size(),resources);
+            long bytes=24+compactor.bytes();for(var b:storage)bytes+=b.bytes();return new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats.Usage(bytes,slots.size(),resources);
         }
         int draw(RenderPass pass,HiZ hiZ,CameraRenderState camera,boolean paint) {
             lastIndirectCount=0;
@@ -217,11 +219,11 @@ public final class PackedArena {
             stateData.clear();for(int i=0;i<tileCapacity;i++)stateData.putInt(0).putInt(-1).putInt(0).putInt(0);
             for(var s:slots)if(s.visible)for(int i=0;i<s.frameCount;i++){stateData.putInt((s.tile+i)*16,1);stateData.putInt((s.tile+i)*16+4,s.hiZId);}
             stateData.position(0).limit(tileCapacity*16);var state=states.slice((long)phase*tileCapacity*16,tileCapacity*16L);
-            if(stateData.mismatch(uploadedStateViews[phase])>=0){try(var saved=new HiZ.State()){glBindBuffer(GL_COPY_WRITE_BUFFER,handle(state.buffer()));glBufferSubData(GL_COPY_WRITE_BUFFER,state.offset(),stateData);}stateData.duplicate().get(uploadedStates[phase],0,stateData.remaining());}
+            if(stateData.mismatch(uploadedStateViews[phase])>=0){try(var saved=new HiZ.BufferState()){glBindBuffer(GL_COPY_WRITE_BUFFER,handle(state.buffer()));glBufferSubData(GL_COPY_WRITE_BUFFER,state.offset(),stateData);}stateData.duplicate().get(uploadedStates[phase],0,stateData.remaining());}
             var output=commands.slice(commandAt,groupCapacity*44L);
             var selection=dev.faraway.k7q4m9.client.Freecam.anchorOr(camera.pos);
             hiZ.profile.point(3);commandTimer.begin();
-            try(var saved=new HiZ.State()) {
+            try(var saved=new HiZ.BufferState()) {
                 if(compute==0)compute=hiZ.program("quad_commands");
                 glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
                 glUseProgram(compute);glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,handle(groups));glBindBufferRange(GL_SHADER_STORAGE_BUFFER,1,handle(state.buffer()),state.offset(),state.length());glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,handle(hiZ.active()?hiZ.visibilityBuffer():groups));glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,handle(tiles));glBindBufferRange(GL_SHADER_STORAGE_BUFFER,4,handle(output.buffer()),output.offset(),output.length());
@@ -231,14 +233,15 @@ public final class PackedArena {
             }
             commandTimer.end();hiZ.profile.point(4);
             if(!paint && hiZ.counters.collecting())hiZ.counters.addPacked(output,groups,state,gAt,groupCapacity*10,hiZ.active());
+            boolean compact=compactor.process(output,groups,gAt,groupCapacity,phase,paint,LodSettings.get().generation().commandCompaction());
             pass.setIndexBuffer(index,IndexType.INT);boolean pull=LodSettings.get().generation().vertexFetch()==LodSettings.VertexFetch.PROGRAMMABLE;
             pass.setVertexBuffer(0,quads.slice());if(pull)pass.setUniform("QuadRecords",quads.slice());
             pass.setUniform("QuadGroups",groups.slice());pass.setUniform("QuadTiles",tiles.slice());pass.setUniform("QuadColors",colors.slice());pass.setUniform("QuadAppearances",appearances.slice());pass.setUniform("SurfaceMaps",owner.surfaces().buffer().slice());
-            if(LodSettings.get().drawCalls())pass.drawIndexedIndirect(output.buffer().slice(output.offset()+(paint?groupCapacity*20L:0),gAt*20L),gAt);
+            if(LodSettings.get().drawCalls()){if(compact)compactor.draw(pass,gAt);else pass.drawIndexedIndirect(output.buffer().slice(output.offset()+(paint?groupCapacity*20L:0),gAt*20L),gAt);}
             lastIndirectCount=LodSettings.get().drawCalls()?gAt:0;commandAt+=groupCapacity*44;usedCommands=true;return LodSettings.get().drawCalls()?1:0;
         }
         private final dev.faraway.k7q4m9.diagnostics.Diagnostics.GpuTimer commandTimer=new dev.faraway.k7q4m9.diagnostics.Diagnostics.GpuTimer(dev.faraway.k7q4m9.diagnostics.Diagnostics.Metric.COMMANDS);
         private void uniform(String name,int value){glUniform1i(location(name),value);}
-        public void close(){commandTimer.close();for(var b:storage)b.close();index.close();indexLease.close();if(stateData!=null)MemoryUtil.memFree(stateData);}
+        public void close(){compactor.close();commandTimer.close();for(var b:storage)b.close();index.close();indexLease.close();if(stateData!=null)MemoryUtil.memFree(stateData);}
     }
 }

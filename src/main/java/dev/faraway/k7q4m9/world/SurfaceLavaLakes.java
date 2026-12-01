@@ -39,7 +39,7 @@ final class SurfaceLavaLakes {
     private final WorldDefinition world;
     private final BooleanSupplier closed;
     private final Supplier<List<FeatureSorter.StepFeatureData>> features;
-    private final WorldTerrainSampler.ChunkCache<Map<Long,WorldTerrainSampler.Surface>> placed=new WorldTerrainSampler.ChunkCache<>(Kind.LAVA_LAKES,4096);
+    private final WorldTerrainSampler.ChunkCache<WorldTerrainSampler.ChunkKey,Map<Long,WorldTerrainSampler.Surface>> placed=new WorldTerrainSampler.ChunkCache<>(Kind.LAVA_LAKES,4096);
     private volatile Feature feature;
 
     private record Feature(PlacedFeature placed,int index) {}

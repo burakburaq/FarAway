@@ -17,6 +17,15 @@ public final class ScreenSpaceLod implements dev.faraway.k7q4m9.lod.planning.met
         m=new Matrix4f(matrix);this.x=x;this.y=y;this.z=z;this.lowY=lowY;this.highY=highY;this.width=width;this.height=height;
         this.distance=distance;
     }
+    public boolean intersects(TileKey key,double minY,double maxY){
+        int behind=0,left=0,right=0,top=0,bottom=0;
+        for(int i=0;i<8;i++){
+            double px=key.originX()+((i&1)==0?0:key.blocks())-x,py=((i&4)==0?minY:maxY)-y,pz=key.originZ()+((i&2)==0?0:key.blocks())-z;
+            double u=m.m00()*px+m.m10()*py+m.m20()*pz+m.m30(),v=m.m01()*px+m.m11()*py+m.m21()*pz+m.m31(),w=m.m03()*px+m.m13()*py+m.m23()*pz+m.m33();
+            if(w<=0)behind++;if(u< -w)left++;if(u>w)right++;if(v< -w)bottom++;if(v>w)top++;
+        }
+        return behind<8&&left<8&&right<8&&top<8&&bottom<8;
+    }
     public boolean sameView(ScreenSpaceLod other) {
         return other!=null && width==other.width && height==other.height && lowY==other.lowY && highY==other.highY && m.equals(other.m,0.00001f);
     }
