@@ -87,7 +87,7 @@
   "tooltip.faraway.settings.frustum_culling": "Skip drawing whole tiles that fall outside the camera view.",
   "tooltip.faraway.settings.p0_coarsen_tolerance": "P0 view plan: require this percentage of headroom before selecting a coarser LOD. Enter a whole percentage from 0 to 90.",
   "tooltip.faraway.settings.p0_refine_tolerance": "P0 view plan: allow this percentage of sample growth before requesting a finer LOD. Enter a whole percentage from 0 to 100.",
-  "tooltip.faraway.settings.gpu_sampling": "Use the GPU to approximate terrain at LOD 1 and above in supported worlds. Terrain heights can differ from vanilla.",
+  "tooltip.faraway.settings.gpu_sampling": "Auto uses supported, CPU-validated GPU density programs. CPU forces Minecraft sampling. GPU prefers acceleration but retains safe CPU fallback. Unsupported graphs, saturated queues and unavailable hardware use CPU. GPU jobs use the resumable Tile Gen. Pool.",
   "tooltip.faraway.settings.packed_quad_mesh": "Use compact records for eligible terrain faces and expand them on the GPU. This reduces mesh storage and upload size.",
   "tooltip.faraway.settings.force_mipmap": "Off follows Minecraft's mipmap setting. LOD Only forces level 4 for FarAway. Global also forces level 4 in Minecraft when Locked Options is on.",
   "tooltip.faraway.settings.hiz_culling": "Use GPU depth to skip LOD tiles completely hidden behind closer geometry.",

@@ -18,7 +18,7 @@ import net.minecraft.world.level.chunk.ChunkGenerator;
 
 public final class WorldCacheIdentity {
     // Increment when terrain sampling, canopy colors or detached structure placement change.
-    private static final String GENERATION_SCHEMA="26.3/lod-generation-2";
+    private static final String GENERATION_SCHEMA="26.3/lod-generation-3";
     private WorldCacheIdentity() {}
 
     public static String compute(WorldDefinition world,ResourceManager server,ResourceManager client) throws IOException {

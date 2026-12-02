@@ -20,7 +20,7 @@ public final class FarAwayClient implements ClientModInitializer {
     public static void prepareFrame() {
         if(!LodSettings.active())return;
         long start=System.nanoTime();
-        dev.faraway.k7q4m9.world.GpuSurfaceSampler.pump();
+        dev.faraway.k7q4m9.world.GpuWorldgen.pump();
         dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.add(dev.faraway.k7q4m9.diagnostics.RenderProfile.Stage.GPU_PUMP,System.nanoTime()-start);
         if(LodSettings.active() && session!=null) {
             diagnostics.prepareFrame();

@@ -326,6 +326,19 @@ public final class DiagnosticsCommands {
             smokePhaseStart=now; smokePhase=1;
         }
         long seconds=(now-smokePhaseStart)/1_000_000_000L;
+        if(Boolean.getBoolean("faraway.throughput")) {
+            if(smokePhase==1 && seconds>=5) {
+                session.startCoverage(client,LodSettings.MAX_RENDER_DISTANCE);
+                startCapture(client,now);
+                smokePhaseStart=now;
+                smokePhase=2;
+            } else if(smokePhase==2 && seconds>=60) {
+                save(client,recorder.stop(),"throughput-60s");
+                smokePhase=5;
+                client.stop();
+            }
+            return;
+        }
         if(smokePhase==1 && seconds>=5) {
             startCapture(client,now); smokePhaseStart=now; smokePhase=2;
             FarAwayClient.LOGGER.info("Smoke baseline capture started");

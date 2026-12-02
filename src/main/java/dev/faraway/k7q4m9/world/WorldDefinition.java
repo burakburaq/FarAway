@@ -25,6 +25,34 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
     public enum Mode { NOISE_BASED, SUPERFLAT, LOADED_CHUNKS }
     public enum TerrainShape { SURFACE, END, NETHER }
 
+    /** Private climate index: equal-distance biome ties must not inherit a previous worldgen query. */
+    static final class StableBiomes {
+        private final net.minecraft.world.level.biome.Climate.ParameterList<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> parameters;
+        private final ThreadLocal<?> history;
+        final boolean supported;
+        StableBiomes(WorldDefinition world) {
+            net.minecraft.world.level.biome.Climate.ParameterList<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> copy=null;
+            ThreadLocal<?> last=null;boolean ready=true;
+            if(world.generator().getBiomeSource() instanceof MultiNoiseBiomeSource source)try{
+                // Do not reset or mutate vanilla's index; its ThreadLocal belongs to vanilla generation.
+                var accessor=MultiNoiseBiomeSource.class.getDeclaredMethod("parameters");accessor.setAccessible(true);
+                @SuppressWarnings("unchecked") var original=(net.minecraft.world.level.biome.Climate.ParameterList<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>>)accessor.invoke(source);
+                copy=new net.minecraft.world.level.biome.Climate.ParameterList<>(original.values());
+                var index=copy.getClass().getDeclaredField("index");index.setAccessible(true);var tree=index.get(copy);
+                var field=tree.getClass().getDeclaredField("lastResult");field.setAccessible(true);last=(ThreadLocal<?>)field.get(tree);
+            }catch(ReflectiveOperationException|RuntimeException unavailable){
+                ready=false;copy=null;last=null;
+                dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("Stable climate lookup unavailable; exact CPU surface path retained",unavailable);
+            }
+            parameters=copy;history=last;supported=ready;
+        }
+        net.minecraft.world.level.biome.BiomeResolver resolver(WorldDefinition world) {
+            if(parameters==null)return world.generator().getBiomeSource().createUncachedResolver(world.randomState());
+            var climate=world.randomState().createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.EMPTY_UNCACHED);
+            return (x,y,z)->{history.remove();return parameters.findValue(climate.sample(x,y,z));};
+        }
+    }
+
     public boolean volumeTerrain() { return terrainShape!=TerrainShape.SURFACE; }
     public int terrainMinY() { return volumeTerrain()?noiseGenerator().generatorSettings().value().noiseSettings().minY():heights.getMinY(); }
     public int terrainMaxY() {
@@ -57,11 +85,9 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
             else mode=Mode.LOADED_CHUNKS;
         }
         if(mode!=Mode.LOADED_CHUNKS) chunkSource.getGeneratorState().ensureStructuresGenerated();
-        // The approximate GPU shader only supports stock Overworld inputs.
-        // This check never selects a CPU generation path.
-        boolean gpuCompatible=mode==Mode.NOISE_BASED && LodSettings.get().gpuSurfaceSampling()
-            && supportsStockOverworld(level,(NoiseBasedChunkGenerator)generator);
-        String identity="26.3/surface-3/"+level.dimension().identifier()+"/"+level.getSeed()+"/"+java.util.UUID.randomUUID();
+        // Compatibility field retained for existing callers. Backend selection now compiles the actual graph.
+        boolean gpuCompatible=mode==Mode.NOISE_BASED;
+        String identity="26.3/surface-4/"+level.dimension().identifier()+"/"+level.getSeed()+"/"+java.util.UUID.randomUUID();
         return new WorldDefinition(level.getSeed(),sha256(identity),registries,generator,chunkSource.randomState(),mode,
             LevelHeightAccessor.create(level.getMinY(),level.getHeight()),level.getStructureTemplateManager(),gpuCompatible,level,shape);
     }

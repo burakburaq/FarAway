@@ -34,9 +34,10 @@ loom {
             if (project.hasProperty('farawayReferenceProfile')) vmArg '-Dfaraway.referenceProfile=true'
             if (project.hasProperty('farawayBatchProbe')) vmArg '-Dfaraway.batchProbe=true'
             if (project.hasProperty('farawayUncapped')) vmArg '-Dfaraway.uncapped=true'
-            if (project.hasProperty('farawayStreamingSmoke')) {
+            if (project.hasProperty('farawayStreamingSmoke') || project.hasProperty('farawayThroughput')) {
                 vmArg '-Dfaraway.streamingSmoke=true'
             }
+            if (project.hasProperty('farawayThroughput')) vmArg '-Dfaraway.throughput=true'
             if (project.hasProperty('farawayWorld')) {
                 programArgs '--quickPlaySingleplayer', project.property('farawayWorld').toString()
             }

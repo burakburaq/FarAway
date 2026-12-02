@@ -59,9 +59,17 @@ public final class LodSettings {
         public static final DiagnosticsOptions DEFAULT=new DiagnosticsOptions(true,5);
         public DiagnosticsOptions {if(!Double.isFinite(hz)||hz<.1||hz>60)throw new IllegalArgumentException("Diagnostics rate must be 0.1-60 Hz");}
     }
+    public enum GenerationBackend {
+        AUTO("Auto"), CPU("CPU"), GPU("GPU");
+        private final String label;GenerationBackend(String label){this.label=label;}public String label(){return label;}
+    }
     public record GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
                                     boolean selectedSurface,GenerationPriority priority,int netherRenderCap,
-                                    int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction) {
+                                    int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction,GenerationBackend backend) {
+        public GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
+                                    boolean selectedSurface,GenerationPriority priority,int netherRenderCap,
+                                    int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction){this(scratchTerrain,poolEnabled,poolMultiplier,poolMiB,selectedSurface,priority,netherRenderCap,vanillaRenderDistance,vanillaSimulationDistance,binaryGreedyMeshing,vertexFetch,scheduler,diagnostics,progressiveTransitions,commandCompaction,GenerationBackend.AUTO);}
+
         public GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
                                     boolean selectedSurface,GenerationPriority priority,int netherRenderCap,
                                     int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions){this(scratchTerrain,poolEnabled,poolMultiplier,poolMiB,selectedSurface,priority,netherRenderCap,vanillaRenderDistance,vanillaSimulationDistance,binaryGreedyMeshing,vertexFetch,scheduler,diagnostics,progressiveTransitions,true);}
@@ -83,6 +91,7 @@ public final class LodSettings {
 
         public GenerationOptions {
             java.util.Objects.requireNonNull(scratchTerrain);
+            java.util.Objects.requireNonNull(backend);
             java.util.Objects.requireNonNull(vertexFetch);
             java.util.Objects.requireNonNull(scheduler);
             java.util.Objects.requireNonNull(priority);
@@ -193,7 +202,7 @@ public final class LodSettings {
     /** Public preferences survive development-to-production switches; hidden controls use defaults. */
     private static Values productionValues(Values v) {
         var d=DEFAULTS;var g=d.generation();
-        var generation=new GenerationOptions(g.scratchTerrain(),g.poolEnabled(),g.poolMultiplier(),g.poolMiB(),g.selectedSurface(),v.generation().priority(),g.netherRenderCap(),g.vanillaRenderDistance(),g.vanillaSimulationDistance(),g.binaryGreedyMeshing(),g.vertexFetch(),g.scheduler(),g.diagnostics(),g.progressiveTransitions(),g.commandCompaction());
+        var generation=new GenerationOptions(g.scratchTerrain(),g.poolEnabled(),g.poolMultiplier(),g.poolMiB(),g.selectedSurface(),v.generation().priority(),g.netherRenderCap(),g.vanillaRenderDistance(),g.vanillaSimulationDistance(),g.binaryGreedyMeshing(),g.vertexFetch(),g.scheduler(),g.diagnostics(),g.progressiveTransitions(),g.commandCompaction(),g.backend());
         return new Values(
             v.samplePixels(),d.workers(),d.disableDistanceFog(),d.clipDistance(),v.renderDistance(),
             v.heapGiB(),v.vramGiB(),v.enabled(),d.steppedHeightmap(),d.wireframe(),
@@ -328,7 +337,7 @@ public final class LodSettings {
         p.setProperty("hiZDetailsHud",Boolean.toString(values.hiZDetailsHud()));
         p.setProperty("frustumCulling",Boolean.toString(values.frustumCulling()));
         p.setProperty("tileDetailHud",Boolean.toString(values.tileDetailHud()));
-        p.setProperty("gpuSurfaceSampling",Boolean.toString(values.gpuSurfaceSampling()));
+        p.setProperty("generationBackend",values.generation().backend().name());
         Files.createDirectories(FILE.getParent());
         try(var out=Files.newOutputStream(FILE)) { p.store(out,"FarAway LOD settings"); }
         current=values;
@@ -377,7 +386,7 @@ public final class LodSettings {
                     Double.parseDouble(properties.getProperty("scheduler.rotation","1.5")),
                     Double.parseDouble(properties.getProperty("scheduler.fovPercent","10")),
                     Double.parseDouble(properties.getProperty("scheduler.uploadMs","1")),
-                    Integer.parseInt(properties.getProperty("scheduler.uploadMiB","4")),Integer.parseInt(properties.getProperty("p1RefineTolerance","14")),Integer.parseInt(properties.getProperty("p1CoarsenTolerance","14"))),new DiagnosticsOptions(Boolean.parseBoolean(properties.getProperty("diagnostics.enabled","true")),Double.parseDouble(properties.getProperty("diagnostics.hz","5"))),Boolean.parseBoolean(properties.getProperty("progressiveTransitions","true")),Boolean.parseBoolean(properties.getProperty("commandCompaction",Boolean.toString(GenerationOptions.DEFAULT.commandCompaction()))));
+                    Integer.parseInt(properties.getProperty("scheduler.uploadMiB","4")),Integer.parseInt(properties.getProperty("p1RefineTolerance","14")),Integer.parseInt(properties.getProperty("p1CoarsenTolerance","14"))),new DiagnosticsOptions(Boolean.parseBoolean(properties.getProperty("diagnostics.enabled","true")),Double.parseDouble(properties.getProperty("diagnostics.hz","5"))),Boolean.parseBoolean(properties.getProperty("progressiveTransitions","true")),Boolean.parseBoolean(properties.getProperty("commandCompaction",Boolean.toString(GenerationOptions.DEFAULT.commandCompaction()))),GenerationBackend.valueOf(properties.getProperty("generationBackend","AUTO")));
         } catch(IllegalArgumentException invalid) { return GenerationOptions.DEFAULT; }
     }
 

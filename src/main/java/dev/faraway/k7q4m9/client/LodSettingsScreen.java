@@ -71,6 +71,7 @@ public final class LodSettingsScreen extends Screen {
     private Button generatePlanesButton,generateVoxelsButton,structuresButton,treesButton;
     private Button screenSpaceButton;
     private Button gpuSurfaceButton;
+    private LodSettings.GenerationBackend generationBackend;
     private Button freecamButton,debugcamButton,applyButton;
     private final java.util.Map<AbstractWidget,Integer> basicRows=new java.util.LinkedHashMap<>(),advancedRows=new java.util.LinkedHashMap<>(),debugRows=new java.util.LinkedHashMap<>();
     private final int[] pageScrollRows=new int[Tab.values().length];
@@ -254,8 +255,8 @@ public final class LodSettingsScreen extends Screen {
 
         colorByLodButton=addRenderableWidget(new FlatButton(left+105,top+92,100,colorByLodLabel(), b -> { colorByLod=!colorByLod; b.setMessage(colorByLodLabel()); }));
         wireframeButton=addRenderableWidget(new FlatButton(left+210,top+92,100,wireframeLabel(), b -> { wireframe=!wireframe; b.setMessage(wireframeLabel()); }));
-        gpuSurfaceSampling=values.gpuSurfaceSampling();
-        gpuSurfaceButton=addRenderableWidget(new FlatButton(left+160,top+44,150,gpuSurfaceLabel(),b -> { gpuSurfaceSampling=!gpuSurfaceSampling; b.setMessage(gpuSurfaceLabel()); }));
+        gpuSurfaceSampling=false;generationBackend=values.generation().backend();
+        gpuSurfaceButton=addRenderableWidget(new FlatButton(left+160,top+44,150,gpuSurfaceLabel(),b -> { var modes=LodSettings.GenerationBackend.values();generationBackend=modes[(generationBackend.ordinal()+1)%modes.length];b.setMessage(gpuSurfaceLabel()); }));
         freecamButton=addRenderableWidget(new FlatButton(left+160,top+92,150,freecamLabel(),b -> { Freecam.toggleFreecam(); updateCameraLabels(); }));
 
         debugcamButton=addRenderableWidget(new FlatButton(left,top+140,150,debugcamLabel(),b -> { Freecam.toggle(); updateCameraLabels(); }));
@@ -819,7 +820,7 @@ public final class LodSettingsScreen extends Screen {
         bindDefault(anisotropicButton,this::anisotropicLabel,() -> anisotropicFiltering=d.anisotropicFiltering());
         bindDefault(opaqueLeavesButton,this::opaqueLeavesLabel,() -> opaqueLeaves=d.opaqueLeaves());
         bindDefault(fogButton,this::fogLabel,() -> disableFog=d.disableDistanceFog());
-        bindDefault(gpuSurfaceButton,this::gpuSurfaceLabel,() -> gpuSurfaceSampling=d.gpuSurfaceSampling());
+        bindDefault(gpuSurfaceButton,this::gpuSurfaceLabel,() -> generationBackend=d.generation().backend());
         bindDefault(renderTilesButton,this::renderTilesLabel,() -> renderTiles=d.renderTiles());
         bindDefault(drawCallsButton,this::drawCallsLabel,() -> drawCalls=d.drawCalls());
         bindDefault(masterButton,this::masterLabel,() -> masterEnabled=d.masterEnabled());
@@ -906,7 +907,7 @@ public final class LodSettingsScreen extends Screen {
     private Component meshingAlgorithmLabel() { return coloredValueLabel("Meshing Algorithm",binaryGreedy?"Binary Greedy":"Greedy",binaryGreedy?ChatFormatting.AQUA:ChatFormatting.YELLOW); }
     private Component vertexFetchLabel() { return coloredValueLabel("Vertex Fetch",vertexFetch==LodSettings.VertexFetch.INSTANCED?"Instanced":"Programmable",ChatFormatting.AQUA); }
     private Component screenSpaceLabel() { return coloredValueLabel("P0 LOD Planner",screenSpaceLod?"Screen Space":"Distance",screenSpaceLod?ChatFormatting.AQUA:ChatFormatting.YELLOW); }
-    private Component gpuSurfaceLabel() { return coloredToggleLabel("GPU Sampling",gpuSurfaceSampling); }
+    private Component gpuSurfaceLabel() { return Component.literal("Generation Backend: "+generationBackend.label()); }
     private Component freecamLabel() { return debugToggleLabel("FreeCam",Freecam.freecamActive()); }
     private Component debugcamLabel() { return debugToggleLabel("DebugCam",Freecam.debugCamActive()); }
     private void updateCameraLabels() { freecamButton.setMessage(freecamLabel()); debugcamButton.setMessage(debugcamLabel()); }
@@ -1010,7 +1011,7 @@ public final class LodSettingsScreen extends Screen {
         int planeThreshold=Integer.parseInt(planeThresholdField.getValue());
         double pollRate=Double.parseDouble(diagnosticsRateField.getValue());
         int strength=(int)sliders[10].number(),scale=(int)sliders[11].number(),offset=(int)sliders[12].number();
-        return new LodSettings.Values(pixels,(int)sliders[1].number(),disableFog,clipDistance,distance,sliders[3].number(),sliders[4].number(),enabled,true,wireframe,(int)sliders[5].number(),lodFog,previewMode,colorByLod,(int)sliders[6].number(),(int)sliders[7].number(),performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,strength,scale,offset,(int)sliders[13].number(),(int)sliders[14].number(),scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,pollRate,frustumCullingEdges,screenSpaceLod,toleranceValue(1),toleranceValue(0),asyncPlanning,Double.parseDouble(planRateField.getValue()),(int)sliders[17].number(),advancedHud,renderTiles,drawCalls,true,adaptiveLods,showPlannedLods,generatePlanes,generateVoxels,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,new LodSettings.GenerationOptions(scratchTerrain,tileGenPool,(int)genPoolLimit.number(),(int)genPoolMemory.number(),selectedSurface,generationPriority,Integer.parseInt(netherRenderCapField.getValue()),(int)vanillaRenderDistance.number(),(int)vanillaSimulationDistance.number(),binaryGreedy,vertexFetch,new LodSettings.SchedulerOptions(Double.parseDouble(schedulerFields[0].getValue()),Double.parseDouble(schedulerFields[1].getValue()),Double.parseDouble(schedulerFields[2].getValue()),Double.parseDouble(schedulerFields[3].getValue()),Integer.parseInt(schedulerFields[4].getValue()),toleranceValue(2),toleranceValue(3)),new LodSettings.DiagnosticsOptions(diagnosticsEnabled,pollRate),progressiveTransitions,commandCompaction),hiZDetailsHud,frustumCulling,generateHeightmaps,masterEnabled,planTiles);
+        return new LodSettings.Values(pixels,(int)sliders[1].number(),disableFog,clipDistance,distance,sliders[3].number(),sliders[4].number(),enabled,true,wireframe,(int)sliders[5].number(),lodFog,previewMode,colorByLod,(int)sliders[6].number(),(int)sliders[7].number(),performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,strength,scale,offset,(int)sliders[13].number(),(int)sliders[14].number(),scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,pollRate,frustumCullingEdges,screenSpaceLod,toleranceValue(1),toleranceValue(0),asyncPlanning,Double.parseDouble(planRateField.getValue()),(int)sliders[17].number(),advancedHud,renderTiles,drawCalls,true,adaptiveLods,showPlannedLods,generatePlanes,generateVoxels,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,new LodSettings.GenerationOptions(scratchTerrain,tileGenPool,(int)genPoolLimit.number(),(int)genPoolMemory.number(),selectedSurface,generationPriority,Integer.parseInt(netherRenderCapField.getValue()),(int)vanillaRenderDistance.number(),(int)vanillaSimulationDistance.number(),binaryGreedy,vertexFetch,new LodSettings.SchedulerOptions(Double.parseDouble(schedulerFields[0].getValue()),Double.parseDouble(schedulerFields[1].getValue()),Double.parseDouble(schedulerFields[2].getValue()),Double.parseDouble(schedulerFields[3].getValue()),Integer.parseInt(schedulerFields[4].getValue()),toleranceValue(2),toleranceValue(3)),new LodSettings.DiagnosticsOptions(diagnosticsEnabled,pollRate),progressiveTransitions,commandCompaction,generationBackend),hiZDetailsHud,frustumCulling,generateHeightmaps,masterEnabled,planTiles);
     }
     private void save() {
         try {

@@ -6,7 +6,7 @@ import dev.faraway.k7q4m9.lod.cache.WorldCacheIdentity;
 import dev.faraway.k7q4m9.lod.mesh.TextureMaterial;
 import dev.faraway.k7q4m9.lod.tiles.TileKey;
 import dev.faraway.k7q4m9.render.PreviewRenderer;
-import dev.faraway.k7q4m9.world.GpuSurfaceSampler;
+import dev.faraway.k7q4m9.world.GpuWorldgen;
 import dev.faraway.k7q4m9.world.WorldDefinition;
 import java.util.Objects;
 import java.nio.file.Path;
@@ -34,8 +34,7 @@ final class ClientSession implements AutoCloseable {
     private boolean autoStarted,closed;
     private boolean enabled=LodSettings.active();
     private CompletableFuture<Void> cacheClear;
-    private boolean observedGpuSampling=LodSettings.get().gpuSurfaceSampling();
-    private boolean observedGpuUnavailable;
+    private LodSettings.GenerationBackend observedGpuSampling=LodSettings.get().generation().backend();
     private int observedBlendMaxLod=LodSettings.get().biomeBlendMaxLod();
     private int observedPlaneThreshold=LodSettings.get().planeThreshold();
 
@@ -51,7 +50,7 @@ final class ClientSession implements AutoCloseable {
             CompressionTest.cancel();Freecam.disable();
             preview.close();
             if(diskCache!=null)diskCache.suspend();
-            closeDiskCache();GpuSurfaceSampler.close();
+            closeDiskCache();GpuWorldgen.close();
             RenderProfile.INSTANCE.reset();
         } else {
             changeLevel(Minecraft.getInstance().level);
@@ -188,10 +187,8 @@ final class ClientSession implements AutoCloseable {
             observedPlaneThreshold=settings.planeThreshold();
             preview.setPlaneThreshold(observedPlaneThreshold);
         }
-        boolean gpuUnavailable=GpuSurfaceSampler.unavailable();
-        if(observedGpuSampling!=settings.gpuSurfaceSampling() || gpuUnavailable!=observedGpuUnavailable) {
-            observedGpuUnavailable=gpuUnavailable;
-            observedGpuSampling=settings.gpuSurfaceSampling();
+        if(observedGpuSampling!=settings.generation().backend()) {
+            observedGpuSampling=settings.generation().backend();
             preview.close();
             autoStarted=false;
         }
@@ -253,7 +250,7 @@ final class ClientSession implements AutoCloseable {
             catch(java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException failure) {
                 FarAwayClient.LOGGER.warn("FarAway disk cache did not close within the shutdown budget",failure);
             }
-            GpuSurfaceSampler.close();
+            GpuWorldgen.close();
         }
     }
 }

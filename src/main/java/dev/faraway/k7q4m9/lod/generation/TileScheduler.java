@@ -808,7 +808,7 @@ public final class TileScheduler implements AutoCloseable {
             int spacing=entry.key.spacing(),stride=entry.key.blocks()/spacing+2;
             if(partial.samples==null) partial.samples=new SurfaceSample[Math.multiplyExact(stride,stride)];
             int ox=entry.key.originX()-spacing,oz=entry.key.originZ()-spacing;
-            try(var ignored=CachePause.allow(true)) {
+            try(var ignored=CachePause.allow(true);var priority=CachePause.priority(entry.dispatchPriority)) {
                 while(partial.nextSample<partial.samples.length) {
                     if(!poolAllowed(partial)) return;
                     int width=Math.min(4,stride-partial.groupX),depth=Math.min(4,stride-partial.groupZ);
@@ -1123,7 +1123,7 @@ public final class TileScheduler implements AutoCloseable {
             } else {
                 try(var phase=WorldgenProfiler.scope(Phase.TERRAIN_MESH)) {
                     TileGenerator.TerrainResult result;
-                    try(var yielding=CachePause.allow(partial!=null)){result=generator.terrain(request,sampler,samples,sampledMaximum,extra);}
+                    try(var yielding=CachePause.allow(partial!=null);var priority=CachePause.priority(entry.dispatchPriority)){result=generator.terrain(request,sampler,samples,sampledMaximum,extra);}
                     mesh=result.mesh();
                     entry.representation=result.type();
                 }

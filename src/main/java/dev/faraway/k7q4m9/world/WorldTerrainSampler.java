@@ -3,7 +3,6 @@ package dev.faraway.k7q4m9.world;
 import dev.faraway.k7q4m9.diagnostics.WorldgenProfiler;
 import dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.Phase;
 import dev.faraway.k7q4m9.diagnostics.WorldgenCacheProfile.Kind;
-import dev.faraway.k7q4m9.diagnostics.WorldgenCacheProfile.Task;
 import dev.faraway.k7q4m9.client.LodSettings.ScratchTerrain;
 
 import dev.faraway.k7q4m9.client.FarAwayClient;
@@ -133,7 +132,8 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         private final SurfaceSampleCache sparse=new SurfaceSampleCache();
         private final int blendMaxLod;
         private boolean nativeColumns=true;
-        private final BooleanSupplier gpuSampling;
+        private final WorldDefinition.StableBiomes stableBiomes;
+        private final WorldgenExecution execution;
         private final ChunkCache<ChunkKey,Surface[]> dense=new ChunkCache<>(Kind.DENSE_SURFACE,256);
         private final ChunkCache<ProfileKey,SurfaceProfile> profiles=new ChunkCache<>(Kind.SURFACE_PROFILE,
             () -> Math.clamp(LodSettings.toBytes(LodSettings.effectiveHeapGiB())/(32*65536L),64,4096));
@@ -151,20 +151,18 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         private final SourceChunks sources;
 
         public Shared(WorldDefinition world,BooleanSupplier closed) {
-            this(world,closed,LodSettings.get().biomeBlendMaxLod(),() -> LodSettings.get().gpuSurfaceSampling());
+            this(world,closed,LodSettings.get().biomeBlendMaxLod(),true);
         }
 
         public Shared(WorldDefinition world,BooleanSupplier closed,int blendMaxLod,boolean gpuSampling) {
-            this(world,closed,blendMaxLod,() -> gpuSampling);
-        }
 
-        private Shared(WorldDefinition world,BooleanSupplier closed,int blendMaxLod,BooleanSupplier gpuSampling) {
+            stableBiomes=new WorldDefinition.StableBiomes(world);
             this.blendMaxLod=blendMaxLod;
-            this.gpuSampling=gpuSampling;
+            this.execution=new WorldgenExecution(closed,gpuSampling);
             sources=world.terrainShape()==WorldDefinition.TerrainShape.NETHER?null:new SourceChunks(world);
             endTerrain=world.terrainShape()==WorldDefinition.TerrainShape.END?new EndTerrainSampler(world,closed):null;
             netherChunks=world.terrainShape()==WorldDefinition.TerrainShape.NETHER?new ChunkCache<>(Kind.DENSE_SURFACE,64):null;
-            selectedSurfaceSupported=com.google.common.base.Suppliers.memoize(world::stockOverworld);
+            selectedSurfaceSupported=com.google.common.base.Suppliers.memoize(() -> stableBiomes.supported&&world.stockOverworld());
             structureIndex=world.detachedDecorations()?new StructureIndex(world,closed):null;
             containers=world.detachedDecorations()?PalettedContainerFactory.create(world.registries()):null;
             features=com.google.common.base.Suppliers.memoize(() -> FeatureSorter.buildFeaturesPerStep(
@@ -175,68 +173,64 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
 
         public StructureIndex structureIndex() { return structureIndex; }
         public SourceChunks sources(){return sources;}
-        public void close(){if(sources!=null)sources.close();if(endTerrain!=null)endTerrain.close();profiles.clear();tints.clear();dense.clear();selected.clear();}
+        public void close(){execution.close();if(sources!=null)sources.close();if(endTerrain!=null)endTerrain.close();profiles.clear();tints.clear();dense.clear();selected.clear();}
         public void expire(long now) { sparse.expire(now); }
-        public String status() { return sparse.status()+" "+profiles.status("surfaceProfiles")+" "+tints.status("tintGrids"); }
+        public String status() { return execution.status()+" "+sparse.status()+" "+profiles.status("surfaceProfiles")+" "+tints.status("tintGrids"); }
     }
 
     /** Deduplicates in-flight builds and bounds retained snapshots. */
     static final class ChunkCache<K,V> {
-        private final LinkedHashMap<K,Task<V>> entries=new LinkedHashMap<>(64,.75f,true);
+        private static final class Entry<V> {
+            final dev.faraway.k7q4m9.diagnostics.WorldgenCacheProfile.Future<V> result=new dev.faraway.k7q4m9.diagnostics.WorldgenCacheProfile.Future<>();
+            java.util.concurrent.CompletableFuture<?> dependency;
+            java.util.concurrent.CompletableFuture<Void> changed=new java.util.concurrent.CompletableFuture<>();
+            boolean busy;
+        }
+        private final LinkedHashMap<K,Entry<V>> entries=new LinkedHashMap<>(64,.75f,true);
         private final Kind kind;
         private final java.util.function.IntSupplier limit;
         private final java.util.concurrent.atomic.LongAdder builds=new java.util.concurrent.atomic.LongAdder(),hits=new java.util.concurrent.atomic.LongAdder(),evictions=new java.util.concurrent.atomic.LongAdder();
-        ChunkCache(Kind kind,int limit) {this(kind,()->limit);}
-        ChunkCache(Kind kind,java.util.function.IntSupplier limit) { this.kind=kind; this.limit=limit; }
-        synchronized void clear(){entries.clear();}
+        ChunkCache(Kind kind,int limit){this(kind,()->limit);}
+        ChunkCache(Kind kind,java.util.function.IntSupplier limit){this.kind=kind;this.limit=limit;}
+        synchronized void clear(){for(var entry:entries.values()){entry.result.cancel(false);entry.changed.complete(null);}entries.clear();}
         synchronized String status(String name){return name+"{entries="+entries.size()+", builds="+builds.sum()+", hits="+hits.sum()+", evicted="+evictions.sum()+"}";}
-
-        /** Never starts work or waits for an in-flight producer. Published values are immutable. */
-        V ready(K key) {
-            Task<V> task;
-            synchronized(this){task=entries.get(key);}
-            if(task==null || !task.isDone() || task.isCancelled())return null;
-            try{return task.get();}
-            catch(InterruptedException stopped){Thread.currentThread().interrupt();throw new CancellationException();}
-            catch(ExecutionException failed){return null;}
-        }
+        synchronized V ready(K key){var entry=entries.get(key);return entry==null||!entry.result.isDone()||entry.result.isCompletedExceptionally()?null:entry.result.getNow(null);}
         V get(K key,Callable<V> build) {
-            Task<V> task;boolean owner;
-            synchronized(this) {
-                task=entries.get(key);owner=task==null;
-                if(owner){task=new Task<>(kind,build);entries.put(key,task);builds.increment();}
-                else hits.increment();
-            }
-            try {
-                V result=owner?task.read(key):task.await(key);
-                synchronized(this) {
-                    var it=entries.entrySet().iterator();
-                    while(entries.size()>limit.getAsInt() && it.hasNext()) {var e=it.next();if(!e.getKey().equals(key)&&e.getValue().isDone()){it.remove();evictions.increment();}}
+            Entry<V> entry;
+            synchronized(this){entry=entries.get(key);if(entry==null){entry=new Entry<>();entries.put(key,entry);builds.increment();}else hits.increment();}
+            for(;;) {
+                boolean owner=false;java.util.concurrent.CompletableFuture<?> signal;
+                synchronized(this){
+                    if(entry.result.isDone())return entry.result.read(kind,key);
+                    if(!entry.busy && (entry.dependency==null||entry.dependency.isDone())){entry.busy=true;entry.dependency=null;owner=true;}
+                    signal=entry.dependency!=null?entry.dependency:entry.changed;
                 }
-                return result;
-            } catch(InterruptedException stopped) {
-                Thread.currentThread().interrupt();
-                throw new CancellationException();
-            } catch(ExecutionException failure) {
-                synchronized(this) { entries.remove(key,task); }
-                if(failure.getCause() instanceof RuntimeException runtime) throw runtime;
-                if(failure.getCause() instanceof Error error) throw error;
-                throw new IllegalStateException("Surface chunk sampling failed",failure.getCause());
+                if(owner) {
+                    try(var profile=entry.result.build(kind)) {
+                        // Use this caller's sampler, never a closure retained from another worker.
+                        V value=build.call();entry.result.complete(value);
+                        synchronized(this){var it=entries.entrySet().iterator();while(entries.size()>limit.getAsInt()&&it.hasNext()){var e=it.next();if(e.getValue()!=entry&&e.getValue().result.isDone()){it.remove();evictions.increment();}}}
+                        return value;
+                    }catch(CachePause.Pending pending){synchronized(this){entry.dependency=pending.result();}throw pending;}
+                    catch(Throwable failure){entry.result.completeExceptionally(failure);synchronized(this){entries.remove(key,entry);}if(failure instanceof RuntimeException r)throw r;if(failure instanceof Error e)throw e;throw new IllegalStateException(failure);}
+                    finally{synchronized(this){entry.busy=false;entry.changed.complete(null);entry.changed=new java.util.concurrent.CompletableFuture<>();}}
+                }
+                CachePause.waitFor(signal);
+                try{signal.get();}catch(InterruptedException stopped){Thread.currentThread().interrupt();throw new CancellationException();}catch(ExecutionException failure){throw new IllegalStateException(failure.getCause());}
             }
         }
-
     }
 
     public WorldTerrainSampler(WorldDefinition world,Shared shared) {
         this.world=world;
         this.shared=shared;
         selectedSurface=LodSettings.get().generation().selectedSurface() && shared.selectedSurfaceSupported.get();
-        biomeResolver=world.mode()==WorldDefinition.Mode.LOADED_CHUNKS?null:world.generator().getBiomeSource().createUncachedResolver(world.randomState());
+        biomeResolver=world.mode()==WorldDefinition.Mode.LOADED_CHUNKS?null:shared.stableBiomes.resolver(world);
         biomes=biomeResolver==null?null:new BiomeManager(this::noiseBiome,BiomeManager.obfuscateSeed(world.seed()));
         biomeRegistry=world.registries().lookupOrThrow(Registries.BIOME);
         boolean noise=world.mode()==WorldDefinition.Mode.NOISE_BASED;
         generationContext=noise?new WorldGenerationContext(world.generator(),world.heights()):null;
-        noiseColumns=noise?new NoiseColumns(world):null;
+        noiseColumns=noise?new NoiseColumns(world,shared.execution):null;
         materialSamplers=noise?world.randomState().samplersWithContext(SamplerContext.builder().enableCaches().build()):null;
         empty=new SurfaceSample((short)minY(),(short)0,0,0,0,false,false,0,0);
         if(world.mode()==WorldDefinition.Mode.SUPERFLAT) {
@@ -273,8 +267,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     public ScratchTerrain scratchTerrainMode() { return scratchTerrain; }
 
     public static boolean resumableSurface(WorldDefinition world,int spacing) {
-        return world.mode()==WorldDefinition.Mode.NOISE_BASED && spacing<=FULL_SURFACE_SPACING
-            && (spacing<2 || !world.gpuSamplingCompatible() || !LodSettings.get().gpuSurfaceSampling());
+        return world.mode()==WorldDefinition.Mode.NOISE_BASED && spacing<=16;
     }
     List<FeatureSorter.StepFeatureData> featureSteps() { return shared.features.get(); }
 
@@ -308,8 +301,6 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             Arrays.fill(result,flat.sample());
             return result;
         }
-        if(spacing>=2 && world.gpuSamplingCompatible() && shared.gpuSampling.getAsBoolean() && (shared.sources==null||!shared.sources.possible(ox,oz,ox+(width-1)*spacing,oz+(depth-1)*spacing))
-            && sampleGpu(result,ox,oz,width,depth,spacing,cancelled)) return result;
 
         if(spacing==1&&noiseColumns!=null&&flat==null){fillUnitRegion(result,ox,oz,width,0,0,width,depth,cancelled);return result;}
         boolean batched=spacing>FULL_SURFACE_SPACING && spacing<=16;
@@ -505,8 +496,8 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             lastChunk=shared.dense.get(key,() -> {
                 var pos=ChunkPos.unpack(chunk);var surfaces=new Surface[256];
                 // Exact vanilla surface rules over native density bands; structures and unsupported biomes use the full path.
-                if(shared.nativeColumns&&starts.isEmpty()&&shared.selectedSurfaceSupported.get()){
-                    var columns=SelectedSurfaceColumns.sample(world,biomes,generationContext,pos,1,null);
+                if(shared.nativeColumns&&shared.stableBiomes.supported&&starts.isEmpty()&&shared.selectedSurfaceSupported.get()){
+                    var columns=SelectedSurfaceColumns.sample(world,biomes,generationContext,pos,1,null,shared.execution);
                     if(columns!=null){
                         for(int dz=0;dz<16;dz++)for(int dx=0;dx<16;dx++)
                             surfaces[dz*16+dx]=describe(pos.getMinBlockX()+dx,pos.getMinBlockZ()+dz,columns[dz*16+dx],false,null);
@@ -535,7 +526,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
                     var coarser=spacing==2?shared.selected.ready(new ChunkKey(chunk,false,false,4)):null;
                     var known=coarser==null?null:coarser.columns();
                     var pos=ChunkPos.unpack(chunk);
-                    var columns=SelectedSurfaceColumns.sample(world,biomes,generationContext,pos,spacing,known);
+                    var columns=SelectedSurfaceColumns.sample(world,biomes,generationContext,pos,spacing,known,shared.execution);
                     if(columns==null)return null;
                     var surfaces=coarser==null?new Surface[256]:coarser.surfaces().clone();
                     for(int dz=0;dz<16;dz+=spacing)for(int dx=0;dx<16;dx+=spacing) {
@@ -719,36 +710,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             generationContext,biomes::getBiome,gradients,materialSamplers,new BlockPos(x,y,z),waterAbove).orElse(settings.defaultBlock());
     }
 
-    private boolean sampleGpu(SurfaceSample[] result,int ox,int oz,int width,int depth,int spacing,BooleanSupplier cancelled) {
-        long started=System.nanoTime();
-        var measured=WorldgenProfiler.measure(Phase.GPU_WAIT,() ->
-            GpuSurfaceSampler.sample(ox,oz,width,depth,spacing,world.seed(),minY(),maxY(),seaLevel(),cancelled));
-        if(measured==null) return false;
-        long metadataStart=System.nanoTime();
-        try(var profile=WorldgenProfiler.scope(Phase.BIOME_COLOR)) {
-            for(int z=0;z<depth;z++) for(int x=0;x<width;x++) {
-                check(cancelled);
-                int wx=ox+x*spacing,wz=oz+z*spacing,top=measured.heights()[z*width+x];
-                boolean wet=top<seaLevel();
-                var biome=biomeAt(wx,top-1,wz);
-                var name=biome.unwrapKey().orElseThrow().identifier().getPath();
-                int color=biome.value().getGrassColor(wx,wz);
-                if(name.contains("desert") || name.contains("beach")) color=0xd8c38a;
-                else if(name.contains("badlands")) color=0xb86b40;
-                else if(biome.value().getBaseTemperature()<.15f) color=0xe7edf0;
-                else if(name.contains("peak") || name.contains("stony")) color=0x92928c;
-                var sample=new SurfaceSample(checkedY(top),checkedY(wet?seaLevel():0),biomeRegistry.getId(biome.value()),color,
-                    biome.value().getWaterColor(),true,wet,TextureMaterial.terrain(color),biome.value().getFoliageColor());
-                result[z*width+x]=blend(wx,wz,spacing,sample);
-            }
-        }
-        long finished=System.nanoTime();
-        FarAwayClient.LOGGER.info("FarAway GPU surface timing lod={} originX={} originZ={} samples={} queueMs={} submitMs={} completionWaitMs={} gpuMs={} readbackMs={} requestMs={} workerWaitMs={} biomeMetadataMs={} totalMs={}",
-            Integer.numberOfTrailingZeros(spacing),ox,oz,result.length,measured.queueNs()/1e6,measured.submitNs()/1e6,
-            measured.completionWaitNs()/1e6,measured.gpuNs()/1e6,measured.readbackNs()/1e6,measured.totalNs()/1e6,
-            (metadataStart-started)/1e6,(finished-metadataStart)/1e6,(finished-started)/1e6);
-        return true;
-    }
+
 
     private SurfaceSample[] loadedRegion(int ox,int oz,int width,int depth,int spacing,BooleanSupplier cancelled) {
         var level=world.sourceLevel();

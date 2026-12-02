@@ -32,19 +32,24 @@ final class NoiseColumns {
     record Column(int topY,int waterY,boolean wet,BlockState surface) {}
     private static final Predicate<BlockState> SOLID=Heightmap.Types.OCEAN_FLOOR_WG.isOpaque();
     private final WorldDefinition world;
+    private final WorldgenExecution execution;
     private final NoiseGeneratorAccess generator;
     private final int minY,maxY;
     private final Scan scan=new Scan();
     private final Scan[] batchScans=new Scan[16];
     private final Column[] batchColumns=new Column[16];
 
-    NoiseColumns(WorldDefinition world) {
+    NoiseColumns(WorldDefinition world){this(world,null);}
+    NoiseColumns(WorldDefinition world,WorldgenExecution execution) {
+        this.execution=execution;
         this.world=world;
         generator=(NoiseGeneratorAccess)(Object)world.noiseGenerator();
         var settings=world.noiseGenerator().generatorSettings().value().noiseSettings().clampToHeightAccessor(world.heights());
         minY=settings.minY();
         maxY=minY+settings.height()-1;
     }
+
+    private ScopedDensityBuffer sample(net.minecraft.world.level.levelgen.densityfunction.DensitySampler.Bound sampler,DensityVolume volume){return execution==null?sampler.sampleVolume(volume):execution.sample(sampler,volume);}
 
     Column scan(int x,int z) {
         scan.reset(maxY);
@@ -76,7 +81,7 @@ final class NoiseColumns {
                 check(cancelled);
                 int wx=area.blockX(x),wz=area.blockZ(z);
                 var volume=new DensityVolume(1,area.sizeY(),1,wx,minY,wz);
-                try(var values=density.sampleVolume(volume)) {
+                try(var values=sample(density,volume)) {
                     WorldgenProfiler.count(WorldgenProfiler.Counter.DENSITY_REQUESTED_POINTS,area.sizeY());
                     WorldgenProfiler.count(WorldgenProfiler.Counter.DENSITY_BANDS,1);
                     for(int y=maxY;y>=minY;y--) {
@@ -119,7 +124,7 @@ final class NoiseColumns {
             var area=new DensityVolume(stride,layers,stride,startX,minY,startZ,spacing,step,spacing);
             try(var chunk=new NoiseChunk(world.randomState(),null,settings,generator.faraway$globalFluidPicker().get(),Blender.empty(),area)) {
                 var density=chunk.cachingSamplers().get(settings.noiseRouter().finalDensity());
-                try(var values=density.sampleVolume(area)) {
+                try(var values=sample(density,area)) {
                     for(int z=0;z<stride;z++)for(int x=0;x<stride;x++) {
                         check(cancelled);
                         int wx=area.blockX(x),wz=area.blockZ(z);
@@ -227,7 +232,9 @@ final class NoiseColumns {
 
         /** Known raw surface columns are unblended and immutable; only missing columns are evaluated. */
         static NoiseColumns.Column[] sample(WorldDefinition world,BiomeManager biomes,WorldGenerationContext generation,
-                                            ChunkPos pos,int spacing,NoiseColumns.Column[] known) {
+                                            ChunkPos pos,int spacing,NoiseColumns.Column[] known){return sample(world,biomes,generation,pos,spacing,known,null);}
+        static NoiseColumns.Column[] sample(WorldDefinition world,BiomeManager biomes,WorldGenerationContext generation,
+                                            ChunkPos pos,int spacing,NoiseColumns.Column[] known,WorldgenExecution execution) {
             if(spacing!=1&&spacing!=2&&spacing!=4)throw new IllegalArgumentException("Unsupported surface spacing");
             if(SharedConstants.DEBUG_AQUIFERS) return null;
             boolean missing=false;
@@ -244,7 +251,7 @@ final class NoiseColumns {
                 () -> new NoiseChunk(world.randomState(),null,settings,access.faraway$globalFluidPicker().get(),Blender.empty(),volume));
             try(noiseChunk) {
                 var density=noiseChunk.cachingSamplers().get(settings.noiseRouter().finalDensity());
-                try(var terrain=new Terrain(noiseChunk,volume,density::sampleVolume,settings.defaultBlock(),biomes,spacing,known)) {
+                try(var terrain=new Terrain(noiseChunk,volume,band -> execution==null?density.sampleVolume(band):execution.sample(density,band),settings.defaultBlock(),biomes,spacing,known)) {
                     var raw=new RawColumn[256];
                     try(var profile=WorldgenProfiler.scope(Phase.NOISE)) {
                         for(int z=0;z<16;z+=spacing)for(int x=0;x<16;x+=spacing) {
