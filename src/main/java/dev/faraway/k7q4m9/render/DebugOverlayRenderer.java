@@ -40,19 +40,19 @@ import static dev.faraway.k7q4m9.render.PreviewRenderer.profiledTransform;
 
 /** Draws planned LODs, culling edges and the frozen camera frustum. */
 final class DebugOverlayRenderer {
-    private static final RenderPipeline GEN_PREVIEW=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+    private static final RenderPipeline GEN_PREVIEW=dev.faraway.k7q4m9.client.ClientPlatform.get().registerPipeline(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
         .withLocation(Identifier.parse("faraway:pipeline/gen_preview"))
         .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
         .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
         .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
         .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,false)).build());
-    private static final RenderPipeline FRUSTUM_EDGES_OVERLAY=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+    private static final RenderPipeline FRUSTUM_EDGES_OVERLAY=dev.faraway.k7q4m9.client.ClientPlatform.get().registerPipeline(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
         .withLocation(Identifier.parse("faraway:pipeline/frustum_edges_overlay"))
         .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
         .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
         .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
         .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS,false)).build());
-    private static final RenderPipeline PLANNED_LODS=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+    private static final RenderPipeline PLANNED_LODS=dev.faraway.k7q4m9.client.ClientPlatform.get().registerPipeline(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
         .withLocation(Identifier.parse("faraway:pipeline/planned_lods"))
         .withVertexShader(Identifier.parse("faraway:core/planned_lods"))
         .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))
@@ -61,7 +61,7 @@ final class DebugOverlayRenderer {
             .addAttribute("PackedHigh",GpuFormat.R32_UINT).build())
         .withPrimitiveTopology(PrimitiveTopology.DEBUG_LINES).withCull(false)
         .withDepthStencilState(new DepthStencilState(CompareOp.ALWAYS_PASS,false)).build());
-    private static final RenderPipeline FRUSTUM_ARROW=RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+    private static final RenderPipeline FRUSTUM_ARROW=dev.faraway.k7q4m9.client.ClientPlatform.get().registerPipeline(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
         .withLocation(Identifier.parse("faraway:pipeline/frustum_arrow"))
         .withVertexShader(Identifier.parse("faraway:core/gen_preview"))
         .withFragmentShader(Identifier.parse("faraway:core/gen_preview"))

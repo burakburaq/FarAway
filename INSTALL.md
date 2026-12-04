@@ -2,11 +2,12 @@
 FarAway is an experimental client mod for Minecraft Java Edition 26.3.
 
 ## Requirements
-- JDK 25
-- Gradle 9.6.0
-- Fabric Loader 0.20.1 or newer 
-- Fabric API for Minecraft 26.3
-- Sodium 0.9.2 for Minecraft 26.3
+- Java 25 and Minecraft 26.3 with the OpenGL graphics API
+- Fabric Loader 0.20.1 or newer and Fabric API, or NeoForge 26.3.0.119 or newer on the 26.3 line
+- Gradle 9.6.0 when building from source
+
+Sodium is optional. The tested configurations use Sodium 0.9.2 on Fabric
+and Sodium 0.9.3 on NeoForge.
 
 ## Build and run
 Set `JAVA_HOME` to JDK 25, make Gradle available on your `PATH`, and run from the project root:
@@ -15,7 +16,8 @@ gradle build
 gradle -PfarawayWorldGrid runClient
 ```
 
-Build output is in `build/libs/`. To install the JAR, use a Minecraft 26.3 Fabric profile and place the JAR compatible Fabric API, and Sodium 0.9.2 in its `mods` folder. The normal launcher profile has not yet been verified.
+Build output is in `build/libs/`. Place the same FarAway JAR in the `mods/`
+folder of a Minecraft 26.3 Fabric or NeoForge profile.
 
 On Windows, `start-client.cmd` also works if JDK 25 is installed under `.tools/java/` and Gradle 9.6.0 under `.tools/gradle-9.6.0/`. These local tools are not included in the repository.
 
@@ -46,12 +48,11 @@ for a Minecraft version:
 ```powershell
 .\scripts\setup-test-profiles.ps1 -MinecraftVersion 26.3 `
     -WorldTemplate 'run/saves/FarAway-M2-Seed0' `
-    -FarAwayJar 'build/libs/FarAway-0.1.0+mc26.3.jar'
+    -FarAwayJar 'build/libs/FarAway-0.1.0-alpha.1+mc26.3.jar'
 ```
 
 Supply a world saved in the matching Minecraft version. Each profile receives
 its own copy without the FarAway disk cache or session lock. Existing profile
 worlds and configuration are preserved. The script verifies that every managed
-`FarAway.jar` matches the supplied release artifact. A prepared profile awaits
-that artifact until a compatible port is available. The current development
-JAR requires Sodium and Fabric, as described above.
+`FarAway.jar` matches the supplied artifact. The four 26.3 profiles can use
+the same JAR. Profiles for other Minecraft versions await their own ports.

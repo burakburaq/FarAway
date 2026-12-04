@@ -9,7 +9,7 @@ import java.security.MessageDigest;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
-import net.fabricmc.loader.api.FabricLoader;
+import dev.faraway.k7q4m9.client.ClientPlatform;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.RegistryOps;
@@ -34,9 +34,8 @@ public final class WorldCacheIdentity {
         var biomes=world.registries().lookupOrThrow(Registries.BIOME);
         biomes.entrySet().stream().sorted(Comparator.comparingInt(e -> biomes.getId(e.getValue())))
             .forEach(e -> add(hash,e.getKey().identifier().toString()));
-        FabricLoader.getInstance().getAllMods().stream().map(m -> m.getMetadata())
-            .sorted(Comparator.comparing(m -> m.getId()))
-            .forEach(m -> add(hash,m.getId()+":"+m.getVersion().getFriendlyString()));
+        ClientPlatform.get().mods().entrySet().stream().sorted(java.util.Map.Entry.comparingByKey())
+            .forEach(m -> add(hash,m.getKey()+":"+m.getValue()));
         var packs=server.listPacks().map(p -> p.packId()).toList();
         for(var pack:packs)add(hash,pack);
         for(var prefix:List.of("worldgen","dimension","dimension_type","tags/worldgen","tags/block","structure")) {

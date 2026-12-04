@@ -34,7 +34,8 @@ public final class VanillaCoverage {
     private final int[] sectionBits=new int[SECTION_WORDS];
     private boolean volume;
     private final BlockPos.MutableBlockPos cursor=new BlockPos.MutableBlockPos();
-    private final SodiumCoverage sodiumCoverage=new SodiumCoverage();
+    private final boolean sodiumPresent=dev.faraway.k7q4m9.client.ClientPlatform.get().isModLoaded("sodium");
+    private final SodiumCoverage sodiumCoverage=sodiumPresent?SodiumCoverage.create():null;
     private final LongOpenHashSet drawnSections=new LongOpenHashSet();
 
     public void reset() { surfaces.clear(); columns.clear(); Arrays.fill(bits,0); Arrays.fill(sectionBits,0); volume=false; ready=0; }
@@ -112,8 +113,10 @@ public final class VanillaCoverage {
         var camera=dev.faraway.k7q4m9.client.Freecam.planPosition(client.gameRenderer.mainCamera().blockPosition());
         originX=Math.floorDiv(camera.getX(),16)-WIDTH/2;
         originZ=Math.floorDiv(camera.getZ(),16)-WIDTH/2;
-        sodiumCoverage.collect(drawnSections);
+        drawnSections.clear();
         if(client.level!=null) {
+            if(sodiumCoverage!=null)sodiumCoverage.collect(drawnSections);
+            else if(!sodiumPresent && client.levelRenderer instanceof VanillaSections vanilla)vanilla.faraway$collectDrawableSections(drawnSections);
             for(long section:drawnSections)columns.add(ChunkPos.fromSectionNode(section));
             if(volume) {
                 for(long section:drawnSections) {
@@ -129,7 +132,7 @@ public final class VanillaCoverage {
                 var chunk=client.level.getChunkSource().getChunk(x,z,ChunkStatus.FULL,false);
                 if(chunk==null || !chunk.hasPrimedHeightmap(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES)) continue;
                 long hash=Arrays.hashCode(chunk.getOrCreateHeightmapUnprimed(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES).getRawData());
-                // Sodium owns the section meshes. Use the client chunk mutation directly,
+                // Track the client chunk mutation independently of the renderer,
                 // including edits below the top block and packets replacing an existing chunk.
                 hash=31*hash+((ChunkBorderRevision)chunk).faraway$borderRevision();
                 var surface=surfaces.get(key);
@@ -179,12 +182,23 @@ public final class VanillaCoverage {
     }
     private record Surface(LevelChunk chunk,long hash,int minSection,int groundMaxSection) {}
 
+    /** Exposes vanilla section data without depending on a loader or Sodium. */
+    public interface VanillaSections {
+        void faraway$collectDrawableSections(LongOpenHashSet sections);
+    }
+
     /** Read-only adapter for the installed Sodium 0.9.2 render lists. */
     private static final class SodiumCoverage {
         private final Method instance,lists,iterator,region,geometry,hasNext,next,x,y,z,ux,uy,uz;
         private final Field manager;
-        SodiumCoverage() {
-            try {
+        static SodiumCoverage create() {
+            try { return new SodiumCoverage(); }
+            catch(ReflectiveOperationException | LinkageError e) {
+                dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("Cannot read Sodium coverage; FarAway will keep LOD coverage conservative",e);
+                return null;
+            }
+        }
+        private SodiumCoverage() throws ReflectiveOperationException {
                 String root="net.caffeinemc.mods.sodium.client.";
                 var renderer=Class.forName(root+"render.SodiumWorldRenderer");
                 instance=renderer.getMethod("instanceNullable");
@@ -196,10 +210,8 @@ public final class VanillaCoverage {
                 var bytes=Class.forName(root+"util.iterator.ByteIterator");hasNext=bytes.getMethod("hasNext");next=bytes.getMethod("nextByteAsInt");
                 var r=Class.forName(root+"render.chunk.region.RenderRegion");x=r.getMethod("getChunkX");y=r.getMethod("getChunkY");z=r.getMethod("getChunkZ");
                 var index=Class.forName(root+"render.chunk.LocalSectionIndex");ux=index.getMethod("unpackX",int.class);uy=index.getMethod("unpackY",int.class);uz=index.getMethod("unpackZ",int.class);
-            } catch(ReflectiveOperationException e) {throw new IllegalStateException("Unsupported Sodium coverage API",e);}
         }
         void collect(LongOpenHashSet sections) {
-            sections.clear();
             try {
                 var renderer=instance.invoke(null);if(renderer==null)return;
                 var m=manager.get(renderer);if(m==null)return;

@@ -56,7 +56,7 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
     public boolean usesNativeBiomeResolver() {
         // TerraBlender extends the generator's resolver with positional regions.
         // A private copy of Climate.ParameterList loses that data and bypasses its hooks.
-        return net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("terrablender");
+        return dev.faraway.k7q4m9.client.ClientPlatform.get().isModLoaded("terrablender");
     }
 
     public boolean volumeTerrain() { return terrainShape!=TerrainShape.SURFACE; }

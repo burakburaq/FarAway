@@ -6,7 +6,7 @@ import java.nio.file.Files;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import net.fabricmc.loader.api.FabricLoader;
+import dev.faraway.k7q4m9.client.ClientPlatform;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkAccess;
@@ -51,7 +51,7 @@ public final class WorldgenProfiler {
         var report=session.finish();
         Thread.ofPlatform().name("FarAway worldgen report").start(() -> {
             try {
-                var path=FabricLoader.getInstance().getGameDir().resolve("logs")
+                var path=ClientPlatform.get().gameDirectory().resolve("logs")
                     .resolve("faraway-worldgen-"+Instant.now().toString().replace(':','-')+".tsv");
                 Files.createDirectories(path.getParent());
                 Files.writeString(path,report);

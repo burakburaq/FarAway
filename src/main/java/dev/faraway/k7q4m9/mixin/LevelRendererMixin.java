@@ -3,8 +3,13 @@ package dev.faraway.k7q4m9.mixin;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import dev.faraway.k7q4m9.client.ClientOptionLocks;
 import dev.faraway.k7q4m9.client.FarAwayClient;
+import dev.faraway.k7q4m9.render.VanillaCoverage;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 import net.minecraft.client.renderer.LevelRenderer;
 import net.minecraft.client.renderer.chunk.ChunkSectionsToRender;
+import net.minecraft.client.renderer.chunk.ChunkSectionLayer;
+import net.minecraft.client.renderer.chunk.SectionRenderDispatcher;
 import net.minecraft.client.renderer.feature.FeatureRenderDispatcher;
 import net.minecraft.client.renderer.state.level.CameraRenderState;
 import net.minecraft.client.renderer.state.level.LevelRenderState;
@@ -20,8 +25,34 @@ import org.spongepowered.asm.mixin.injection.invoke.arg.Args;
 
 /** Native 26.3 backend. Iris integration remains a separate adapter milestone. */
 @Mixin(LevelRenderer.class)
-public abstract class LevelRendererMixin {
+public abstract class LevelRendererMixin implements VanillaCoverage.VanillaSections {
     @Shadow @Final private LevelRenderState levelRenderState;
+    @Shadow @Final private ObjectArrayList<SectionRenderDispatcher.RenderSection> visibleSections;
+    @Shadow private SectionRenderDispatcher sectionRenderDispatcher;
+
+    @Override
+    public void faraway$collectDrawableSections(LongOpenHashSet sections) {
+        var dispatcher=sectionRenderDispatcher;
+        if(dispatcher==null || visibleSections.isEmpty())return;
+        var layers=ChunkSectionLayer.values();
+        dispatcher.lock();
+        try {
+            for(var section:visibleSections) {
+                var mesh=section.getSectionMesh();
+                if(!mesh.hasRenderableLayers())continue;
+                for(var layer:layers) {
+                    var draw=mesh.getSectionDraw(layer);
+                    if(draw==null)continue;
+                    var slice=dispatcher.getRenderSectionSlice(mesh,layer);
+                    if(slice!=null && (!draw.hasCustomIndexBuffer() || slice.indexBuffer()!=null)) {
+                        sections.add(section.getSectionNode());
+                        break;
+                    }
+                }
+            }
+        } finally { dispatcher.unlock(); }
+    }
+
     @Inject(method="render",at=@At("HEAD"))
     private void farawayPrepare(CallbackInfo ci) {
         if(!dev.faraway.k7q4m9.client.LodSettings.active())return;
@@ -31,7 +62,7 @@ public abstract class LevelRendererMixin {
         FarAwayClient.prepareFrame();
     }
     @Inject(method="render",at=@At("RETURN"))
-    private void farawayProfileEnd(CallbackInfo ci) { if(!dev.faraway.k7q4m9.client.LodSettings.active())return; FarAwayClient.renderPreviewOverlay(net.minecraft.client.Minecraft.getInstance().gameRenderer.mainRenderTarget(),levelRenderState.cameraRenderState); dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.end(); dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.end(); }
+    private void farawayProfileEnd(CallbackInfo ci) { if(!dev.faraway.k7q4m9.client.LodSettings.active())return; FarAwayClient.afterMain(); FarAwayClient.renderPreviewOverlay(net.minecraft.client.Minecraft.getInstance().gameRenderer.mainRenderTarget(),levelRenderState.cameraRenderState); dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.end(); dev.faraway.k7q4m9.diagnostics.AdvancedRenderTiming.end(); }
 
     @ModifyVariable(method="render",at=@At("HEAD"),argsOnly=true)
     private org.joml.Vector4f farawayWhiteBackground(org.joml.Vector4f color) {

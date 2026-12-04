@@ -5,10 +5,9 @@ import java.nio.file.Path;
 import java.time.Instant;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
-import net.fabricmc.fabric.api.client.command.v2.FabricClientCommandSource;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.client.rendering.v1.level.LevelRenderEvents;
+import com.mojang.brigadier.CommandDispatcher;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
 import dev.faraway.k7q4m9.diagnostics.FrameRecorder;
@@ -198,88 +197,88 @@ public final class DiagnosticsCommands {
         return String.format(java.util.Locale.ROOT,"%s: %d tiles â‹… %.1f/%.0f MB",name,count,used/1048576.0,budget/1048576.0);
     }
 
-    public void register() {
-        KeyBindings.register();
-        net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry.addLast(
-            net.minecraft.resources.Identifier.parse("faraway:performance"),(graphics,delta) -> {
-                if(!LodSettings.active())return;
+    void renderHud(net.minecraft.client.gui.GuiGraphicsExtractor graphics) {
+        if(!LodSettings.active())return;
+        var client=Minecraft.getInstance();
+        if(client.level==null)return;
+        if(Freecam.active() && !client.gui.hud.isHidden()) {
+            String multiplier=String.format(java.util.Locale.ROOT,"Speed Multiplier: %.2f",Freecam.speedExponent());
+            graphics.centeredText(client.font,Component.literal(multiplier),graphics.guiWidth()/2,graphics.guiHeight()-65,0xffffffff);
+            String speed=String.format(java.util.Locale.ROOT,"%.1f blocks/s",Freecam.speed());
+            graphics.centeredText(client.font,Component.literal(speed),graphics.guiWidth()/2,graphics.guiHeight()-55,0xffffffff);
+        }
+        if(!Diagnostics.enabled())return;
+        var hud=readyHud;
+        if(hud.epoch()==Diagnostics.epoch())drawHud(graphics,client,hud);
+    }
+
+    void tick(Minecraft client) {
+        KeyBindings.Action shortcut;
+        while((shortcut=KeyBindings.poll())!=null) {
+            if(client.level==null || client.gui.screen()!=null)continue;
+            switch(shortcut) {
+                case FREECAM -> {if(LodSettings.active())Freecam.toggleFreecam();}
+                case DEBUGCAM -> {if(LodSettings.active())Freecam.toggle();}
+                case SETTINGS -> openLodSettings=true;
+            }
+        }
+        if(openLodSettings) { openLodSettings=false; client.gui.setScreen(new LodSettingsScreen()); }
+        if(Boolean.getBoolean("faraway.streamingSmoke"))smokeTick(client);
+    }
+
+    void afterMain() {
+        if(!LodSettings.active())return;
+        long now=System.nanoTime();
+        recorder.frame(now);
+        var client=Minecraft.getInstance();
+        fpsRecorder.observe(now,client.getFps());
+        if(recorder.active() && client.player!=null) {
+            var pos=client.player.position();
+            coverageRecorder.observe(now,pos.x,pos.y,pos.z,session.renderer().metrics());
+        }
+    }
+
+    <S> void registerCommands(CommandDispatcher<S> dispatcher,BiConsumer<S,Component> feedback,BiConsumer<S,Component> error) {
+        Function<String,LiteralArgumentBuilder<S>> literal=LiteralArgumentBuilder::literal;
+        var faraway=dispatcher.register(literal.apply("faraway")
+            .then(literal.apply("settings").executes(c -> { openLodSettings=true; return 1; }))
+            .then(literal.apply("clear").requires(c -> LodSettings.active()).executes(c -> {
+                var source=c.getSource();
+                session.clearTilesAndMetrics().thenRun(() -> Minecraft.getInstance().execute(() ->
+                    feedback.accept(source,Component.literal("FarAway tiles cleared."))));
+                return 1;
+            }))
+            .then(literal.apply("cache").then(literal.apply("clear").requires(c -> LodSettings.active()).executes(c -> {
                 var client=Minecraft.getInstance();
-                if(client.level!=null && Freecam.active() && !client.gui.hud.isHidden()) {
-                    String multiplier=String.format(java.util.Locale.ROOT,"Speed Multiplier: %.2f",Freecam.speedExponent());
-                    graphics.centeredText(client.font,Component.literal(multiplier),graphics.guiWidth()/2,graphics.guiHeight()-65,0xffffffff);
-                    String speed=String.format(java.util.Locale.ROOT,"%.1f blocks/s",Freecam.speed());
-                    graphics.centeredText(client.font,Component.literal(speed),graphics.guiWidth()/2,graphics.guiHeight()-55,0xffffffff);
-                }
-                if(client.level==null) return;
-                if(!Diagnostics.enabled())return;
-                var hud=readyHud;if(hud.epoch()!=Diagnostics.epoch())return;
-                drawHud(graphics,client,hud);
-            });
-        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            KeyBindings.Action shortcut;
-            while((shortcut=KeyBindings.poll())!=null) {
-                if(client.level==null || client.gui.screen()!=null)continue;
-                switch(shortcut) {
-                    case FREECAM -> {if(LodSettings.active())Freecam.toggleFreecam();}
-                    case DEBUGCAM -> {if(LodSettings.active())Freecam.toggle();}
-                    case SETTINGS -> openLodSettings=true;
-                }
-            }
-            if(openLodSettings) { openLodSettings=false; client.gui.setScreen(new LodSettingsScreen()); }
-        });
-        if (Boolean.getBoolean("faraway.streamingSmoke")) ClientTickEvents.END_CLIENT_TICK.register(this::smokeTick);
-        LevelRenderEvents.END_MAIN.register(context -> {
-            if(!LodSettings.active())return;
-            long now = System.nanoTime();
-            recorder.frame(now);
-            var client=Minecraft.getInstance();
-            fpsRecorder.observe(now, client.getFps());
-            if(recorder.active() && client.player!=null) {
-                var pos=client.player.position();
-                coverageRecorder.observe(now,pos.x,pos.y,pos.z,session.renderer().metrics());
-            }
-        });
-        ClientCommandRegistrationCallback.EVENT.register((dispatcher, context) -> {
-            var faraway=dispatcher.register(literal("faraway")
-                .then(literal("settings").executes(c -> { openLodSettings=true; return 1; }))
-                .then(literal("clear").requires(c -> LodSettings.active()).executes(c -> {
-                    var source=c.getSource();
-                    session.clearTilesAndMetrics().thenRun(() -> Minecraft.getInstance().execute(() -> {
-                        source.sendFeedback(Component.literal("FarAway tiles cleared."));
-                    }));
-                    return 1;
-                }))
-                .then(literal("cache").then(literal("clear").requires(c -> LodSettings.active()).executes(c -> {
-                    var client=Minecraft.getInstance();
-                    var source=c.getSource();
-                    session.clearDiskCache(client).whenComplete((ignored,failure) -> client.execute(() -> {
-                        if(failure==null)source.sendFeedback(Component.literal("FarAway disk cache cleared."));
-                        else source.sendError(Component.literal("FarAway disk cache could not be cleared: "+failure.getMessage()));
-                    }));
+                var source=c.getSource();
+                session.clearDiskCache(client).whenComplete((ignored,failure) -> client.execute(() -> {
+                    if(failure==null)feedback.accept(source,Component.literal("FarAway disk cache cleared."));
+                    else error.accept(source,Component.literal("FarAway disk cache could not be cleared: "+failure.getMessage()));
+                }));
+                return 1;
+            })))
+            .then(literal.apply("test").requires(c -> LodSettings.active())
+                .then(literal.apply("compression")
+                    .executes(c -> startCompression(c.getSource(),false,feedback,error))
+                    .then(literal.apply("write-only").executes(c -> startCompression(c.getSource(),true,feedback,error))))
+                .then(literal.apply("cancel").executes(c -> {
+                    if(!CompressionTest.cancel()) {
+                        error.accept(c.getSource(),Component.literal("No FarAway test is running."));
+                        return 0;
+                    }
+                    feedback.accept(c.getSource(),Component.literal("FarAway test cancellation requested."));
                     return 1;
                 })))
-                .then(literal("test").requires(c -> LodSettings.active())
-                    .then(literal("compression")
-                        .executes(c -> startCompression(c.getSource(),false))
-                        .then(literal("write-only").executes(c -> startCompression(c.getSource(),true))))
-                    .then(literal("cancel").executes(c -> {
-                        if(!CompressionTest.cancel()) {
-                            c.getSource().sendError(Component.literal("No FarAway test is running."));
-                            return 0;
-                        }
-                        c.getSource().sendFeedback(Component.literal("FarAway test cancellation requested."));
-                        return 1;
-                    })))
-                .then(literal("status").executes(c -> {
-                    c.getSource().sendFeedback(Component.literal("FarAway 26.3: " + session.renderer().status() + session.diskCacheStatus()));
-                    return 1;
-                })));
-            dispatcher.register(literal("fa").redirect(faraway));
-        });
+            .then(literal.apply("status").executes(c -> {
+                feedback.accept(c.getSource(),Component.literal("FarAway 26.3: "+session.renderer().status()+session.diskCacheStatus()));
+                return 1;
+            })));
+        dispatcher.register(literal.apply("fa").redirect(faraway));
     }
-    private int startCompression(FabricClientCommandSource source,boolean writeOnly) {
+
+    private <S> int startCompression(S source,boolean writeOnly,BiConsumer<S,Component> feedback,BiConsumer<S,Component> error) {
         return CompressionTest.start(Minecraft.getInstance(),session,writeOnly,
-            source::sendFeedback,text -> source.sendError(Component.literal(text)));
+            text -> feedback.accept(source,text),text -> error.accept(source,Component.literal(text)));
     }
     private static String stageCulled(long before,long after,String stage) {
         long removed=Math.max(0,before-after);double percent=before==0?0:100.0*removed/before;
@@ -439,8 +438,8 @@ public final class DiagnosticsCommands {
             values.put("position",client.player.position().toString());
             values.put("rotation",client.player.getYRot()+","+client.player.getXRot());
         }
-        var mods=net.fabricmc.loader.api.FabricLoader.getInstance().getAllMods().stream()
-            .map(mod -> mod.getMetadata().getId()+"="+mod.getMetadata().getVersion().getFriendlyString()).sorted().toList();
+        var mods=ClientPlatform.get().mods().entrySet().stream()
+            .map(mod -> mod.getKey()+"="+mod.getValue()).sorted().toList();
         values.put("mods",mods.toString());
         return java.util.Map.copyOf(values);
     }
@@ -475,5 +474,4 @@ public final class DiagnosticsCommands {
     }
 
     private static Path outputDirectory(Minecraft client) { return client.gameDirectory.toPath().resolve("faraway-benchmarks"); }
-    private static LiteralArgumentBuilder<FabricClientCommandSource> literal(String name) { return LiteralArgumentBuilder.literal(name); }
 }

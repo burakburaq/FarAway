@@ -6,8 +6,9 @@ beyond the game's render distance.
 
 ## Getting started
 
-FarAway requires Fabric Loader, Fabric API, and Sodium 0.9.2. See
-[INSTALL.md](INSTALL.md) for build and installation instructions.
+The same FarAway JAR supports Fabric and NeoForge on Minecraft 26.3. Fabric
+profiles require Fabric API. Sodium is optional. See [INSTALL.md](INSTALL.md)
+for build and installation instructions.
 
 Open the settings in-game with `/faraway settings` or `/fa settings`.
 

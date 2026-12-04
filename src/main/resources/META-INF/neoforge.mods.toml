@@ -1,0 +1,26 @@
+modLoader="javafml"
+loaderVersion="[12,)"
+license="LGPL-3.0-only"
+
+[[mods]]
+modId="faraway"
+version="${version}"
+displayName="FarAway"
+description="A LOD rendering mod."
+
+[[mixins]]
+config="faraway.mixins.json"
+
+[[dependencies.faraway]]
+modId="minecraft"
+type="required"
+versionRange="[26.3]"
+ordering="NONE"
+side="CLIENT"
+
+[[dependencies.faraway]]
+modId="neoforge"
+type="required"
+versionRange="[26.3.0.119,26.4)"
+ordering="NONE"
+side="CLIENT"

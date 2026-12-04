@@ -1,18 +1,18 @@
 package dev.faraway.k7q4m9.client;
 
-import net.fabricmc.api.ClientModInitializer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import com.mojang.blaze3d.platform.InputConstants;
 import java.util.ArrayDeque;
-import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 
-public final class FarAwayClient implements ClientModInitializer {
+public final class FarAwayClient {
     public static final Logger LOGGER = LoggerFactory.getLogger("FarAway");
 
     private static ClientSession session;
@@ -23,6 +23,7 @@ public final class FarAwayClient implements ClientModInitializer {
         dev.faraway.k7q4m9.world.GpuWorldgen.pump();
         dev.faraway.k7q4m9.diagnostics.RenderProfile.INSTANCE.add(dev.faraway.k7q4m9.diagnostics.RenderProfile.Stage.GPU_PUMP,System.nanoTime()-start);
         if(LodSettings.active() && session!=null) {
+            session.levelChanged(Minecraft.getInstance(),Minecraft.getInstance().level,diagnostics::onLevelChanged);
             diagnostics.prepareFrame();
             session.renderer().prepareFrame();
         }
@@ -44,30 +45,47 @@ public final class FarAwayClient implements ClientModInitializer {
         }
     }
 
-    @Override
-    public void onInitializeClient() {
+    static void initialize() {
         LOGGER.info("Build identity: {}",dev.faraway.k7q4m9.diagnostics.FrameRecorder.BuildIdentity.CURRENT);
         session=new ClientSession();
         diagnostics=new DiagnosticsCommands(session);
-        session.register(diagnostics::onLevelChanged);
-        diagnostics.register();
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STOPPING.register(client -> {
-            try { diagnostics.finishOnStop(client); }
-            finally {
-                try { session.close(); }
-                finally { diagnostics.close(); }
-            }
-        });
         var options=LodSettings.get().generation().diagnostics();
         dev.faraway.k7q4m9.diagnostics.Diagnostics.configure(LodSettings.active()&&options.enabled(),options.hz());
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLifecycleEvents.CLIENT_STOPPING.register(
-            client -> dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.stop());
-        net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if(!LodSettings.active())return;
+        LOGGER.info("FarAway initialized for Minecraft 26.3; terrain development in progress.");
+    }
+
+    static DiagnosticsCommands diagnostics() { return diagnostics; }
+
+    static void onLevelChanged(Minecraft client,net.minecraft.client.multiplayer.ClientLevel level) {
+        session.levelChanged(client,level,diagnostics::onLevelChanged);
+    }
+
+    static void reloadTextures(Minecraft client) {
+        client.execute(() -> session.reloadTextures(client));
+    }
+
+    static void tick(Minecraft client) {
+        session.clientTick(client,diagnostics::onLevelChanged);
+        diagnostics.tick(client);
+        if(LodSettings.active()) {
             Freecam.tick();
             dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.poll();
-        });
-        LOGGER.info("FarAway initialized for Minecraft 26.3; terrain development in progress.");
+        }
+    }
+
+    public static void afterMain() {
+        if(diagnostics!=null)diagnostics.afterMain();
+    }
+
+    static void stop(Minecraft client) {
+        try { diagnostics.finishOnStop(client); }
+        finally {
+            try { session.close(); }
+            finally {
+                diagnostics.close();
+                dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.stop();
+            }
+        }
     }
 
     /** Modifier-aware shortcuts; actions retain the modifiers present at the key-down event. */
@@ -76,11 +94,14 @@ public final class FarAwayClient implements ClientModInitializer {
         private static KeyMapping freecam,debugcam,settings;
         private static final ArrayDeque<Action> pending=new ArrayDeque<>();
         private KeyBindings() {}
-        public static void register() {
-            var category=KeyMapping.Category.register(Identifier.parse("faraway:general"));
-            freecam=KeyMappingHelper.registerKeyMapping(new Shortcut("key.faraway.freecam",InputConstants.UNKNOWN.getValue(),category,false));
-            debugcam=KeyMappingHelper.registerKeyMapping(new Shortcut("key.faraway.debugcam",InputConstants.UNKNOWN.getValue(),category,true));
-            settings=KeyMappingHelper.registerKeyMapping(new Shortcut("key.faraway.open_settings",InputConstants.KEY_H,category,true));
+        public static void register(Consumer<KeyMapping> registry,Function<Identifier,KeyMapping.Category> categoryRegistry) {
+            var category=categoryRegistry.apply(Identifier.parse("faraway:general"));
+            freecam=new Shortcut("key.faraway.freecam",InputConstants.UNKNOWN.getValue(),category,false);
+            debugcam=new Shortcut("key.faraway.debugcam",InputConstants.UNKNOWN.getValue(),category,true);
+            settings=new Shortcut("key.faraway.open_settings",InputConstants.KEY_H,category,true);
+            registry.accept(freecam);
+            registry.accept(debugcam);
+            registry.accept(settings);
         }
         public static Action poll() { return pending.pollFirst(); }
         public static boolean handle(long window,int action,KeyEvent event) {

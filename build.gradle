@@ -2,17 +2,36 @@ plugins {
     id 'net.fabricmc.fabric-loom' version '1.17.21'
 }
 
-version = '0.1.0-dev'
+def minecraftVersion = '26.3'
+def releaseVersion = providers.gradleProperty('farawayReleaseVersion')
+version = releaseVersion.getOrElse('0.1.0-dev')
 group = 'dev.faraway.k7q4m9'
 
-repositories { mavenCentral() }
+repositories {
+    mavenCentral()
+    maven {
+        url = 'https://maven.neoforged.net/releases/'
+        content { includeGroupByRegex('net\\.neoforged(\\..*)?') }
+    }
+}
+
+def bundledLibraries = [
+    [group: 'org.xerial', artifact: 'sqlite-jdbc', version: '3.53.1.0'],
+    [group: 'com.github.luben', artifact: 'zstd-jni', version: '1.5.7-7']
+]
 
 dependencies {
-    minecraft 'com.mojang:minecraft:26.3'
-    implementation 'org.xerial:sqlite-jdbc:3.53.1.0'
-    include 'org.xerial:sqlite-jdbc:3.53.1.0'
-    implementation 'com.github.luben:zstd-jni:1.5.7-7'
-    include 'com.github.luben:zstd-jni:1.5.7-7'
+    minecraft "com.mojang:minecraft:${minecraftVersion}"
+    bundledLibraries.each { lib ->
+        def notation = "${lib.group}:${lib.artifact}:${lib.version}"
+        implementation notation
+        include notation
+    }
+    compileOnly('net.neoforged:neoforge:26.3.0.119:universal') { transitive = false }
+    compileOnly('net.neoforged.fancymodloader:loader:12.0.17') { transitive = false }
+    compileOnly('net.neoforged:bus:8.0.5') { transitive = false }
+    compileOnly('net.neoforged:mergetool:2.0.7:api') { transitive = false }
+    compileOnly('org.apache.maven:maven-artifact:3.8.5') { transitive = false }
     implementation 'net.fabricmc:fabric-loader:0.20.1'
     implementation 'net.fabricmc.fabric-api:fabric-api:0.165.2+26.3'
 }
@@ -68,13 +87,35 @@ tasks.register('generateBuildIdentity') {
     }
 }
 
+// Both loaders point to the same nested JARs written by Loom.
+def jarJarMetadata = layout.buildDirectory.file('generated/neoForgeJarJar/META-INF/jarjar/metadata.json')
+tasks.register('generateNeoForgeJarJarMetadata') {
+    inputs.property('libraries', bundledLibraries)
+    outputs.file(jarJarMetadata)
+    doLast {
+        def output = jarJarMetadata.get().asFile
+        output.parentFile.mkdirs()
+        def jars = bundledLibraries.collect { lib ->
+            [identifier: [group: lib.group, artifact: lib.artifact],
+             version: [range: "[${lib.version},${lib.version}]", artifactVersion: lib.version],
+             path: "META-INF/jars/${lib.artifact}-${lib.version}.jar",
+             isObfuscated: false]
+        }
+        output.setText(groovy.json.JsonOutput.toJson([jars: jars]), 'UTF-8')
+    }
+}
+
 processResources {
-    dependsOn 'generateBuildIdentity'
+    dependsOn 'generateBuildIdentity', 'generateNeoForgeJarJarMetadata'
     inputs.property 'version', project.version
-    filesMatching('fabric.mod.json') { expand version: project.version }
+    filesMatching(['fabric.mod.json', 'META-INF/neoforge.mods.toml']) { expand version: project.version }
+    from(jarJarMetadata) { into 'META-INF/jarjar' }
 }
 
 tasks.named('jar') {
+    if (releaseVersion.isPresent()) {
+        archiveFileName = "FarAway-${project.version}+mc${minecraftVersion}.jar"
+    }
     from('LICENSE', 'COPYING', 'NOTICE')
 }
 

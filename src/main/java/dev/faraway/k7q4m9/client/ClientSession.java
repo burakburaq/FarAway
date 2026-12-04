@@ -13,14 +13,8 @@ import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.world.level.storage.LevelResource;
 import java.util.function.Consumer;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientLevelEvents;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-import net.fabricmc.fabric.api.resource.v1.ResourceLoader;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.resources.Identifier;
-import net.minecraft.server.packs.PackType;
-import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 
 /** Owns the renderer and its coverage for the current client world. */
 final class ClientSession implements AutoCloseable {
@@ -58,26 +52,17 @@ final class ClientSession implements AutoCloseable {
         }
     }
 
-    void register(Consumer<Minecraft> onLevelChanged) {
-        preview.register();
-        ResourceLoader.get(PackType.CLIENT_RESOURCES).registerReloadListener(
-            Identifier.parse("faraway:render_revision"),
-            (ResourceManagerReloadListener) resources -> {
-                if(!LodSettings.active())return;
-                var client=Minecraft.getInstance();
-                client.execute(() -> reloadTextures(client));
-            });
-        ClientLevelEvents.AFTER_CLIENT_LEVEL_CHANGE.register((client,next) -> {
-            if(!closed && LodSettings.active() && changeLevel(next)) onLevelChanged.accept(client);
-        });
-        ClientTickEvents.END_CLIENT_TICK.register(client -> {
-            if(closed) return;
-            if(enabled!=LodSettings.active())setEnabled(LodSettings.active());
-            if(!enabled)return;
-            // Returning to the title screen can clear client.level without firing the level-change event.
-            if(changeLevel(client.level)) onLevelChanged.accept(client);
-            tick(client);
-        });
+    void levelChanged(Minecraft client,ClientLevel next,Consumer<Minecraft> callback) {
+        if(!closed && enabled && changeLevel(next))callback.accept(client);
+    }
+
+    void clientTick(Minecraft client,Consumer<Minecraft> onLevelChanged) {
+        if(closed)return;
+        if(enabled!=LodSettings.active())setEnabled(LodSettings.active());
+        if(!enabled)return;
+        levelChanged(client,client.level,onLevelChanged);
+        preview.tick(client);
+        tick(client);
     }
 
     private boolean changeLevel(ClientLevel next) {
@@ -158,7 +143,7 @@ final class ClientSession implements AutoCloseable {
                 reads.queueBytes()/1048576.0,reads.budgetBytes()/1048576.0,reads.queueMs(),reads.queryBatchMs(),reads.decodeMs(),reads.rebuildMs(),reads.uploadMs());
     }
 
-    private void reloadTextures(Minecraft client) {
+    void reloadTextures(Minecraft client) {
         if(closed || !enabled || !LodSettings.active()) return;
         boolean resume=preview.isStreaming();
         int radius=preview.metrics().radiusChunks();

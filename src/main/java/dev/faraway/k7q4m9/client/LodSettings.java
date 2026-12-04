@@ -4,7 +4,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 import dev.faraway.k7q4m9.lod.cache.DiskCacheSettings;
-import net.fabricmc.loader.api.FabricLoader;
 
 /** Client-wide LOD selection settings, persisted between launches. */
 public final class LodSettings {
@@ -233,7 +232,7 @@ public final class LodSettings {
     private static final int DEFAULT_LOD_LOWER_TOLERANCE=7, DEFAULT_LOD_UPPER_TOLERANCE=7;
     private static final double DEFAULT_LOD_PLAN_HZ=5;
     private static final Values DEFAULTS=new Values(3,Math.max(1,Runtime.getRuntime().availableProcessors()),true,true,48,4,4,true,true,false,3,true,0,false,0,18,false,false,false,false,2,5,15,4,0,-50,50,1);
-    private static final Path FILE=FabricLoader.getInstance().getConfigDir().resolve("faraway-lod.properties");
+    private static final Path FILE=ClientPlatform.get().configDirectory().resolve("faraway-lod.properties");
     private static volatile DiskCacheSettings diskCache=DiskCacheSettings.DEFAULT;
     private static volatile Values current=load();
     public static DiskCacheSettings diskCache() { return diskCache; }
@@ -252,7 +251,7 @@ public final class LodSettings {
     public static boolean hiZActive() { return active() && current.renderTiles() && current.drawCalls() && current.hiZOcclusion(); }
     public static Values defaults() { return DEFAULTS; }
 
-    public static boolean devToolsAvailable() { return FabricLoader.getInstance().isDevelopmentEnvironment(); }
+    public static boolean devToolsAvailable() { return ClientPlatform.get().development(); }
 
     /** Public preferences survive development-to-production switches; hidden controls use defaults. */
     private static Values productionValues(Values v) {

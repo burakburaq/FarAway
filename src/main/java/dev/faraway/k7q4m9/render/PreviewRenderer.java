@@ -20,7 +20,6 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
-import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import dev.faraway.k7q4m9.render.MipmappedBlockAtlas.BlockTextureFiltering;
 import net.minecraft.client.renderer.DynamicGpuData;
@@ -51,7 +50,7 @@ public final class PreviewRenderer {
             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(cull)
             .withDepthStencilState(new DepthStencilState(water?CompareOp.GREATER_THAN_OR_EQUAL:CompareOp.GREATER_THAN,!water));
         if(water)builder.withShaderDefine("FARAWAY_WATER_SEAM").withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT));
-        return RenderPipelines.register(builder.build());
+        return dev.faraway.k7q4m9.client.ClientPlatform.get().registerPipeline(builder.build());
     }
     private final HiZ hiZ=new HiZ();
     private final java.util.IdentityHashMap<GpuTile,Integer> hiZIds=new java.util.IdentityHashMap<>();
@@ -157,10 +156,6 @@ public final class PreviewRenderer {
     private long nextTimingSnapshotNanos,renderProfileStart,profileFrames,profilePrepareFrames,profileCoverageNs,profileCoverageMaxNs,profileRenderNs,profileRenderMaxNs,profileUploadNs,profileUploadMaxNs;
     private long profileTerrainNs,profileTerrainMaxNs,profileWaterNs,profileWaterMaxNs;
 
-    // Upload before LevelRenderer opens its pass; draw inside its existing opaque pass.
-    public void register() {
-        ClientTickEvents.END_CLIENT_TICK.register(this::tick);
-    }
     public long reset() {
         debugOverlay.reset();hiZ.counters.close();gpuProfile.reset(); nextWorkloadSample=0;
         visibleScratch.clear();drawableTiles.clear();activeDrawableSources.clear();regionOwners.clear();flushPinnedRetirements();appliedRegions.clear();appliedPreviewRegions=java.util.List.of();retentionCleanupNeeded=false;residentIndex.clear();residentTimingIndex.clear();residentTimingList=java.util.List.of();timingMetadataDirty=hiZMetadataDirty=true;hiZIds.clear();hiZBounds.clear();hiZSamples=new long[0];drawableSource=null;drawableDirty=true;uploadTimer.close();Diagnostics.reset();
@@ -265,7 +260,7 @@ public final class PreviewRenderer {
             settings.generation().p0CoverageActive()?vanillaCoverage.surfaceColumns():Set.of());
     }
     public dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot schedulerSnapshot(){var active=streaming;return active==null?dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.EMPTY:active.snapshot();}
-    private void tick(Minecraft client) {
+    public void tick(Minecraft client) {
         if(!LodSettings.active())return;
         var settings=dev.faraway.k7q4m9.client.LodSettings.get();
         gpuMemory.setLimit(LodSettings.get().vramBudgetBytes());
@@ -669,10 +664,10 @@ public final class PreviewRenderer {
             profileFrames++;
             if(renderProfileStart==0) renderProfileStart=renderStart;
             if(renderStart-renderProfileStart>=10_000_000_000L) {
-                dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("FarAway render CPU profile frames={} coverageAvgMs={} coverageMaxMs={} uploadAvgMs={} uploadMaxMs={} submitAvgMs={} submitMaxMs={} terrainAvgMs={} terrainMaxMs={} waterAvgMs={} waterMaxMs={} resident={} drawn={} drawnTriangles={} terrainCalls={} waterCalls={} pipelineChanges={} genPreview={}",
+                dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("FarAway render CPU profile frames={} coverageAvgMs={} coverageMaxMs={} uploadAvgMs={} uploadMaxMs={} submitAvgMs={} submitMaxMs={} terrainAvgMs={} terrainMaxMs={} waterAvgMs={} waterMaxMs={} resident={} drawn={} drawnTriangles={} terrainCalls={} waterCalls={} pipelineChanges={} genPreview={} vanillaReadyColumns={}",
                     profileFrames,profileCoverageNs/1_000_000.0/Math.max(1,profilePrepareFrames),profileCoverageMaxNs/1_000_000.0,profileUploadNs/1_000_000.0/Math.max(1,profilePrepareFrames),profileUploadMaxNs/1_000_000.0,
                     profileRenderNs/1_000_000.0/profileFrames,profileRenderMaxNs/1_000_000.0,profileTerrainNs/1_000_000.0/profileFrames,profileTerrainMaxNs/1_000_000.0,
-                    profileWaterNs/1_000_000.0/profileFrames,profileWaterMaxNs/1_000_000.0,tiles.size(),drawnTiles,drawnTriangles,terrainCalls,waterCalls,pipelineChanges,visibleSettings.genPreview());
+                    profileWaterNs/1_000_000.0/profileFrames,profileWaterMaxNs/1_000_000.0,tiles.size(),drawnTiles,drawnTriangles,terrainCalls,waterCalls,pipelineChanges,visibleSettings.genPreview(),vanillaCoverage.readyColumns());
                 geometryArena.logPages();
                 renderProfileStart=renderStart; profileFrames=profilePrepareFrames=profileCoverageNs=profileCoverageMaxNs=profileRenderNs=profileRenderMaxNs=profileUploadNs=profileUploadMaxNs=0;
                 profileTerrainNs=profileTerrainMaxNs=profileWaterNs=profileWaterMaxNs=0;

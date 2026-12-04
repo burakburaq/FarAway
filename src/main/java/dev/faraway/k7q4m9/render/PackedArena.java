@@ -44,7 +44,7 @@ public final class PackedArena {
             .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,paint==0 && !water));
         if(water)b.withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT));
         if(p==0)b.withVertexBinding(0,FORMAT);else b.withVertexBinding(0,com.mojang.renderpearl.api.vertex.VertexFormat.builder(0).build()).withBindGroupLayout(BindGroupLayout.builder().withUniform("QuadRecords",UniformType.TEXEL_BUFFER,GpuFormat.RG32_UINT).build());
-        return RenderPipelines.register(b.build());
+        return dev.faraway.k7q4m9.client.ClientPlatform.get().registerPipeline(b.build());
     }
     static RenderPipeline waterPipeline(boolean pull,boolean wire){return WATER_PIPELINES[pull?1:0][wire?1:0];}
     static RenderPipeline pipeline(boolean pull,boolean wire,boolean cull,boolean paint){return PIPELINES[pull?1:0][wire?1:0][cull?1:0][paint?1:0];}

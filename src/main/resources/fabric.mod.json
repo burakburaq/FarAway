@@ -6,13 +6,15 @@
   "description": "A LOD rendering mod.",
   "license": "LGPL-3.0-only",
   "environment": "client",
-  "entrypoints": { "client": ["dev.faraway.k7q4m9.client.FarAwayClient"] },
+  "entrypoints": { "client": ["dev.faraway.k7q4m9.client.FabricClient"] },
   "mixins": ["faraway.mixins.json"],
   "depends": {
     "fabricloader": ">=0.20.1",
     "minecraft": "=26.3",
     "java": ">=25",
-    "fabric-api": "*",
+    "fabric-api": "*"
+  },
+  "suggests": {
     "sodium": "=0.9.2+mc26.3"
   }
 }
