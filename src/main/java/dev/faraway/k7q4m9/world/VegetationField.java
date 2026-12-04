@@ -17,6 +17,11 @@ public final class VegetationField {
         long v=seed ^ x*0x9e3779b97f4a7c15L ^ z*0xc2b2ae3d27d4eb4fL;
         v=(v^(v>>>30))*0xbf58476d1ce4e5b9L; v=(v^(v>>>27))*0x94d049bb133111ebL; return v^(v>>>31);
     }
+    public static int plantRank(long seed,int step,int index,int x,int y,int z) {
+        long salt=seed ^ ((long)step<<32) ^ index ^ (y*0x632be59bd9b4e019L);
+        return (int)(unit(hash(salt,x,z))*100);
+    }
+
     public static double unit(long value) { return (value>>>11)*0x1.0p-53; }
     public static double noise(long seed,double x,double z,int period) {
         int ix=(int)Math.floor(x/period),iz=(int)Math.floor(z/period);
@@ -38,11 +43,30 @@ public final class VegetationField {
 
     /** Immutable biome profiles derived from feature metadata. */
     public static final Profile EMPTY_PROFILE=new Profile(0,0,0,0,false);
-    public static Profile profile(WorldDefinition world,int id) {
+    public static boolean moddedBiome(net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome> biome) {
+        return biome.unwrapKey().map(key -> !key.identifier().getNamespace().equals("minecraft")).orElse(false);
+    }
+    public static boolean isTree(net.minecraft.world.level.levelgen.placement.PlacedFeature placed,boolean registered) {
+        return placed.getFeatures().anyMatch(holder -> {
+            var feature=holder.value();
+            if(feature instanceof TreeFeature)return true;
+            if(!registered)return false;
+            var type=net.minecraft.core.registries.BuiltInRegistries.FEATURE_TYPE.getKey(feature.codec());
+            return type!=null && !type.getNamespace().equals("minecraft") && treeName(type.getPath())
+                || holder.unwrapKey().map(key -> !key.identifier().getNamespace().equals("minecraft")
+                    && treeName(key.identifier().getPath())).orElse(false);
+        });
+    }
+    private static boolean treeName(String path) {
+        return path.equals("tree") || path.startsWith("tree_") || path.endsWith("_tree") || path.contains("_tree_");
+    }
+
+    public static Profile profile(WorldDefinition world,int id) { return profile(world,id,false); }
+    public static Profile profile(WorldDefinition world,int id,boolean registered) {
         var registry=world.registries().lookupOrThrow(Registries.BIOME); var biome=registry.byId(id);
         if(biome==null) return new Profile(0,0,0,0,false);
         boolean trees=world.generator().getBiomeGenerationSettings(registry.wrapAsHolder(biome)).features().stream().flatMap(set -> set.stream())
-            .anyMatch(h -> h.value().getFeatures().anyMatch(f -> f.value() instanceof TreeFeature));
+            .anyMatch(h -> isTree(h.value(),registered));
         if(!trees) return new Profile(0,0,0,0,false);
         String n=registry.getKey(biome).getPath();
         int log=TextureMaterial.logType(n);

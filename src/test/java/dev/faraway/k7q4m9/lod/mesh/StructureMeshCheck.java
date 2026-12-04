@@ -39,6 +39,11 @@ public final class StructureMeshCheck {
     public static void main(String[] args) throws java.io.IOException {
         net.minecraft.SharedConstants.tryDetectVersion();
         net.minecraft.server.Bootstrap.bootStrap();
+        checkCoincidentLayers();
+        if(args.length==1 && args[0].equals("layers")){
+            System.out.println("Coincident model layers and the eight-layer cap passed");
+            return;
+        }
         dev.faraway.k7q4m9.lod.tiles.VoxelGeometryCheck.runVolume();
         var grass = textureVariants("grass_block", "snowy=false");
         check(grass.choices().size() == 4 && grass.choices().stream().map(c -> (c.transforms() >>> 9) & 7).distinct().count() == 4,
@@ -129,6 +134,51 @@ public final class StructureMeshCheck {
         check(combined.waterVertices().remaining()==96,"Atomic mesh composition must preserve water");
         System.out.println("Structure LOD shapes and combined tile payload checks passed");
     }
+    private static void checkCoincidentLayers() {
+        var baseId=Identifier.withDefaultNamespace("block/foliage_base");
+        var overlayId=Identifier.withDefaultNamespace("block/blossom_overlay");
+        var basePixels=new NativeImage(16,16,true);
+        var overlayPixels=new NativeImage(16,16,true);
+        basePixels.setPixel(0,0,0xff406020);
+        overlayPixels.setPixel(0,0,0xffffffff);
+        try(var base=new TextureAtlasSprite(TextureAtlas.LOCATION_BLOCKS,new SpriteContents(baseId,new FrameSize(16,16),basePixels),32,32,0,0,0){};
+            var overlay=new TextureAtlasSprite(TextureAtlas.LOCATION_BLOCKS,new SpriteContents(overlayId,new FrameSize(16,16),overlayPixels),32,32,16,0,0){}){
+            var interner=new ModelBaker.Interner(){
+                public Vector3fc vector(Vector3fc vector){return vector;}
+                public BakedQuad.MaterialInfo materialInfo(BakedQuad.MaterialInfo info){return info;}
+            };
+            var baseInfo=new BakedQuad.MaterialInfo(base,null,null,null,null,0,null,0);
+            var overlayInfo=new BakedQuad.MaterialInfo(overlay,null,null,null,null,-1,null,0);
+            var uv=new CuboidFace.UVs(0,0,16,16);
+            var direction=Direction.UP;
+            var modelState=new net.minecraft.client.renderer.block.dispatch.ModelState(){};
+            var top=FaceBakery.bakeQuad(interner,new Vector3f(),new Vector3f(16),uv,Quadrant.R0,baseInfo,direction,
+                modelState,null);
+            var otherHeight=FaceBakery.bakeQuad(interner,new Vector3f(),new Vector3f(16,15,16),uv,Quadrant.R0,overlayInfo,direction,
+                modelState,null);
+            var quads=new ArrayList<BakedQuad>();
+            for(int i=0;i<8;i++)quads.add(FaceBakery.bakeQuad(interner,new Vector3f(),new Vector3f(16),uv,Quadrant.R0,overlayInfo,direction,
+                modelState,null));
+            var model=new BlockStateModelPart(){
+                public List<BakedQuad> getQuads(Direction side){return side==direction?quads:List.of();}
+                public boolean useAmbientOcclusion(){return false;}
+                public Material.Baked particleMaterial(){return new Material.Baked(base,false);}
+                public int materialFlags(){return 0;}
+            };
+            var blossom=quads.getFirst();
+            var overlays=List.copyOf(quads);
+            quads.clear();quads.add(blossom);quads.add(otherHeight);quads.add(top);
+            var paired=TextureVariantRules.layers(List.of(model),3,blossom,baseId);
+            check(!paired.truncated() && paired.quads().equals(List.of(top,blossom)),
+                "Flowering leaves must keep the tinted backing and ignore noncoincident geometry");
+            quads.clear();quads.addAll(overlays);quads.add(top);
+            var capped=TextureVariantRules.layers(List.of(model),3,blossom,baseId);
+            check(capped.truncated() && capped.quads().size()==8 && capped.quads().getFirst()==top
+                && capped.quads().get(1)==overlays.get(6) && capped.quads().getLast()==blossom,
+                "A layered face must retain the backing and the seven frontmost overlays");
+        }
+    }
+
     private static TextureVariantRules.Rule textureVariants(String block, String state) throws java.io.IOException {
         var path = "/assets/minecraft/blockstates/" + block + ".json";
         try (var stream = StructureMeshCheck.class.getResourceAsStream(path)) {

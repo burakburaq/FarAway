@@ -1,4 +1,10 @@
 {
+  "tooltip.faraway.settings.section.vegetation": "Control LOD trees and small ground plants.",
+  "tooltip.faraway.settings.tree_generation": "Auto preserves the vanilla path and uses registered tree features in modded worlds. Biome Features also enables that path in vanilla worlds.",
+  "tooltip.faraway.settings.tree_geometry_max_lod": "Highest LOD that can retain detailed tree geometry. Coarser LODs use forest coverage.",
+  "tooltip.faraway.settings.ground_plants": "Generate small plants in modded biomes, all biomes, or turn ground plants off.",
+  "tooltip.faraway.settings.ground_plant_max_lod": "Highest LOD that includes small ground plants.",
+  "tooltip.faraway.settings.ground_plant_density": "Keep a stable fraction of generated plant clusters when building LOD meshes.",
   "tooltip.faraway.settings.command_compaction": "Pack non-empty GPU draw commands and use their GPU-written count. Off retains fixed command slots. Requires indirect-count support; unsupported or budget-limited paths use the fixed method.",
   "tooltip.faraway.settings.enable_faraway": "Enable or disable all FarAway activity. Turning Off cancels work, releases tile memory, closes cache connections and restores vanilla options. Other settings are preserved.",
   "tooltip.faraway.settings.plan_tiles": "Choose whether new tile plans are calculated. Off freezes the last P0/P1 plan while existing requests can finish generating and rendering.",

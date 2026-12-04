@@ -845,6 +845,8 @@ public final class CoreCheck {
             production.setProperty("transparentLodWater","false");
             production.setProperty("generationEffort","0");production.setProperty("generationPriority","REVERSE");
             production.setProperty("prioritizeP0Coverage","false");production.setProperty("p0MinLodGap","5");
+            production.setProperty("treeGeneration","BIOME_FEATURES");production.setProperty("groundPlants","ALL_BIOMES");
+            production.setProperty("treeGeometryMaxLod","2");production.setProperty("groundPlantMaxLod","3");production.setProperty("groundPlantDensity","25");
             production.setProperty("heapGiB","1");production.setProperty("vramGiB","1");
             production.setProperty("limitRam","false");production.setProperty("limitVram","false");
             production.setProperty("diskCache.codec","LZ4");production.setProperty("diskCache.level","3");
@@ -855,6 +857,11 @@ public final class CoreCheck {
             var release=readSettings(production,file,load);
             require(release.samplePixels()==2.449&&release.renderDistance()==256&&release.performance()==0&&release.heapGiB()==1&&release.vramGiB()==1,
                 "Production must preserve Basic/Advanced settings despite invalid hidden preferences");
+            var vegetation=release.generation().vegetation();
+            require(vegetation.trees()==dev.faraway.k7q4m9.client.LodSettings.TreeGeneration.BIOME_FEATURES
+                && vegetation.plants()==dev.faraway.k7q4m9.client.LodSettings.GroundPlants.ALL_BIOMES
+                && vegetation.treeMaxLod()==2 && vegetation.plantMaxLod()==3 && vegetation.plantDensity()==25,
+                "Production must preserve all public vegetation controls");
             require(!release.limitRam() && !release.limitVram()
                 && release.heapBudgetGiB()==dev.faraway.k7q4m9.client.LodSettings.maxHeapGiB()
                 && release.vramBudgetBytes()==Long.MAX_VALUE,"Disabled manual memory limits must survive production settings");

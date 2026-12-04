@@ -42,8 +42,22 @@ public final class TextureMaterial {
     private static final TextureVariantRules.Rule[] VARIANTS=new TextureVariantRules.Rule[MAX_MATERIALS];
     private static final java.util.Map<Identifier,Integer> SPRITE_INDICES=new java.util.HashMap<>();
     private static final java.util.Set<String> MODEL_WARNINGS=new java.util.HashSet<>();
-    private static final java.util.Map<BlockState,int[]> MODEL_STATES=new java.util.HashMap<>();
+    private static final java.util.Map<BlockState,int[]> MODEL_STATES=new java.util.concurrent.ConcurrentHashMap<>();
     private static final java.util.Map<BlockState,Boolean> PLANE_TINTS=new java.util.HashMap<>();
+    private static final java.util.Map<BlockState,int[]> MODEL_TINTS=new java.util.HashMap<>();
+    private static final java.util.Map<BlockState,PlantAppearance> PLANT_APPEARANCES=new java.util.HashMap<>();
+    private static final java.util.BitSet MODEL_LEAVES=new java.util.BitSet();
+    private static final int MAX_LAYERS=8;
+    private static final int LAYERED=1<<31;
+    private record Layer(int material,int uvTransform,int tint) {}
+    private record LayerStack(BlockState state,List<Layer> layers) {}
+    private static final java.util.Map<LayerStack,Integer> LAYERED_IDS=new java.util.HashMap<>();
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<LayerStack> LAYERS=
+        new java.util.concurrent.atomic.AtomicReferenceArray<>(MAX_MATERIALS);
+    record LayerColors(int base,List<Integer> overlays) {}
+    static boolean isLayered(int material){return material>UNKNOWN && material<MAX_MATERIALS && LAYERS.get(material)!=null;}
+    public record PlantAppearance(int material,int tintIndex) {}
+    private static final PlantAppearance NO_PLANT_APPEARANCE=new PlantAppearance(UNKNOWN,-1);
     private static final net.minecraft.resources.Identifier[] MODEL_SPRITES=new net.minecraft.resources.Identifier[MAX_MATERIALS];
     private static int nextModel=LAVA_FLOW+1,revision;
     private static volatile boolean netherMaterials;
@@ -76,7 +90,9 @@ public final class TextureMaterial {
     private static int resolveBlock(BlockState state,int face) {
         if(state.is(net.minecraft.world.level.block.Blocks.LAVA))return lavaFace(face,state.getFluidState().isSource());
         var client=net.minecraft.client.Minecraft.getInstance();
-        if(client!=null && client.level!=null && !state.is(net.minecraft.tags.BlockTags.LEAVES)) {
+        if(client!=null && client.level!=null) {
+            int[] resolved=MODEL_STATES.get(state);
+            if(resolved!=null)return resolved[face];
             synchronized(TextureMaterial.class) {
                 return MODEL_STATES.computeIfAbsent(state,TextureMaterial::resolveModel)[face];
             }
@@ -129,16 +145,36 @@ public final class TextureMaterial {
         var client=net.minecraft.client.Minecraft.getInstance();
         var models=client.getModelManager().getBlockStateModelSet();
         var model=models.get(state);
+        boolean vanillaLeaves=isLeaf(state) && BuiltInRegistries.BLOCK.getKey(state.getBlock()).getNamespace().equals("minecraft");
         if(model==models.missingModel()) {
             warnMaterial(state,-1,"missing block model");
-            if(netherMaterials)for(int face=0;face<result.length;face++)result[face]=fallbackBlock(state,face);
+            if(netherMaterials||vanillaLeaves)for(int face=0;face<result.length;face++)result[face]=fallbackBlock(state,face);
             return result;
         }
-        var faces=TextureVariantRules.quads(model);
-        var rule=TextureVariantRules.fromModel(model,faces);
+        var parts=TextureVariantRules.parts(model);
+        var faces=TextureVariantRules.quads(parts);
+        var rule=vanillaLeaves?TextureVariantRules.Rule.NONE:TextureVariantRules.fromModel(model,faces);
+        var tints=new int[6];
+        for(int f=0;f<tints.length;f++)tints[f]=vanillaLeaves||faces[f]==null?-1:faces[f].materialInfo().tintIndex();
         var particle=model.particleMaterial().sprite();
         var fallback=particle.atlasLocation().equals(TextureAtlas.LOCATION_BLOCKS)?particle.contents().name():null;
         for(int face=0;face<faces.length;face++) {
+            var stack=TextureVariantRules.layers(parts,face,faces[face],fallback);
+            var layers=stack.quads();
+            if(layers.size()>1){
+                if(stack.truncated())warnMaterial(state,face,"more than eight coincident layers");
+                int layered=registerBakedLayers(state,layers);
+                if(layered!=UNKNOWN){
+                    result[face]=layered;tints[face]=layers.getFirst().materialInfo().tintIndex();
+                    continue;
+                }
+                // Palette overflow leaves the actual base visible.
+                faces[face]=layers.getFirst();tints[face]=faces[face].materialInfo().tintIndex();
+            }
+            if(vanillaLeaves && layers.isEmpty()){
+                result[face]=fallbackBlock(state,face);
+                continue;
+            }
             var sprite=faces[face]==null?null:TextureVariantRules.spriteName(faces[face]);
             if(!usableSprite(sprite)) sprite=fallback;
             if(!usableSprite(sprite)) {
@@ -156,9 +192,59 @@ public final class TextureMaterial {
                     material=bark!=null?bark:fallbackBlock(state,face);
                 }
             }
+            if(material!=UNKNOWN && isLeaf(state) && !MODEL_LEAVES.get(material)){
+                MODEL_LEAVES.set(material);revision++;
+            }
             result[face]=material==UNKNOWN && netherMaterials?fallbackBlock(state,face):material;
         }
+        MODEL_TINTS.put(state,tints);
         return result;
+    }
+
+    private static int registerBakedLayers(BlockState state,List<BakedQuad> quads) {
+        var layers=new ArrayList<Layer>(quads.size());
+        for(var quad:quads){
+            int material=registerModelSprite(TextureVariantRules.spriteName(quad),TextureVariantRules.Rule.NONE);
+            if(material==UNKNOWN)return UNKNOWN;
+            layers.add(new Layer(material,TextureVariantRules.describe(quad).transform(),quad.materialInfo().tintIndex()));
+        }
+        return registerLayers(state,layers);
+    }
+
+    private static int registerLayers(BlockState state,List<Layer> layers) {
+        var stack=new LayerStack(state,List.copyOf(layers));
+        Integer id=LAYERED_IDS.get(stack);
+        if(id!=null)return id;
+        if(nextModel>=MAX_MATERIALS)return UNKNOWN;
+        int index=nextModel++;
+        MODEL_SPRITES[index]=sprite(layers.getFirst().material());
+        VARIANTS[index]=TextureVariantRules.Rule.NONE;
+        if(isLeaf(state))MODEL_LEAVES.set(index);
+        LAYERS.set(index,stack);
+        LAYERED_IDS.put(stack,index);
+        revision++;
+        return index;
+    }
+
+    static LayerColors layerColors(int material,int fallback,DecorationMeshBuilder.BlockTint tint,net.minecraft.core.BlockPos position) {
+        if(material<=LAVA_FLOW||material>=MAX_MATERIALS)return null;
+        var stack=LAYERS.get(material);
+        if(stack==null)return null;
+        var layers=stack.layers();
+        int base=layerColor(stack.state(),layers.getFirst().tint(),fallback,tint,position);
+        List<Integer> overlays=List.of();
+        for(int i=1;i<layers.size();i++)if(layers.get(i).tint()>=0){
+            var colors=new ArrayList<Integer>(layers.size()-1);
+            for(int j=1;j<layers.size();j++)colors.add(layerColor(stack.state(),layers.get(j).tint(),fallback,tint,position));
+            overlays=List.copyOf(colors);
+            break;
+        }
+        return new LayerColors(base,overlays);
+    }
+
+    private static int layerColor(BlockState state,int layer,int fallback,DecorationMeshBuilder.BlockTint tint,
+                                  net.minecraft.core.BlockPos position) {
+        return layer<0?0xffffff:tint==null?fallback:tint.color(state,position,layer);
     }
 
     private static boolean usableSprite(Identifier sprite) {
@@ -232,6 +318,30 @@ public final class TextureMaterial {
         return rule;
     }
 
+    public static synchronized int tintIndex(BlockState state,int face) {
+        var tints=MODEL_TINTS.get(state);
+        return tints==null?-1:tints[face];
+    }
+
+    public static synchronized PlantAppearance plantAppearance(BlockState state) {
+        var client=net.minecraft.client.Minecraft.getInstance();
+        if(client==null || client.level==null)return NO_PLANT_APPEARANCE;
+        return PLANT_APPEARANCES.computeIfAbsent(state,key -> {
+            var models=client.getModelManager().getBlockStateModelSet();
+            var model=models.get(key);
+            if(model==models.missingModel())return NO_PLANT_APPEARANCE;
+            var parts=new ArrayList<BlockStateModelPart>();
+            model.collectParts(RandomSource.create(0),parts);
+            for(var part:parts)for(var quad:part.getQuads(null)){
+                if(!quad.materialInfo().sprite().atlasLocation().equals(TextureAtlas.LOCATION_BLOCKS))continue;
+                var sprite=TextureVariantRules.spriteName(quad);
+                if(usableSprite(sprite))
+                    return new PlantAppearance(registerModelSprite(sprite,TextureVariantRules.Rule.NONE),quad.materialInfo().tintIndex());
+            }
+            return NO_PLANT_APPEARANCE;
+        });
+    }
+
     public record GpuTable(int revision,byte[] data) {}
 
     /** One RGBA32UI texel for the header, then two per material and one per variant. */
@@ -240,9 +350,18 @@ public final class TextureMaterial {
         int materialCapacity=Math.max(512,Integer.highestOneBit(count-1)<<1);
         int variantStart=1+materialCapacity*2;
         var choices=new ArrayList<TextureVariantRules.Choice>();
+        var layers=new ArrayList<Layer>();
         var offsets=new java.util.HashMap<List<TextureVariantRules.Choice>,Integer>();
         var variants=new int[count*4];
         for(int material=0;material<count;material++) {
+            int i=material*4;
+            if(MODEL_LEAVES.get(material))variants[i+3]=1<<30;
+            var stack=LAYERS.get(material);
+            if(stack!=null){
+                variants[i]=layers.size();variants[i+1]=stack.layers().size();variants[i+3]|=LAYERED;
+                layers.addAll(stack.layers());
+                continue;
+            }
             var rule=materialVariants(material);
             if(rule.choices().isEmpty())continue;
             int offset=offsets.computeIfAbsent(rule.choices(),entries -> {
@@ -250,21 +369,24 @@ public final class TextureMaterial {
                 choices.addAll(entries);
                 return index;
             });
-            int i=material*4;
             variants[i]=offset;
             variants[i+1]=rule.choices().size();
             variants[i+2]=rule.choices().getLast().endWeight();
-            variants[i+3]=rule.faceMask();
+            variants[i+3]|=rule.faceMask();
         }
-        var data=java.nio.ByteBuffer.allocate((variantStart+choices.size())*16).order(java.nio.ByteOrder.nativeOrder());
+        int layerStart=variantStart+choices.size();
+        var data=java.nio.ByteBuffer.allocate((layerStart+layers.size())*16).order(java.nio.ByteOrder.nativeOrder());
         data.putInt(count).position(16);
         for(int material=0;material<count;material++) {
             var sprite=atlas.getSprite(sprite(material));
             data.putFloat(sprite.getU0()).putFloat(sprite.getV0()).putFloat(sprite.getU1()).putFloat(sprite.getV1());
-            for(int lane=0;lane<4;lane++)data.putInt(variants[material*4+lane]);
+            int i=material*4;
+            data.putInt(variants[i]+((variants[i+3]&LAYERED)!=0?layerStart:0));
+            data.putInt(variants[i+1]).putInt(variants[i+2]).putInt(variants[i+3]);
         }
         data.position(variantStart*16);
         for(var choice:choices)data.putInt(choice.transforms()).putInt(choice.endWeight()).putLong(0);
+        for(var layer:layers)data.putInt(layer.material()).putInt(layer.uvTransform()).putLong(0);
         return new GpuTable(revision,data.array());
     }
 
@@ -280,7 +402,9 @@ public final class TextureMaterial {
     }
 
     public static synchronized void resetModels() {
-        MODEL_STATES.clear(); PLANE_TINTS.clear(); MODEL_INDICES.clear(); MODEL_WARNINGS.clear();for(int i=0;i<REPRESENTATIVES.length();i++)REPRESENTATIVES.set(i,null);
+        for(int index:LAYERED_IDS.values())LAYERS.set(index,null);
+        LAYERED_IDS.clear();
+        MODEL_STATES.clear(); MODEL_TINTS.clear(); PLANT_APPEARANCES.clear(); MODEL_LEAVES.clear(); PLANE_TINTS.clear(); MODEL_INDICES.clear(); MODEL_WARNINGS.clear();for(int i=0;i<REPRESENTATIVES.length();i++)REPRESENTATIVES.set(i,null);
         SPRITE_INDICES.values().removeIf(index -> index>LAVA_FLOW);
         java.util.Arrays.fill(VARIANTS,null); java.util.Arrays.fill(MODEL_SPRITES,null);
         nextModel=LAVA_FLOW+1;
@@ -373,9 +497,13 @@ public final class TextureMaterial {
             return eligibleFaces == 0 ? Rule.NONE : new Rule(List.copyOf(choices), eligibleFaces);
         }
 
-        static BakedQuad[] quads(BlockStateModel model) {
-            var parts = new ArrayList<BlockStateModelPart>();
-            model.collectParts(RandomSource.create(0), parts);
+        static List<BlockStateModelPart> parts(BlockStateModel model) {
+            var parts=new ArrayList<BlockStateModelPart>();
+            model.collectParts(RandomSource.create(0),parts);
+            return parts;
+        }
+        static BakedQuad[] quads(BlockStateModel model) {return quads(parts(model));}
+        static BakedQuad[] quads(List<BlockStateModelPart> parts) {
             var faces = new BakedQuad[FACES.length];
             for (int face = 0; face < FACES.length; face++) {
                 Direction direction = FACES[face];
@@ -391,6 +519,45 @@ public final class TextureMaterial {
                 }
             }
             return faces;
+        }
+
+        record CoincidentLayers(List<BakedQuad> quads,boolean truncated) {
+            private static final CoincidentLayers NONE=new CoincidentLayers(List.of(),false);
+        }
+
+        static CoincidentLayers layers(List<BlockStateModelPart> parts,int face,BakedQuad first,Identifier particle) {
+            var reference=describe(first);
+            if(reference==null)return CoincidentLayers.NONE;
+            var direction=FACES[face];
+            var matching=new ArrayList<BakedQuad>();
+            for(var part:parts){
+                addLayers(matching,part.getQuads(direction),direction,reference.plane());
+                addLayers(matching,part.getQuads(null),direction,reference.plane());
+            }
+            if(matching.size()<2)return CoincidentLayers.NONE;
+            int particleLayer=-1,opaqueLayer=-1;
+            for(int i=matching.size()-1;i>=0;i--){
+                var quad=matching.get(i);
+                if(particleLayer<0 && spriteName(quad).equals(particle))particleLayer=i;
+                var alpha=quad.materialInfo().sprite().contents().transparency();
+                if(opaqueLayer<0 && !alpha.hasTransparent() && !alpha.hasTranslucent())opaqueLayer=i;
+            }
+            int base=opaqueLayer>=0?opaqueLayer:particleLayer>=0?particleLayer:matching.size()-1;
+            var ordered=new ArrayList<BakedQuad>(Math.min(MAX_LAYERS,matching.size()));
+            ordered.add(matching.remove(base));
+            // Earlier emitted coplanar cutouts cover later ones in the block model.
+            // Keep the frontmost overlays when applying the bound and composite back to front.
+            int kept=Math.min(MAX_LAYERS-1,matching.size());
+            for(int i=kept-1;i>=0;i--)ordered.add(matching.get(i));
+            return new CoincidentLayers(ordered,matching.size()>kept);
+        }
+
+        private static void addLayers(List<BakedQuad> layers,List<BakedQuad> candidates,Direction direction,float plane) {
+            for(var quad:candidates){
+                if(quad.direction()!=direction || !quad.materialInfo().sprite().atlasLocation().equals(TextureAtlas.LOCATION_BLOCKS))continue;
+                var desc=describe(quad);
+                if(desc!=null && usableSprite(desc.sprite()) && Math.abs(desc.plane()-plane)<=EPSILON)layers.add(quad);
+            }
         }
 
         static Identifier spriteName(BakedQuad quad) {

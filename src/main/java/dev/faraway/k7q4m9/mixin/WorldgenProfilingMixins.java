@@ -103,6 +103,16 @@ abstract class ChunkGeneratorProfilingMixin {
 
 @Mixin(FeaturePlacer.class)
 abstract class FeaturePlacementProfilingMixin {
+    @WrapOperation(method="place(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;Z)Z",
+        at=@At(value="INVOKE",target="Lnet/minecraft/world/level/levelgen/feature/Feature;place(Lnet/minecraft/world/level/WorldGenLevel;Lnet/minecraft/world/level/chunk/ChunkGenerator;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;)Z"))
+    private boolean faraway$trackPlantPlacement(net.minecraft.world.level.levelgen.feature.Feature feature,
+            net.minecraft.world.level.WorldGenLevel level,ChunkGenerator generator,RandomSource random,BlockPos pos,
+            Operation<Boolean> original) {
+        if(!(level instanceof dev.faraway.k7q4m9.world.DetachedDecorationSampler.PlantPlacement capture)
+            || !capture.beginPlantPlacement(pos))return original.call(feature,level,generator,random,pos);
+        try{return original.call(feature,level,generator,random,pos);}
+        finally{capture.endPlantPlacement();}
+    }
     @WrapMethod(method="place(Lnet/minecraft/world/level/levelgen/placement/PlacedFeature;Lnet/minecraft/util/RandomSource;Lnet/minecraft/core/BlockPos;Z)Z")
     private boolean faraway$profileFeature(PlacedFeature placed,RandomSource random,BlockPos pos,boolean biomeCheck,Operation<Boolean> original) {
         if(!WorldgenProfiler.measuring()) return original.call(placed,random,pos,biomeCheck);

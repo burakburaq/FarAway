@@ -34,8 +34,8 @@ public final class TileGenerator implements AutoCloseable {
 
     public record Request(TileKey key, boolean generateStructures, boolean generateTrees,
                           boolean opaqueLeaves, boolean stepped, boolean planes, boolean heightmaps, boolean voxels, int threshold, int cameraX, int cameraZ, int radius,
-                          long[] decorationPhases, BooleanSupplier cancelled, BooleanSupplier stopped,boolean binaryGreedy,TileMesh.Format meshFormat,TreeProgress trees,boolean transparentWater) {
-        public Request(TileKey key,boolean generateStructures,boolean generateTrees,boolean opaqueLeaves,boolean stepped,boolean planes,boolean heightmaps,boolean voxels,int threshold,int cameraX,int cameraZ,int radius,long[] phases,BooleanSupplier cancelled,BooleanSupplier stopped,boolean binary,TileMesh.Format format){this(key,generateStructures,generateTrees,opaqueLeaves,stepped,planes,heightmaps,voxels,threshold,cameraX,cameraZ,radius,phases,cancelled,stopped,binary,format,new TreeProgress(),false);}
+                          long[] decorationPhases, BooleanSupplier cancelled, BooleanSupplier stopped,boolean binaryGreedy,TileMesh.Format meshFormat,TreeProgress trees,boolean transparentWater,LodSettings.VegetationOptions vegetation) {
+        public Request(TileKey key,boolean generateStructures,boolean generateTrees,boolean opaqueLeaves,boolean stepped,boolean planes,boolean heightmaps,boolean voxels,int threshold,int cameraX,int cameraZ,int radius,long[] phases,BooleanSupplier cancelled,BooleanSupplier stopped,boolean binary,TileMesh.Format format){this(key,generateStructures,generateTrees,opaqueLeaves,stepped,planes,heightmaps,voxels,threshold,cameraX,cameraZ,radius,phases,cancelled,stopped,binary,format,new TreeProgress(),false,LodSettings.defaults().generation().vegetation());}
     }
     /** Retained only while a tile is paused/running; mesh arrays are immutable region-cache references. */
     public static final class TreeProgress {
@@ -79,12 +79,12 @@ public final class TileGenerator implements AutoCloseable {
     public static boolean supportsStructures(TileKey key) { return key.spacing()<=8; }
 
     public TileMesh plane(Request request,WorldTerrainSampler sampler,SurfaceSample[] samples) {
-        var plane=PlaneTile.fromSamples(request.key,sampler,samples,request.generateTrees,request.cancelled);
+        var plane=PlaneTile.fromSamples(request.key,sampler,samples,planeCanopy(request),request.cancelled);
         return plane(request,sampler,samples,plane);
     }
 
     TileMesh plane(Request request,WorldTerrainSampler sampler,SurfaceSample[] samples,PlaneTile plane) {
-        return TileMesh.plane(plane.withMaterials(samples,sampler,request.generateTrees,request.cancelled)
+        return TileMesh.plane(plane.withMaterials(samples,sampler,planeCanopy(request),request.cancelled)
             .withWaterBed(samples,request.transparentWater,request.cancelled));
     }
 
@@ -99,6 +99,31 @@ public final class TileGenerator implements AutoCloseable {
         int step=Math.min(key.spacing(),16);
         int upper=Math.min(Math.incrementExact(heights.getMaxY()),Math.max(minY+step,maxSurfaceY+step));
         return new VoxelTile.VerticalRange(minY,upper,step);
+    }
+
+    public boolean groundPlantsEnabled(TileKey key,LodSettings.VegetationOptions vegetation) {
+        return world.detachedDecorations() && !world.volumeTerrain() && shared.groundPlants(vegetation.plants())
+            && key.spacing()<=(1<<vegetation.plantMaxLod());
+    }
+
+    private boolean detailedTrees(Request request) {
+        return !world.volumeTerrain() && request.generateTrees && request.key.spacing()<=(1<<request.vegetation.treeMaxLod());
+    }
+
+    boolean registeredTrees(LodSettings.TreeGeneration mode){return shared.registeredTrees(mode);}
+    private boolean planeCanopy(Request request) {
+        return request.generateTrees && !(planeSupportsDecorations(request) && detailedTrees(request) && registeredTrees(request.vegetation.trees()));
+    }
+
+    private static boolean planeSupportsDecorations(Request request){return request.heightmaps || request.voxels;}
+
+    boolean planeDecorationsNeeded(Request request) {
+        return planeSupportsDecorations(request) && (groundPlantsEnabled(request.key,request.vegetation)
+            || detailedTrees(request) && registeredTrees(request.vegetation.trees()));
+    }
+
+    TileMesh planeDecorations(Request request,WorldTerrainSampler terrain,boolean resumable) {
+        return decorations(request,terrain,resumable,null,null,false,true);
     }
 
     public record TerrainResult(TileMesh mesh,TileRepresentationSelector.Type type) {}
@@ -130,10 +155,10 @@ public final class TileGenerator implements AutoCloseable {
             if(volume==null) {
                 volume=VoxelTile.generate(columns,voxelRange(request.key,maxY),null,request.cancelled);
             }
-            return new TerrainResult(new VoxelMeshBuilder().build(volume,request.cancelled,request.binaryGreedy,request.meshFormat),type);
+            return new TerrainResult(new VoxelMeshBuilder().build(volume,request.cancelled,request.binaryGreedy,request.meshFormat,sampler.blockTint(Map.of())),type);
         }
         var builder=new HeightmapMeshBuilder();
-        return new TerrainResult(builder.buildStepped(columns,request.cancelled,request.binaryGreedy,request.meshFormat),type);
+        return new TerrainResult(builder.buildStepped(columns,request.cancelled,request.binaryGreedy,request.meshFormat,sampler.blockTint(Map.of())),type);
     }
 
     public dev.faraway.k7q4m9.lod.cache.TileCacheData captureCacheTile(Request request,LodSettings.GenerationOptions options,
@@ -151,14 +176,14 @@ public final class TileGenerator implements AutoCloseable {
         if(type==TileRepresentationSelector.Type.NONE)throw new CancellationException();
         if(type==TileRepresentationSelector.Type.PLANE) {
             var plane=cached!=null && cached.plane()!=null?cached.plane():
-                PlaneTile.fromSamples(request.key,sampler,samples,request.generateTrees,request.cancelled);
+                PlaneTile.fromSamples(request.key,sampler,samples,planeCanopy(request),request.cancelled);
             return new dev.faraway.k7q4m9.lod.cache.TileCacheData(sea,maxY,samples,plane,null);
         }
         SurfaceSample[] halo=null;
         Map<BlockPos,BlockState> blocks=captureStructures && cached!=null?cached.structures():null;
         if(captureStructures && blocks==null) {
             var structures=new java.util.concurrent.atomic.AtomicReference<Map<BlockPos,BlockState>>();
-            decorations(request,sampler,false,null,structures::set,true);
+            decorations(request,sampler,false,null,structures::set,true,false);
             blocks=structures.get();
         }
         return new dev.faraway.k7q4m9.lod.cache.TileCacheData(sea,maxY,samples,null,blocks);
@@ -178,7 +203,7 @@ public final class TileGenerator implements AutoCloseable {
         var blocks=new HashMap<BlockPos,BlockState>();
         boolean authoritative=end!=null && end.covers(request.key);
         if(!authoritative && request.generateStructures && supportsStructures(request.key))
-            decorations(request,terrain,false,null,blocks::putAll,true);
+            decorations(request,terrain,false,null,blocks::putAll,true,false);
         if(!authoritative && request.key.spacing()<=(islands?4:2) && (islands || request.generateTrees)) {
             int minX=request.key.originX(),minZ=request.key.originZ(),maxX=minX+request.key.blocks()-1,maxZ=minZ+request.key.blocks()-1;
             var sampler=structureSampler.get();
@@ -222,20 +247,24 @@ public final class TileGenerator implements AutoCloseable {
 
     public TileMesh decorations(Request entry,WorldTerrainSampler terrain,boolean resumable,
                                 Map<BlockPos,BlockState> cachedStructures,Consumer<Map<BlockPos,BlockState>> retainStructures) {
-        return decorations(entry,terrain,resumable,cachedStructures,retainStructures,false);
+        return decorations(entry,terrain,resumable,cachedStructures,retainStructures,false,false);
     }
 
     private TileMesh decorations(Request entry,WorldTerrainSampler terrain,boolean resumable,
                                  Map<BlockPos,BlockState> cachedStructures,Consumer<Map<BlockPos,BlockState>> retainStructures,
-                                 boolean payloadOnly) {
+                                 boolean payloadOnly,boolean vegetationOnly) {
         long decorationStart=System.nanoTime();
-        boolean includeStructures=entry.generateStructures && supportsStructures(entry.key);
-        boolean exactTrees=!world.volumeTerrain() && entry.generateTrees && entry.key.spacing()<=8;
-        var sampler=includeStructures || exactTrees?structureSampler.get():null;
-        if(!payloadOnly&&exactTrees&&entry.trees.result!=null){
+        boolean includeStructures=!vegetationOnly && entry.generateStructures && supportsStructures(entry.key);
+        boolean registered=terrain.registeredTrees(entry.vegetation.trees());
+        boolean exactTrees=detailedTrees(entry) && (!vegetationOnly || registered);
+        boolean plants=!payloadOnly && groundPlantsEnabled(entry.key,entry.vegetation);
+        var selection=new DetachedDecorationSampler.Vegetation(exactTrees,registered,
+            plants?entry.vegetation.plants():LodSettings.GroundPlants.OFF);
+        var sampler=includeStructures || exactTrees || plants?structureSampler.get():null;
+        if(!payloadOnly&&(exactTrees||plants)&&entry.trees.result!=null){
             if(includeStructures&&retainStructures!=null)retainStructures.accept(entry.trees.structures);
             System.arraycopy(entry.trees.phases,0,entry.decorationPhases,0,8);
-            return finishTrees(entry,terrain,sampler,includeStructures,resumable);
+            return finishTrees(entry,terrain,sampler,includeStructures,resumable,selection);
         }
         int x=entry.cameraX,z=entry.cameraZ,radius=entry.radius;
         var blocks=new java.util.HashMap<net.minecraft.core.BlockPos,net.minecraft.world.level.block.state.BlockState>();
@@ -307,9 +336,10 @@ public final class TileGenerator implements AutoCloseable {
         long meshStart=System.nanoTime();
         var foliage=(java.util.function.IntBinaryOperator)(bx,bz) -> terrain.sample(bx,bz,entry.key.spacing()).foliageColor();
         var builder=new DecorationMeshBuilder();
+        var tint=terrain.blockTint(blocks);
         var structures=WorldgenProfiler.measure(Phase.STRUCTURE_MESH,() -> entry.stepped && entry.key.spacing()>1
-            ?builder.buildGrid(entry.key,blocks,foliage,entry.cancelled,entry.binaryGreedy,entry.meshFormat)
-            :builder.buildDetailed(entry.key,blocks,foliage,entry.opaqueLeaves,entry.cancelled,entry.binaryGreedy,entry.meshFormat));
+            ?builder.buildGrid(entry.key,blocks,foliage,entry.cancelled,entry.binaryGreedy,entry.meshFormat,tint)
+            :builder.buildDetailed(entry.key,blocks,foliage,entry.opaqueLeaves,entry.cancelled,entry.binaryGreedy,entry.meshFormat,tint));
         long structuresDone=System.nanoTime();
         dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway structure detail key={} indexUs={} patchGenerateUs={} patchWaitUs={} patchHitUs={} filterSurfaceUs={} structureMeshUs={} patches={} generated={} waited={} hits={} inputBlocks={} keptBlocks={} structureBytes={}",entry.key,
             (indexDone-decorationStart)/1000,generatedNs/1000,waitNs/1000,hitNs/1000,filterNs/1000,(structuresDone-meshStart)/1000,selected,generatedCount,waitCount,hitCount,blockCount,blocks.size(),structures.bytes());
@@ -317,9 +347,21 @@ public final class TileGenerator implements AutoCloseable {
         entry.decorationPhases[1]=generatedNs;entry.decorationPhases[2]=waitNs;entry.decorationPhases[3]=hitNs;
         entry.decorationPhases[4]=filterNs;entry.decorationPhases[5]=structuresDone-meshStart;
         var result=structures;
-        if(exactTrees && blocks.isEmpty() && terrain.approximateSeedTrees(entry.key))exactTrees=false;
-        if(exactTrees) {
-            entry.trees.result=structures;entry.trees.structures=Map.copyOf(blocks);
+        if(!plants && !registered && exactTrees && blocks.isEmpty() && terrain.approximateSeedTrees(entry.key))exactTrees=false;
+        if(!exactTrees && entry.generateTrees && !vegetationOnly) {
+            long vegetationStart=System.nanoTime();
+            var vegetation=new DecorationMeshBuilder.ApproxTreeMeshBuilder();
+            try(var phase=WorldgenProfiler.scope(Phase.TREES)) {
+                result=structures.append(vegetation.build(entry.key,world,terrain,x,z,radius,entry.cancelled,entry.binaryGreedy,
+                    entry.meshFormat,!detailedTrees(entry)));
+            }
+            entry.decorationPhases[6]=System.nanoTime()-vegetationStart;
+            var stats=vegetation.stats();
+            dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway vegetation timing key={} lod={} generationUs={} meshUs={} surfaceSamples={} candidates={} voxels={} triangles={}",entry.key,
+                Integer.numberOfTrailingZeros(entry.key.spacing()),stats.generationNs()/1000,stats.meshNs()/1000,stats.surfaceSamples(),stats.candidates(),stats.voxels(),stats.triangles());
+        }
+        if(exactTrees || plants) {
+            entry.trees.result=result;entry.trees.structures=Map.copyOf(blocks);
             if(entry.key.spacing()>1){
                 var occupied=new java.util.HashSet<Long>();
                 for(var block:blocks.keySet()){
@@ -331,28 +373,20 @@ public final class TileGenerator implements AutoCloseable {
             }
             var regions=new java.util.ArrayList<TileKey>();for(int rz=Math.floorDiv(minZ,64);rz<=Math.floorDiv(maxZ,64);rz++)for(int rx=Math.floorDiv(minX,64);rx<=Math.floorDiv(maxX,64);rx++)regions.add(new TileKey(rx,rz,1,2));
             entry.trees.regions=java.util.List.copyOf(regions);System.arraycopy(entry.decorationPhases,0,entry.trees.phases,0,8);
-            result=finishTrees(entry,terrain,sampler,includeStructures,resumable);
-        } else if(entry.generateTrees) {
-            long vegetationStart=System.nanoTime();
-            var vegetation=new dev.faraway.k7q4m9.lod.mesh.DecorationMeshBuilder.ApproxTreeMeshBuilder();
-            try(var phase=WorldgenProfiler.scope(Phase.TREES)) {
-                result=structures.append(vegetation.build(entry.key,world,terrain,x,z,radius,() -> entry.cancelled.getAsBoolean(),entry.binaryGreedy,entry.meshFormat));
-            }
-            entry.decorationPhases[6]=System.nanoTime()-vegetationStart;
-            var stats=vegetation.stats();
-            dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway vegetation timing key={} lod={} generationUs={} meshUs={} surfaceSamples={} candidates={} voxels={} triangles={}",entry.key,
-                Integer.numberOfTrailingZeros(entry.key.spacing()),stats.generationNs()/1000,stats.meshNs()/1000,stats.surfaceSamples(),stats.candidates(),stats.voxels(),stats.triangles());
+            result=finishTrees(entry,terrain,sampler,includeStructures,resumable,selection);
         }
         dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway decoration timing key={} exactTrees={} structuresMs={} treesMs={} bytes={}",entry.key,exactTrees,
             (structuresDone-decorationStart)/1_000_000,(System.nanoTime()-structuresDone)/1_000_000,result.bytes());
         return result;
     }
-    private TileMesh finishTrees(Request entry,WorldTerrainSampler terrain,DetachedDecorationSampler sampler,boolean structures,boolean resumable){
+    private TileMesh finishTrees(Request entry,WorldTerrainSampler terrain,DetachedDecorationSampler sampler,boolean structures,boolean resumable,
+                                 DetachedDecorationSampler.Vegetation selection){
         var progress=entry.trees;long start=System.nanoTime();
         try(var phase=WorldgenProfiler.scope(Phase.TREES);var yielding=CachePause.allow(resumable)){
             while(progress.next<progress.regions.size()){
                 if(entry.cancelled.getAsBoolean())throw new CancellationException();var region=progress.regions.get(progress.next);
-                if(entry.key.spacing()>1 && !progress.structureRegions.contains(net.minecraft.world.level.ChunkPos.pack(region.x(),region.z()))){
+                if(selection.trees() && !selection.registered() && selection.plants()==LodSettings.GroundPlants.OFF
+                    && entry.key.spacing()>1 && !progress.structureRegions.contains(net.minecraft.world.level.ChunkPos.pack(region.x(),region.z()))){
                     var coarse=new TileKey(region.x(),region.z(),entry.key.spacing(),region.sizeSpacing());
                     if(progress.snapshot==null && terrain.approximateSeedTrees(coarse)){
                         var vegetation=new DecorationMeshBuilder.ApproxTreeMeshBuilder().build(coarse,world,terrain,
@@ -364,7 +398,7 @@ public final class TileGenerator implements AutoCloseable {
                 }
                 if(progress.snapshot==null)progress.snapshot=existingTrees.captureAsync(region.originX()-1,region.originZ()-1,region.originX()+64,region.originZ()+64,entry.cancelled);
                 CachePause.waitFor(progress.snapshot);var future=progress.snapshot;var existing=WorldgenProfiler.await(future::join);
-                var geometry=treeRegions.mesh(region,existing,sampler,terrain,structures,terrain.scratchTerrainMode(),entry.opaqueLeaves,entry.binaryGreedy,progress.structures,entry.cancelled,entry.stopped);
+                var geometry=treeRegions.mesh(region,existing,sampler,terrain,structures,terrain.scratchTerrainMode(),entry.opaqueLeaves,entry.binaryGreedy,progress.structures,entry.cancelled,entry.stopped,selection,entry.vegetation.plantDensity());
                 progress.result=progress.result.append(geometry.regionView(entry.key));progress.snapshot=null;progress.next++;
             }
             return progress.result;

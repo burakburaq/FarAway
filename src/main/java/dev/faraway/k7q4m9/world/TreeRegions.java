@@ -22,12 +22,12 @@ import java.util.function.*;
 public final class TreeRegions implements AutoCloseable {
     private record RawKey(TileKey region,boolean structures,LodSettings.ScratchTerrain scratch,String scope,long epoch) {}
     private static final class Raw {
-        final Future<Map<BlockPos,BlockState>> result=new Future<>();
+        final Future<DetachedDecorationSampler.Result> result=new Future<>();
         CompletableFuture<TileCacheData> disk;
         boolean producing;long bytes;
     }
     private record MeshKey(TileKey region,long snapshot,boolean structures,LodSettings.ScratchTerrain scratch,
-                           boolean opaque,boolean binary,int palette,int blend,Set<BlockPos> excluded) {}
+                           boolean opaque,boolean binary,int palette,int blend,Set<BlockPos> excluded,DetachedDecorationSampler.Vegetation vegetation,int density) {}
     private static final class Mesh {
         final Future<TileMesh> result=new Future<>();
         CompletableFuture<Void> changed=CompletableFuture.completedFuture(null);
@@ -39,6 +39,7 @@ public final class TreeRegions implements AutoCloseable {
     private static final class Preparation {
         final Map<BlockPos,BlockState> blocks=new HashMap<>();
         final Map<Long,Integer> colors=new HashMap<>();
+        final Map<BlockPos,DetachedDecorationSampler.Plant> plants=new HashMap<>();
         final List<TileKey> sources=new ArrayList<>();
         int nextSource,nextColor;
         long[] columns;
@@ -53,7 +54,7 @@ public final class TreeRegions implements AutoCloseable {
                     }
             }
         }
-        long bytes(){return 256+96L*blocks.size()+48L*colors.size()+32L*sources.size()+(columns==null?0:8L*columns.length);}
+        long bytes(){return 256+96L*(blocks.size()+plants.size())+48L*colors.size()+32L*sources.size()+(columns==null?0:8L*columns.length);}
     }
     private final WorldDefinition world;
     private final LodDiskCache disk;
@@ -68,11 +69,14 @@ public final class TreeRegions implements AutoCloseable {
     private long limit(){return Math.max(1,LodSettings.toBytes(LodSettings.effectiveHeapGiB())/8);}
     public synchronized String status(){return "treeRegions{bytes="+bytes+", data="+raw.size()+", meshes="+meshes.size()+", reused="+hits.sum()+", misses="+misses.sum()+", generated="+generated.sum()+", diskHits="+diskHits.sum()+", meshHits="+meshHits.sum()+", meshBuilds="+meshBuilds.sum()+"}";}
 
-    private Map<BlockPos,BlockState> raw(TileKey region,boolean structures,LodSettings.ScratchTerrain scratch,
-                                          Supplier<DetachedDecorationSampler.Result> generate) {
-        String fingerprint=identity.get();String scope=fingerprint==null?"memory":fingerprint+"/trees-v1/"+structures+"/"+scratch;
+    private DetachedDecorationSampler.Result raw(TileKey region,boolean structures,LodSettings.ScratchTerrain scratch,
+                                                  DetachedDecorationSampler.Vegetation vegetation,
+                                                  Supplier<DetachedDecorationSampler.Result> generate) {
+        String fingerprint=identity.get();
+        String scope=(fingerprint==null?"memory":fingerprint)+(vegetation.registered()?"/registered-trees-v1/":"/trees-v1/")
+            +structures+"/"+scratch+(vegetation.hasPlants()?"/"+vegetation.trees()+"/"+vegetation.plants():"");
         long epoch=disk==null?0:disk.epoch();var key=new RawKey(region,structures,scratch,scope,epoch);
-        boolean persistent=disk!=null&&fingerprint!=null&&LodSettings.diskCache().enabled();
+        boolean persistent=!vegetation.hasPlants()&&disk!=null&&fingerprint!=null&&LodSettings.diskCache().enabled();
         var diskKey=new LodDiskCache.Key(world.sourceLevel().dimension().identifier().toString(),scope,region,LodDiskCache.Kind.TREES);
         Raw item;
         synchronized(this){
@@ -87,13 +91,13 @@ public final class TreeRegions implements AutoCloseable {
             boolean owner;
             synchronized(this){owner=!item.producing&&!item.result.isDone();if(owner)item.producing=true;}
             if(owner)try(var guard=CachePause.producing();var flight=item.result.build(Kind.TREE_REGION)){
-                Map<BlockPos,BlockState> data;
-                if(stored!=null&&stored.treeRegion()!=null){data=stored.treeRegion();diskHits.increment();}
+                DetachedDecorationSampler.Result data;
+                if(stored!=null&&stored.treeRegion()!=null){data=new DetachedDecorationSampler.Result(stored.treeRegion(),0,0);diskHits.increment();}
                 else {
-                    data=WorldgenProfiler.measure(Phase.TREE_REGION_GENERATE,()->Map.copyOf(generate.get().blocks()));generated.increment();
-                    if(persistent&&!closed&&disk.epoch()==epoch)disk.write(diskKey,epoch,TileCacheData.trees(data),null);
+                    data=WorldgenProfiler.measure(Phase.TREE_REGION_GENERATE,generate);generated.increment();
+                    if(persistent&&!closed&&disk.epoch()==epoch)disk.write(diskKey,epoch,TileCacheData.trees(data.blocks()),null);
                 }
-                synchronized(this){if(raw.get(key)==item){item.bytes=128+96L*data.size();bytes+=item.bytes;trim();}}
+                synchronized(this){if(raw.get(key)==item){item.bytes=128+96L*(data.blocks().size()+data.plants().size());bytes+=item.bytes;trim();}}
                 item.result.complete(data);synchronized(this){trim();}
             }catch(Throwable failure){synchronized(this){if(raw.remove(key,item))bytes-=item.bytes;}item.result.completeExceptionally(failure);}
             return owner?item.result.join():item.result.read(Kind.TREE_REGION,key);
@@ -103,10 +107,11 @@ public final class TreeRegions implements AutoCloseable {
     /** All inputs are world-space; one canonical 64-block spatial region owns each tree face. */
     public TileMesh mesh(TileKey region,ExistingTreeBlocks existing,DetachedDecorationSampler sampler,WorldTerrainSampler terrain,
                          boolean structures,LodSettings.ScratchTerrain scratch,boolean opaque,boolean binary,
-                         Map<BlockPos,BlockState> structureBlocks,BooleanSupplier cancelled,BooleanSupplier stopped) {
+                         Map<BlockPos,BlockState> structureBlocks,BooleanSupplier cancelled,BooleanSupplier stopped,
+                         DetachedDecorationSampler.Vegetation vegetation,int density) {
         var excluded=new HashSet<BlockPos>();
         for(var pos:structureBlocks.keySet())if(inside(region,pos))excluded.add(pos);
-        var key=new MeshKey(region,existing.fingerprint(),structures,scratch,opaque,binary,TextureMaterial.revision(),LodSettings.get().biomeBlendMaxLod(),Set.copyOf(excluded));
+        var key=new MeshKey(region,existing.fingerprint(),structures,scratch,opaque,binary,TextureMaterial.revision(),LodSettings.get().biomeBlendMaxLod(),Set.copyOf(excluded),vegetation,density);
         for(;;){
             check(cancelled);Mesh item;CompletableFuture<?> wait;
             synchronized(this){
@@ -121,11 +126,23 @@ public final class TreeRegions implements AutoCloseable {
             if(wait!=null){CachePause.waitFor(wait);var dependency=wait;WorldgenProfiler.await(dependency::join);continue;}
             try(var flight=item.result.build(Kind.TREE_MESH)){
                 var progress=item.preparation;
-                prepare(progress,region,existing,sampler,terrain,structures,scratch,excluded,stopped);
+                prepare(progress,region,existing,sampler,terrain,structures,scratch,excluded,stopped,vegetation);
                 TileMesh result;
                 try(var guard=CachePause.producing();var phase=WorldgenProfiler.scope(Phase.TREE_MESH)){
-                    result=new DecorationMeshBuilder().buildTrees(region,progress.blocks,
-                        (x,z)->progress.colors.getOrDefault(net.minecraft.world.level.ChunkPos.pack(x,z),0xffffff),opaque,stopped,binary,TileMesh.Format.PACKED_QUADS);
+                    var builder=new DecorationMeshBuilder();
+                    var tint=vegetation.registered()?terrain.decorationTint(progress.blocks):null;
+                    result=builder.buildTrees(region,progress.blocks,
+                        (x,z)->progress.colors.getOrDefault(net.minecraft.world.level.ChunkPos.pack(x,z),0xffffff),opaque,stopped,binary,
+                        TileMesh.Format.PACKED_QUADS,tint==null?null:tint::resolve);
+                    if(!progress.plants.isEmpty()){
+                        var visible=new HashMap<BlockPos,BlockState>();
+                        var context=new HashMap<>(progress.blocks);
+                        for(var plant:progress.plants.entrySet()){
+                            context.put(plant.getKey(),plant.getValue().state());
+                            if(plant.getValue().visible(density))visible.put(plant.getKey(),plant.getValue().state());
+                        }
+                        result=result.append(builder.buildGroundPlants(region,visible,terrain.decorationTint(context)::resolve,stopped));
+                    }
                 }
                 synchronized(this){
                     if(meshes.get(key)==item){bytes-=item.bytes;item.bytes=result.heapBytes()+128+32L*key.excluded().size();bytes+=item.bytes;}
@@ -150,18 +167,23 @@ public final class TreeRegions implements AutoCloseable {
         }
     }
     private void prepare(Preparation progress,TileKey region,ExistingTreeBlocks existing,DetachedDecorationSampler sampler,
-                         WorldTerrainSampler terrain,boolean structures,LodSettings.ScratchTerrain scratch,Set<BlockPos> excluded,BooleanSupplier stopped){
+                         WorldTerrainSampler terrain,boolean structures,LodSettings.ScratchTerrain scratch,Set<BlockPos> excluded,BooleanSupplier stopped,
+                         DetachedDecorationSampler.Vegetation vegetation){
         while(progress.nextSource<progress.sources.size()){
             check(stopped);var source=progress.sources.get(progress.nextSource);
-            var data=raw(source,structures,scratch,()->sampler.generateTreeRegion(source,structures,stopped));
+            var data=raw(source,structures,scratch,vegetation,()->sampler.generateTreeRegion(source,structures,vegetation,stopped));
             try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
-                for(var block:data.entrySet())if(inside(region,block.getKey())&&!existing.contains(block.getKey()))progress.blocks.put(block.getKey(),block.getValue());
+                if(vegetation.trees())for(var block:data.blocks().entrySet())
+                    if(inside(region,block.getKey())&&!existing.contains(block.getKey()))progress.blocks.put(block.getKey(),block.getValue());
+                for(var plant:data.plants().entrySet())
+                    if(inside(region,plant.getKey())&&!existing.contains(plant.getKey()))progress.plants.put(plant.getKey(),plant.getValue());
             }
             progress.nextSource++;
         }
         if(progress.columns==null){
             try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
-                existing.addTo(progress.blocks,region.originX()-1,region.originZ()-1,region.originX()+64,region.originZ()+64,stopped);
+                if(vegetation.trees())existing.addTo(progress.blocks,region.originX()-1,region.originZ()-1,region.originX()+64,region.originZ()+64,stopped);
+                progress.plants.keySet().removeAll(excluded);
                 progress.blocks.keySet().removeAll(excluded);
                 for(var block:progress.blocks.entrySet())if(block.getValue().is(net.minecraft.tags.BlockTags.LEAVES)){
                     var pos=block.getKey();

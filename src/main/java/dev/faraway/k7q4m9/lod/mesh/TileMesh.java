@@ -13,7 +13,10 @@ public final class TileMesh {
     public enum Format {
         INDEXED, PACKED_QUADS;
         public Writer writer() {return writer(new TileKey(0,0,1));}
-        public Writer writer(TileKey key) {return this==PACKED_QUADS?new QuadEncoder(key):new IndexedMeshWriter();}
+        public Writer writer(TileKey key) {return writer(key,null);}
+        Writer writer(TileKey key,DecorationMeshBuilder.BlockTint layerTint) {
+            return this==PACKED_QUADS?new QuadEncoder(key,layerTint):new IndexedMeshWriter();
+        }
     }
     public interface Writer {
         default int color(int rgb,int material,int face){return TileMesh.rgba(rgb,material,shade(face));}
@@ -67,12 +70,18 @@ public final class TileMesh {
                 float x=f.x()+(word&127)*f.step()+offsetX,y=f.y()+((word>>>14)&4095)*f.verticalStep(),z=f.z()+((word>>>7)&127)*f.step()+offsetZ;
                 float w=(((word>>>26)&127)+1)*f.step(),h=(((word>>>33)&4095)+1)*(n==1?f.step():f.verticalStep());
                 float dx=n==0?f.step():w,dy=n==1?f.verticalStep():h,dz=n==0?w:n==1?h:f.step();
+                var appearance=b.appearances().get((int)(word>>>48));
+                if(f.kind()==QuadEncoder.GROUND_PLANT){
+                    if(x>=0 && z>=0 && x<target.blocks() && z<target.blocks())
+                        encoder.copyQuad(f.kind(),face,x,y,z,dx,dy,dz,appearance);
+                    continue;
+                }
                 float plane=n==0?x+((face&1)!=0?dx:0):n==2?z+((face&1)!=0?dz:0):0;
                 if(n!=1&&(plane<0||plane>target.blocks()||plane==0&&(face&1)!=0||plane==target.blocks()&&(face&1)==0))continue;
                 if(n!=0){float end=Math.min(target.blocks(),x+dx);x=Math.max(0,x);dx=end-x;}
                 if(n!=2){float end=Math.min(target.blocks(),z+dz);z=Math.max(0,z);dz=end-z;}
                 if(dx<=0||dz<=0)continue;
-                encoder.copyQuad(face,x,y,z,dx,dy,dz,b.appearances().get((int)(word>>>48)));
+                encoder.copyQuad(f.kind(),face,x,y,z,dx,dy,dz,appearance);
             }}
             return encoder.finish(target,new byte[0],new byte[0],minY,maxY);
         }
@@ -127,7 +136,7 @@ public final class TileMesh {
     public int vertexStride() { return vertexStride; }
     public int vertexCount() { return vertices.length/vertexStride; }
     public int waterVertexCount() { return waterVertices.length / 16; }
-    public long triangleCount() { return upload!=null&&upload.compact!=null?upload.compact.count()*2L:plane!=null?2:(indices.length==0?vertexCount():indexCount())/3L+waterVertexCount()/3L+quadCount()*2L; }
+    public long triangleCount() { return upload!=null&&upload.compact!=null?upload.compact.count()*2L:(plane==null?0:2)+(indices.length==0?vertexCount():indexCount())/3L+waterVertexCount()/3L+quadCount()*2L; }
     public long bytes() { long n=surfaceAppearance.bytes()+(long)vertices.length + indices.length + waterVertices.length+(plane==null?0:plane.bytes())+(waterColors==null?0:waterColors.bytes());for(var batch:packed)n+=batch.bytes();return n; }
     public int minY() { return minY; }
     public int maxY() { return maxY; }
@@ -180,16 +189,18 @@ public final class TileMesh {
     public TileMesh append(TileMesh extra) {
         if(!key.equals(extra.key)) throw new IllegalArgumentException("Different tile origins");
         if(extra.bytes()==0) return this;
-        if(plane!=null || extra.plane!=null || vertexStride!=16 || extra.vertexStride!=16)
+        if(extra.plane!=null || vertexStride!=16 || extra.vertexStride!=16)
             throw new IllegalStateException("Compose meshes before grid optimization");
         int stride=(long)vertexCount()+extra.vertexCount()<=65536?2:4;
         int first=indices.length==0?vertexCount():indexCount(),second=extra.indices.length==0?extra.vertexCount():extra.indexCount();
         var refs=ByteBuffer.allocate(Math.multiplyExact(Math.addExact(first,second),stride)).order(ByteOrder.nativeOrder());
         appendIndices(refs,stride,0);extra.appendIndices(refs,stride,vertexCount());
         var batches=new java.util.ArrayList<>(packed);batches.addAll(extra.packed);
-        return new TileMesh(key,join(vertices,extra.vertices),refs.array(),join(waterVertices,extra.waterVertices),
+        var result=new TileMesh(key,join(vertices,extra.vertices),refs.array(),join(waterVertices,extra.waterVertices),
             Math.min(minY,extra.minY),Math.max(maxY,extra.maxY),16,stride)
             .withPacked(batches).withSurfaceAppearance(surfaceAppearance.bytes()!=0?surfaceAppearance:extra.surfaceAppearance).withVoxelSurface(voxelSurface).withPerimeter(perimeter).withWaterColors(waterColors!=null?waterColors:extra.waterColors).withRepresentation(representation);
+        result.plane=plane;
+        return result;
     }
     private void appendIndices(ByteBuffer out,int targetStride,int offset) {
         var source=ByteBuffer.wrap(indices).order(ByteOrder.nativeOrder());

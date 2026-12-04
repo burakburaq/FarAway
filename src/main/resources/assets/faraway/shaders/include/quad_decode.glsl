@@ -41,7 +41,15 @@ void decode(uvec2 q){
  ivec4 rectangle=ivec4(texelFetch(QuadTiles,int(groupTile)*6+5));
  bool clipping=rectangle.z>rectangle.x&&rectangle.w>rectangle.y,valid=true;
  vec3 p0=origin+vec3(corners[face*4])*extent;
- if(clipping){
+ bool groundPlant=surface.w==4u;
+ if(groundPlant){
+  if(face<2)local.x=origin.x+extent.z-(local.z-origin.z);
+  else local.z=origin.z+(local.x-origin.x);
+  if(clipping){
+   vec2 owner=origin.xz+sourceOffset;
+   valid=all(greaterThanEqual(owner,vec2(rectangle.xy)))&&all(lessThan(owner,vec2(rectangle.zw)));
+  }
+ } else if(clipping){
   vec2 clipLow=vec2(rectangle.xy)-sourceOffset,clipHigh=vec2(rectangle.zw)-sourceOffset;
   vec3 p3=origin+vec3(corners[face*4+3])*extent;
   vec2 low=max(min(p0.xz,p3.xz),clipLow),high=min(max(p0.xz,p3.xz),clipHigh);
@@ -52,13 +60,16 @@ void decode(uvec2 q){
  }
  uvec2 description=texelFetch(QuadAppearances,int(appearance.x+(q.y>>16u))).xy;
  uint color=texelFetch(QuadColors,int(appearance.y+(description.x&0x1fffffffu)+((description.x&0x80000000u)!=0u?uint(corner):0u))).x;vertexColor=vec4(float(color&255u),float((color>>8u)&255u),float((color>>16u)&255u),float(color>>24u))/255.0;
- quadMaterial=int(description.y)-1;
+ quadMaterial=int(description.y&65535u)-1;
  uint shadeMode=(description.x>>29u)&3u;vertexColor.rgb=farawayShadeTint(vertexColor.rgb,uint(face),shadeMode);quadFace=uint(face);
- quadTint=uvec2(appearance.y+(description.x&0x1fffffffu),0u);quadTintUv=vec2(0.0);
+ uint tintFlags=uint(face)|(shadeMode<<3u);
+ if((description.y&65536u)!=0u)tintFlags|=256u;
+ if((description.x&0x80000000u)!=0u)tintFlags|=512u;
+ quadTint=uvec2(appearance.y+(description.x&0x1fffffffu),tintFlags);quadTintUv=vec2(0.0);
  if(clipping&&(description.x&0x80000000u)!=0u){
   vec3 u=vec3(corners[face*4+2]-corners[face*4])*extent,v=vec3(corners[face*4+1]-corners[face*4])*extent;
   quadTintUv=clamp(vec2(dot(local-p0,u)/max(dot(u,u),0.000001),dot(local-p0,v)/max(dot(v,v),0.000001)),0.0,1.0);
-  quadTint.y=0x80000000u|(shadeMode<<3u)|uint(face);
+  quadTint.y|=0x80000000u;
  }
  vec3 relativeOrigin=vec3(ivec3(int(tile.x),int(tile.z),int(tile.y))-RasterOrigin.xyz)-CameraFraction.xyz;
  vec3 relative=relativeOrigin+fraction+local;

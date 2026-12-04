@@ -13,6 +13,7 @@ public final class VegetationCheck {
     private static final VegetationField.Source SOURCE=(x,z) -> new VegetationField.Surface(64,false,FOREST);
     public static void main(String[] args) {
         checkArgbFoliageMaterials();
+        checkGroundPlants();
         for(int lod=1;lod<=5;lod++) {
             int spacing=1<<lod; var key=new TileKey(-1,0,spacing); var builder=new ApproxTreeMeshBuilder();
             var first=builder.build(key,123,SOURCE,0,0,100000,() -> false);
@@ -62,6 +63,37 @@ public final class VegetationCheck {
         check(stopped,"Cancelled generation must stop before publishing vegetation");
         System.out.println("Vegetation determinism, borders, biome transitions and LOD checks passed");
     }
+    private static void checkGroundPlants(){
+        int kept25=0,kept50=0,kept75=0;
+        for(int i=0;i<1024;i++){
+            int rank=VegetationField.plantRank(7,9,11,16*i,64,-i);
+            check(rank>=0 && rank<100,"Every plant cluster must be visible at full density");
+            if(rank<25)kept25++;
+            if(rank<50)kept50++;
+            if(rank<75)kept75++;
+        }
+        check(kept25>0 && kept25<kept50 && kept50<kept75 && kept75<1024,"Plant density must select nested sets of clusters");
+        var key=new TileKey(0,0,2,1);
+        var approximate=new ApproxTreeMeshBuilder();
+        approximate.build(key,7,SOURCE,0,0,10000,()->false,false,TileMesh.Format.PACKED_QUADS,true);
+        check(approximate.stats().candidates()==0,"A custom tree geometry cutoff must select canopy even at LOD 1");
+        var writer=new QuadEncoder(key);
+        writer.groundPlant(1,70,2,4,0x629a54);
+        var plants=writer.finish(key,new byte[0],new byte[0],70,71);
+        check(plants.quadCount()==4 && plants.packed().size()==1
+            && plants.packed().getFirst().frame().kind()==QuadEncoder.GROUND_PLANT,"A plant must have a two-sided cross in the packed mesh");
+        var runs=plants.packed().getFirst().runs();
+        check(runs.size()==1 && runs.getFirst().visible(-1,-1,-1) && runs.getFirst().visible(1,1,1),
+            "Plant groups must not inherit a terrain face's directional culling plane");
+        int side=key.blocks()/key.spacing();
+        var plane=TileMesh.plane(new dev.faraway.k7q4m9.lod.tiles.PlaneTile(key,63,side,new byte[side*side*4]));
+        var decorated=plane.append(plants);
+        check(decorated.plane().planeY()==63 && decorated.triangleCount()==10,"Ground plants must preserve the plane and its triangle count");
+        decorated.prepareUpload(()->false);
+        try{check(decorated.upload().compact.count()==5,"Plane upload must retain all four plant quads");}
+        finally{decorated.releaseUpload();}
+    }
+
     private static byte[] bytes(TileMesh m) { var b=m.vertices();var a=new byte[b.remaining()];b.get(a);return a; }
     private static void checkArgbFoliageMaterials() {
         for(int lod:new int[]{4,2})for(int log:new int[]{6,15})for(var format:TileMesh.Format.values()) {

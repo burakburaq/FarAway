@@ -149,6 +149,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         private final ChunkCache<ChunkKey,ProtoChunk> netherChunks;
         private final EndTerrainSampler endTerrain;
         private final Supplier<Boolean> selectedSurfaceSupported;
+        private final boolean moddedBiomes;
         private final ChunkCache<ChunkKey,Set<Holder<Biome>>> vegetationBiomes=new ChunkCache<>(Kind.VEGETATION_BIOMES,2048);
         private final StructureIndex structureIndex;
         private final PalettedContainerFactory containers;
@@ -174,6 +175,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
                     .samplersWithContext(SamplerContext.builder().enableCaches().build()).get(world.registries()
                     .lookupOrThrow(Registries.DENSITY_FUNCTION).getOrThrow(NoiseRouterData.OVERWORLD_FUNCTIONS.slopedCheese()).value()),
                     world.heights().getMinY(),world.heights().getMaxY()):null;
+            moddedBiomes=world.generator().getBiomeSource().possibleBiomes().stream().anyMatch(VegetationField::moddedBiome);
             structureIndex=world.detachedDecorations()?new StructureIndex(world,closed):null;
             containers=world.detachedDecorations()?PalettedContainerFactory.create(world.registries()):null;
             features=com.google.common.base.Suppliers.memoize(() -> FeatureSorter.buildFeaturesPerStep(
@@ -184,6 +186,12 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
 
         public StructureIndex structureIndex() { return structureIndex; }
         public SourceChunks sources(){return sources;}
+        public boolean registeredTrees(LodSettings.TreeGeneration mode) {
+            return mode==LodSettings.TreeGeneration.BIOME_FEATURES || mode==LodSettings.TreeGeneration.AUTO && moddedBiomes;
+        }
+        public boolean groundPlants(LodSettings.GroundPlants mode) {
+            return mode==LodSettings.GroundPlants.ALL_BIOMES || mode==LodSettings.GroundPlants.MODDED_BIOMES && moddedBiomes;
+        }
         public void close(){execution.close();if(vulkan!=null)vulkan.close();if(sources!=null)sources.close();if(endTerrain!=null)endTerrain.close();profiles.clear();tints.clear();dense.clear();selected.clear();}
         public void expire(long now) { sparse.expire(now);envelopeSamples.expire(now); }
         public String status() { return execution.status()+" "+sparse.status()+" "+profiles.status("surfaceProfiles")+" "+tints.status("tintGrids")
@@ -263,6 +271,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     }
 
     public void prepare(boolean structures,LodSettings.GenerationOptions options) {
+        treeGeneration=options.vegetation().trees();
         prepare(structures,options.scratchTerrain(),options.selectedSurface());
     }
 
@@ -315,8 +324,17 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     @Override public int minY() { return world.heights().getMinY(); }
     @Override public int maxY() { return world.heights().getMaxY(); }
 
+    private final Map<Integer,VegetationField.Profile> registeredProfiles=new HashMap<>();
+    private LodSettings.TreeGeneration treeGeneration=LodSettings.TreeGeneration.AUTO;
+
+    public boolean registeredTrees(LodSettings.TreeGeneration mode) {
+        return shared.registeredTrees(mode);
+    }
+
     @Override public VegetationField.Profile vegetationProfile(int biomeId) {
         if(!world.detachedDecorations()) return VegetationField.EMPTY_PROFILE;
+        if(registeredTrees(treeGeneration))
+            return registeredProfiles.computeIfAbsent(biomeId,id -> VegetationField.profile(world,id,true));
         return profiles.computeIfAbsent(biomeId,id -> VegetationField.profile(world,id));
     }
 
@@ -806,6 +824,53 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             return new SurfaceSample(sample.terrainTopY(),sample.waterTopY(),sample.biomeId(),
                 sample.terrain() && sample.material()==0?tint.grass():sample.color(),tint.water(),sample.terrain(),sample.water(),sample.material(),tint.foliage(),sample.materialState());
         }
+    }
+
+    DecorationTint decorationTint(Map<BlockPos,BlockState> blocks) {return new DecorationTint(blocks);}
+    public dev.faraway.k7q4m9.lod.mesh.DecorationMeshBuilder.BlockTint blockTint(Map<BlockPos,BlockState> blocks) {
+        return decorationTint(blocks)::resolve;
+    }
+
+    final class DecorationTint implements net.minecraft.client.renderer.block.BlockAndTintGetter {
+        private final Map<BlockPos,BlockState> blocks;
+        private final Map<net.minecraft.world.level.ColorResolver,it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap> colors=new java.util.IdentityHashMap<>();
+        DecorationTint(Map<BlockPos,BlockState> blocks){this.blocks=blocks;}
+
+        int resolve(BlockState state,BlockPos pos,int tintIndex) {
+            if(tintIndex<0)return 0xffffff;
+            var client=net.minecraft.client.Minecraft.getInstance();
+            if(client==null)return 0xffffff;
+            var source=client.getBlockColors().getTintSource(state,tintIndex);
+            if(source==null)return 0xffffff;
+            if(biomes!=null)return source.colorInWorld(state,this,pos)&0xffffff;
+            var level=client.level;
+            return (level!=null && level.hasChunk(pos.getX()>>4,pos.getZ()>>4)
+                ?source.colorInWorld(state,level,pos):source.color(state))&0xffffff;
+        }
+
+        @Override public int getBlockTint(BlockPos pos,net.minecraft.world.level.ColorResolver resolver) {
+            var cache=colors.computeIfAbsent(resolver,ignored->new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap());
+            return cache.computeIfAbsent(pos.asLong(),(long ignored)->sampleTint(pos,resolver));
+        }
+
+        private int sampleTint(BlockPos pos,net.minecraft.world.level.ColorResolver resolver) {
+            int x=pos.getX(),y=pos.getY(),z=pos.getZ(),r=0,g=0,b=0;
+            int radius=biomeBlendEnabled(1)?BIOME_BLEND_RADIUS:0;
+            for(int dz=-radius;dz<=radius;dz++)for(int dx=-radius;dx<=radius;dx++){
+                int color=resolver.getColor(biomeAt(x+dx,y,z+dz).value(),x+dx,z+dz);
+                r+=(color>>16)&255;g+=(color>>8)&255;b+=color&255;
+            }
+            int count=(radius*2+1)*(radius*2+1);
+            return 0xff000000 | (r/count)<<16 | (g/count)<<8 | b/count;
+        }
+
+        @Override public int getMinY(){return minY();}
+        @Override public int getHeight(){return world.heights().getHeight();}
+        @Override public BlockState getBlockState(BlockPos pos){return blocks.getOrDefault(pos,Blocks.AIR.defaultBlockState());}
+        @Override public net.minecraft.world.level.material.FluidState getFluidState(BlockPos pos){return getBlockState(pos).getFluidState();}
+        @Override public net.minecraft.world.level.block.entity.BlockEntity getBlockEntity(BlockPos pos){return null;}
+        @Override public net.minecraft.world.level.CardinalLighting cardinalLighting(){return net.minecraft.world.level.CardinalLighting.DEFAULT;}
+        @Override public net.minecraft.world.level.lighting.LevelLightEngine getLightEngine(){return net.minecraft.world.level.lighting.LevelLightEngine.EMPTY;}
     }
 
     int treeFoliage(int x,int leafY,int z){

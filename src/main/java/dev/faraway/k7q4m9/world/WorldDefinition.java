@@ -33,7 +33,7 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
         StableBiomes(WorldDefinition world) {
             net.minecraft.world.level.biome.Climate.ParameterList<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>> copy=null;
             ThreadLocal<?> last=null;boolean ready=true;
-            if(world.generator().getBiomeSource() instanceof MultiNoiseBiomeSource source)try{
+            if(!world.usesNativeBiomeResolver() && world.generator().getBiomeSource() instanceof MultiNoiseBiomeSource source)try{
                 // Do not reset or mutate vanilla's index; its ThreadLocal belongs to vanilla generation.
                 var accessor=MultiNoiseBiomeSource.class.getDeclaredMethod("parameters");accessor.setAccessible(true);
                 @SuppressWarnings("unchecked") var original=(net.minecraft.world.level.biome.Climate.ParameterList<net.minecraft.core.Holder<net.minecraft.world.level.biome.Biome>>)accessor.invoke(source);
@@ -44,13 +44,19 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
                 ready=false;copy=null;last=null;
                 dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("Stable climate lookup unavailable; exact CPU surface path retained",unavailable);
             }
-            parameters=copy;history=last;supported=ready;
+            parameters=copy;history=last;supported=ready&&!world.usesNativeBiomeResolver();
         }
         net.minecraft.world.level.biome.BiomeResolver resolver(WorldDefinition world) {
             if(parameters==null)return world.generator().getBiomeSource().createUncachedResolver(world.randomState());
             var climate=world.randomState().createClimateSampler(net.minecraft.world.level.levelgen.densityfunction.SamplerContext.EMPTY_UNCACHED);
             return (x,y,z)->{history.remove();return parameters.findValue(climate.sample(x,y,z));};
         }
+    }
+
+    public boolean usesNativeBiomeResolver() {
+        // TerraBlender extends the generator's resolver with positional regions.
+        // A private copy of Climate.ParameterList loses that data and bypasses its hooks.
+        return net.fabricmc.loader.api.FabricLoader.getInstance().isModLoaded("terrablender");
     }
 
     public boolean volumeTerrain() { return terrainShape!=TerrainShape.SURFACE; }

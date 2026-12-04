@@ -12,6 +12,8 @@ layout(location = 1) in vec2 tilePosition;
 layout(location = 2) in vec3 surfacePosition;
 uniform sampler2D Sampler0;
 uniform sampler2D Sampler2;
+uniform usamplerBuffer QuadColors;
+#define FARAWAY_LAYER_TINTS
 #include <faraway:surface_material.glsl>
 layout(location=3) flat in ivec2 quadOriginChunks;
 layout(location=4) flat in vec4 quadInfo;
@@ -20,7 +22,6 @@ layout(location=7) flat in uvec2 quadTint;
 layout(location=8) in vec2 quadTintUv;
 layout(location=9) flat in int quadMaterial;
 layout(location=10) in float fogDeltaY;
-uniform usamplerBuffer QuadColors;
 layout(location = 0) out vec4 fragColor;
 #ifdef FARAWAY_QUAD_SURFACES
 #include <faraway:quad_surface.glsl>
@@ -96,7 +97,7 @@ void main() {
     if(TextureMat[2].y< -0.5) { fragColor=vec4(1.0,0.0,0.0,1.0); return; }
     if(TextureMat[2].y>1.5) { fragColor=vec4(surfaceTint.rgb,1.0); return; }
     if(TextureMat[2].y>0.5) { int c=int(quadInfo.z); fragColor=vec4(float((c>>16)&255),float((c>>8)&255),float(c&255),255.0)/255.0; return; }
-    if(quadSurface.w!=0u){
+    if(quadSurface.w!=0u && quadSurface.w!=4u){
         uint bed=farawayPlaneWaterBed(tilePosition);
         if((quadSurface.w==3u||bed!=0u)&&farawayWaterSeamReplaces(worldChunk,tilePosition))discard;
         vec4 sampled=farawayQuadSurface(material,surfaceTint.rgb,tilePosition,dx,dy);
@@ -112,7 +113,7 @@ void main() {
     }
     vec3 tint=surfaceTint.rgb;
     if(material==0&&quadFace==3u)tint=farawayGrassTint(tint,tilePosition);
-    vec4 sampled=farawayMaterialColor(material,tint,surfacePosition,quadOriginChunks,quadFace,dx,dy,false);
+    vec4 sampled=farawayMaterialColor(material,tint,surfacePosition,quadOriginChunks,quadFace,dx,dy,false,quadTint);
     if(sampled.a<0.1)discard;
     fragColor=farawayFinishSurface(sampled.rgb,cameraDelta,fogDeltaY,material,farawaySubmergedSkyLight(surfacePosition,quadFace));
 }

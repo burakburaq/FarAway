@@ -35,15 +35,18 @@ uint blockTransform(uvec4 variants, ivec3 block, uint face) {
     return 0u;
 }
 
-vec4 farawayMaterialSample(sampler2D image,int material,vec2 uv,vec2 gradX,vec2 gradY,ivec3 block,uint face,bool randomized) {
+vec4 farawayMaterialSample(sampler2D image,int material,vec2 uv,vec2 gradX,vec2 gradY,ivec3 block,uint face,bool randomized,uvec4 variants) {
     // Vanilla side V grows downwards. East and north also reverse the horizontal axis.
     uint transform=face==1u||face==4u?3u:face==0u||face==5u?2u:0u;
     if(randomized) {
-        uvec4 variants=farawayMaterialVariants(material);
         // Baked variant transforms are absolute in world-aligned face UVs.
         if(variants.z>0u && (variants.w & (1u<<face))!=0u)transform=blockTransform(variants,block,face);
     }
     return farawayAtlasSample(image,farawayMaterialRect(material),
         transformUv(uv,transform),transformUv(gradX,transform),transformUv(gradY,transform));
+}
+vec4 farawayMaterialSample(sampler2D image,int material,vec2 uv,vec2 gradX,vec2 gradY,ivec3 block,uint face,bool randomized) {
+    return farawayMaterialSample(image,material,uv,gradX,gradY,block,face,randomized,
+        randomized?farawayMaterialVariants(material):uvec4(0u));
 }
 #endif

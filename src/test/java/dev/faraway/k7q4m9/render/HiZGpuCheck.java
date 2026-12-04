@@ -398,6 +398,7 @@ public final class HiZGpuCheck {
         camera.viewRotationMatrix.identity();
         try {
             checkSurfaceAppearance(pipeline,geometry,hiz,camera,key,light,sampler);
+            checkLayeredMaterial(pipeline,geometry,hiz,camera,key,light,sampler);
             checkTransparentWater(pipeline,water,geometry,hiz,camera,key,light,sampler);
         }
         finally{
@@ -408,6 +409,75 @@ public final class HiZGpuCheck {
             GpuRetirement.flush();
             dev.faraway.k7q4m9.lod.mesh.MeshUpload.compactSupported=previous;
         }
+    }
+
+    private static void checkLayeredMaterial(com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline pipeline,
+            GeometryArena geometry,HiZ hiz,CameraRenderState camera,TileKey key,TextureTarget light,
+            com.mojang.renderpearl.api.textures.GpuSampler sampler) {
+        var device=RenderSystem.getDevice();
+        var arena=geometry.packed;
+        var target=new TextureTarget("Layered leaf check",32,4,GpuFormat.RGBA8_UNORM,GpuFormat.D32_FLOAT);
+        var atlas=new TextureTarget("Layered leaf texels",8,1,GpuFormat.RGBA8_UNORM,null);
+        var dynamic=BufferUtils.createByteBuffer(160);
+        new Matrix4f().get(0,dynamic);new Matrix4f().zero().get(64,dynamic);
+        for(int i=0;i<4;i++)dynamic.putFloat(128+i*4,1);
+        var projection=BufferUtils.createByteBuffer(64);
+        new Matrix4f().zero().m00(2).m21(2).m30(-1).m31(-1).m32(.75f).m33(1).get(0,projection);
+        var quads=new dev.faraway.k7q4m9.lod.mesh.QuadEncoder(key);
+        quads.quad(3,0,111,0,1,1,1,quads.color(0x008000,3,3));
+        var mesh=quads.finish(key,new byte[0],new byte[0],112,112);
+        mesh.prepareUpload(()->false);
+        try(var slot=arena.upload(mesh);
+            var transform=device.createBuffer(()->"Leaf transform",GpuBuffer.USAGE_UNIFORM|GpuBuffer.USAGE_COPY_DST,dynamic);
+            var proj=device.createBuffer(()->"Leaf projection",GpuBuffer.USAGE_UNIFORM,projection);
+            var coverage=device.createBuffer(()->"Leaf coverage",GpuBuffer.USAGE_UNIFORM,BufferUtils.createByteBuffer(VanillaCoverage.BYTES));
+            var materialBuffer=new MaterialBuffer()){
+            var table=ByteBuffer.allocate(9*16).order(ByteOrder.nativeOrder());
+            table.putInt(0,3);
+            table.putFloat(16+8,.5f).putFloat(16+12,1);
+            table.putFloat(48,.5f).putFloat(48+8,1).putFloat(48+12,1);
+            table.putInt(96,7).putInt(96+4,2).putInt(96+12,0xc0000000);
+            table.putInt(112,0).putInt(128,1);
+            materialBuffer.upload(table.array());
+            var texels=BufferUtils.createByteBuffer(32);
+            for(int alpha:new int[]{255,255,0,0,0,255,0,255})texels.put((byte)255).put((byte)255).put((byte)255).put((byte)alpha);
+            int previous=glGetInteger(GL_TEXTURE_BINDING_2D);
+            try{
+                glBindTexture(GL_TEXTURE_2D,((GlTexture)atlas.getColorTexture()).glId());
+                glTexSubImage2D(GL_TEXTURE_2D,0,0,0,8,1,GL_RGBA,GL_UNSIGNED_BYTE,texels.flip());
+                for(boolean opaque:new boolean[]{false,true}){
+                    dynamic.putFloat(64+44,opaque?1:0);
+                    geometry.beginFrame();arena.clearVisible();slot.selectVisible(-1);
+                    var encoder=device.createCommandEncoder();
+                    encoder.writeToBuffer(transform.slice(),dynamic.duplicate().position(0));
+                    encoder.clearColorTexture(light.getColorTexture(),new org.joml.Vector4f(1));
+                    try(var pass=encoder.createRenderPass(()->"Layered leaf draw",target.getColorTextureView(),
+                            Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){
+                        pass.setPipeline(pipeline);
+                        pass.setUniform("DynamicTransforms",transform);pass.setUniform("Projection",proj);
+                        pass.setUniform("FarAwayCoverage",coverage);pass.setUniform("FarAwayMaterials",materialBuffer.slice());
+                        pass.setUniform("PackedCamera",arena.cameraUniform(camera));
+                        pass.setUniform("Sampler0",atlas.getColorTextureView(),sampler);
+                        pass.setUniform("Sampler2",light.getColorTextureView(),sampler);
+                        if(slot.page.draw(pass,hiz,camera,false,false)!=1)throw new AssertionError("Layered material must keep one draw");
+                    }
+                    encoder.submit();
+                    var pixels=BufferUtils.createByteBuffer(32*4*4);
+                    glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getColorTexture()).glId());
+                    glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+                    for(int i=0;i<4;i++){
+                        int p=(32*2+4+i*8)*4;
+                        int red=Byte.toUnsignedInt(pixels.get(p)),green=Byte.toUnsignedInt(pixels.get(p+1));
+                        int alpha=Byte.toUnsignedInt(pixels.get(p+3));
+                        boolean blossom=(i&1)!=0;
+                        boolean matches=blossom?red>=200 && green>=200 && alpha==255
+                            :(i==0 || opaque)?red==0 && green>=90 && alpha==255:alpha==0;
+                        if(!matches)
+                            throw new AssertionError("Layered leaf texel "+i+" with opaque="+opaque+" had RGBA "+red+","+green+","+alpha);
+                    }
+                }
+            } finally {glBindTexture(GL_TEXTURE_2D,previous);}
+        } finally {target.destroyBuffers();atlas.destroyBuffers();}
     }
 
     private static void checkTransparentWater(com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline solid,

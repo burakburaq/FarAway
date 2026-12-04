@@ -31,7 +31,15 @@ public final class HeightmapMeshBuilder {
         return buildStepped(tile,cancelled,includeTerrain,binary,TileMesh.Format.INDEXED);
     }
     TileMesh buildStepped(Columns tile,BooleanSupplier cancelled,boolean includeTerrain,boolean binary,TileMesh.Format format) {
-        var writer=format.writer(tile.key());
+        return buildStepped(tile,cancelled,includeTerrain,binary,format,null);
+    }
+    public TileMesh buildStepped(Columns tile,BooleanSupplier cancelled,boolean binary,TileMesh.Format format,
+                                 DecorationMeshBuilder.BlockTint layerTint) {
+        return buildStepped(tile,cancelled,true,binary,format,layerTint);
+    }
+    private TileMesh buildStepped(Columns tile,BooleanSupplier cancelled,boolean includeTerrain,boolean binary,
+                                  TileMesh.Format format,DecorationMeshBuilder.BlockTint layerTint) {
+        var writer=format.writer(tile.key(),layerTint);
         var water=new ByteArrayOutputStream();
         var vertex=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
         int spacing=tile.key().spacing(),cells=tile.cells();

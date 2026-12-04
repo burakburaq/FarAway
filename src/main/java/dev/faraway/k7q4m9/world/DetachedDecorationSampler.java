@@ -47,7 +47,20 @@ public final class DetachedDecorationSampler {
         void recordTreeTrunk(BlockPos pos,BlockState state);
     }
 
-    public record Result(Map<BlockPos,BlockState> blocks, int logBlocks, int structures) {}
+    public record Plant(BlockState state,int rank) {
+        public boolean visible(int density){return rank<density;}
+    }
+    public record Result(Map<BlockPos,BlockState> blocks,int logBlocks,int structures,Map<BlockPos,Plant> plants) {
+        public Result(Map<BlockPos,BlockState> blocks,int logBlocks,int structures){this(blocks,logBlocks,structures,Map.of());}
+    }
+    public record Vegetation(boolean trees,boolean registered,dev.faraway.k7q4m9.client.LodSettings.GroundPlants plants) {
+        boolean hasPlants(){return plants!=dev.faraway.k7q4m9.client.LodSettings.GroundPlants.OFF;}
+        private static final Vegetation DEFAULT=new Vegetation(true,false,dev.faraway.k7q4m9.client.LodSettings.GroundPlants.OFF);
+    }
+    public interface PlantPlacement {
+        boolean beginPlantPlacement(BlockPos origin);
+        void endPlantPlacement();
+    }
     private final WorldDefinition world;
     private final ChunkGenerator generator;
     private final RandomState random;
@@ -56,7 +69,12 @@ public final class DetachedDecorationSampler {
     private final StructureIndex index;
     private final DetachedTerrainCache terrainCache;
     private final WorldTerrainSampler surfaceTerrain;
-    private record TreePlacement(PlacedFeature feature,int step,int index) {}
+    private record TreePlacement(PlacedFeature feature,int step,int index,int clusterSalt,boolean ground) {}
+    @FunctionalInterface
+    private interface PlacementGroup {
+        void feature(TreePlacement placement);
+    }
+    private Vegetation plannedVegetation=Vegetation.DEFAULT;
     private final Map<Holder<Biome>,List<TreePlacement>> biomeTrees=new HashMap<>();
     private List<net.minecraft.world.level.biome.FeatureSorter.StepFeatureData> features;
     private StructureIndex.Snapshot snapshot;
@@ -72,21 +90,26 @@ public final class DetachedDecorationSampler {
         serialization=new StructurePieceSerializationContext(world.sourceLevel().getServer().getResourceManager(),world.registries(),world.templates());
     }
     public Result generateStructures(TileKey key,BooleanSupplier cancelled) {
-        return generate(key,true,false,cancelled);
+        return generate(key,true,false,Vegetation.DEFAULT,cancelled);
     }
 
     private boolean endTrees=true,endStructures=true;
     public Result generateEndRegion(TileKey key,boolean structures,boolean trees,BooleanSupplier cancelled) {
         if(world.terrainShape()!=WorldDefinition.TerrainShape.END)throw new IllegalStateException("End feature options on a different dimension");
         if(endTrees!=trees || endStructures!=structures){endTrees=trees;endStructures=structures;biomeTrees.clear();}
-        return generate(key,structures,true,cancelled);
+        return generate(key,structures,true,Vegetation.DEFAULT,cancelled);
     }
 
     public Result generateTreeRegion(TileKey key,boolean includeStructures,BooleanSupplier cancelled) {
-        return generate(key,includeStructures,true,cancelled);
+        return generateTreeRegion(key,includeStructures,Vegetation.DEFAULT,cancelled);
     }
 
-    private Result generate(TileKey key,boolean includeStructures,boolean includeTrees,BooleanSupplier cancelled) {
+    public Result generateTreeRegion(TileKey key,boolean includeStructures,Vegetation vegetation,BooleanSupplier cancelled) {
+        return generate(key,includeStructures,true,vegetation,cancelled);
+    }
+
+    private Result generate(TileKey key,boolean includeStructures,boolean includeTrees,Vegetation vegetation,BooleanSupplier cancelled) {
+        if(!vegetation.equals(plannedVegetation)){plannedVegetation=vegetation;biomeTrees.clear();}
         if(key.spacing()!=1 || key.blocks()!=(includeTrees?TREE_REGION_BLOCKS:32))
             throw new IllegalArgumentException("Invalid decoration region size");
         long patchStart=System.nanoTime();
@@ -125,6 +148,7 @@ public final class DetachedDecorationSampler {
         long timingStart=System.nanoTime();
         var changes=new HashMap<BlockPos,BlockState>();
         var trees=new HashMap<BlockPos,BlockState>();
+        Map<BlockPos,Plant> plants=vegetation.hasPlants()?new HashMap<>():null;
         boolean[][] active=new boolean[side+2*decorationHalo][side+2*decorationHalo];
         var treePlans=new HashMap<Long,List<TreePlacement>>();
         boolean portals=starts.stream().flatMap(start -> start.getPieces().stream())
@@ -182,7 +206,7 @@ public final class DetachedDecorationSampler {
             if(plan!=null) {
                 boolean core=x>=cx && x<cx+side && z>=cz && z<cz+side;
                 try(var profile=WorldgenProfiler.scope(Phase.TREES)) {
-                    placeTrees(region(x,z,terrainChunk,core?trees:null,true,surfaceTerrain.scratchTerrainMode().trees()),pos,plan,cancelled);
+                    placeTrees(region(x,z,terrainChunk,core?trees:null,true,surfaceTerrain.scratchTerrainMode().trees(),core?plants:null),pos,plan,cancelled);
                 }
             }
             treeNs+=System.nanoTime()-phase;
@@ -191,7 +215,7 @@ public final class DetachedDecorationSampler {
         if(includeTrees) {
             dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway tree region key={} planningMs={} placementAndTerrainMs={} sourceChunks={} scratchChunks={} blocks={} onDemand={}",
                 key,(biomesDone-timingStart)/1_000_000,(System.nanoTime()-terrainDone)/1_000_000,treePlans.size(),chunks.size(),trees.size(),surfaceTerrain.scratchTerrainMode().trees());
-            return new Result(Map.copyOf(trees),0,0);
+            return new Result(Map.copyOf(trees),0,0,plants==null?Map.of():Map.copyOf(plants));
         }
         var result=new HashMap<BlockPos,BlockState>();
         int logs=0;
@@ -263,9 +287,16 @@ public final class DetachedDecorationSampler {
             var data=features.get(step);
             for(var holder:steps.get(step)) {
                 var feature=holder.value();
-                if(world.volumeTerrain()?dimensionFeature(holder.unwrapKey().map(key -> key.identifier().toString()).orElse(""))
-                    :feature.getFeatures().anyMatch(f -> f.value() instanceof TreeFeature))
-                    result.add(new TreePlacement(feature,step,data.indexMapping().applyAsInt(feature)));
+                boolean tree=world.volumeTerrain()?dimensionFeature(holder.unwrapKey().map(key -> key.identifier().toString()).orElse(""))
+                    :VegetationField.isTree(feature,plannedVegetation.registered());
+                boolean ground=!world.volumeTerrain() && step==GenerationStep.Decoration.VEGETAL_DECORATION.ordinal()
+                    && !tree && (plannedVegetation.plants()==dev.faraway.k7q4m9.client.LodSettings.GroundPlants.ALL_BIOMES
+                    || plannedVegetation.plants()==dev.faraway.k7q4m9.client.LodSettings.GroundPlants.MODDED_BIOMES && VegetationField.moddedBiome(biome));
+                if(tree && plannedVegetation.trees() || ground) {
+                    int index=data.indexMapping().applyAsInt(feature);
+                    int salt=holder.unwrapKey().map(key->key.identifier().hashCode()).orElse(index);
+                    result.add(new TreePlacement(feature,step,index,salt,ground));
+                }
             }
         }
         return result;
@@ -296,6 +327,7 @@ public final class DetachedDecorationSampler {
         for(var candidate:plan) {
             check(cancelled);
             rng.setFeatureSeed(seed,candidate.index(),candidate.step());
+            if(region instanceof PlacementGroup group)group.feature(candidate);
             placer.placeWithBiomeCheck(candidate.feature(),rng,origin);
         }
     }
@@ -337,7 +369,20 @@ public final class DetachedDecorationSampler {
     }
     private WorldGenRegion region(int x,int z,java.util.function.BiFunction<Integer,Integer,ProtoChunk> chunk,
                                   Map<BlockPos,BlockState> changes,boolean treeOutput,boolean onDemand) {
-        class ScratchRegion extends ScratchWorldGenRegion implements TreeTrunkSink {
+        return region(x,z,chunk,changes,treeOutput,onDemand,null);
+    }
+    private WorldGenRegion region(int x,int z,BiFunction<Integer,Integer,ProtoChunk> chunk,Map<BlockPos,BlockState> changes,
+                                 boolean treeOutput,boolean onDemand,Map<BlockPos,Plant> plants) {
+        class ScratchRegion extends ScratchWorldGenRegion implements TreeTrunkSink,PlantPlacement,PlacementGroup {
+            private TreePlacement feature;
+            private int rank=-1;
+            @Override public void feature(TreePlacement placement){feature=placement;}
+            @Override public boolean beginPlantPlacement(BlockPos origin) {
+                if(plants==null || feature==null || !feature.ground() || rank>=0)return false;
+                rank=VegetationField.plantRank(world.seed(),feature.step(),feature.clusterSalt(),origin.getX(),origin.getY(),origin.getZ());
+                return true;
+            }
+            @Override public void endPlantPlacement(){rank=-1;}
             ScratchRegion() {
                 super(world,new ChunkPos(x,z),chunk,onDemand);
             }
@@ -361,6 +406,18 @@ public final class DetachedDecorationSampler {
                 if(state.hasBlockEntity() && state.getBlock() instanceof EntityBlock block) {
                     var entity=block.newBlockEntity(pos,state); if(entity!=null) target.setBlockEntity(entity);
                 } else if(old!=null && old.hasBlockEntity()) target.removeBlockEntity(pos);
+                if(plants!=null) {
+                    if(rank>=0 && isGroundPlant(state)) {
+                        int keepRank=rank;
+                        if(state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                            && state.getValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                                ==net.minecraft.world.level.block.state.properties.DoubleBlockHalf.UPPER) {
+                            Plant lower=plants.get(pos.below());
+                            if(lower!=null && lower.state().is(state.getBlock()))keepRank=lower.rank();
+                        }
+                        plants.put(pos.immutable(),new Plant(state,keepRank));
+                    } else if(plants.containsKey(pos) && (old==null || old!=state)) plants.remove(pos);
+                }
                 if(changes!=null) {
                     if(!treeOutput || world.volumeTerrain() && !state.isAir() || state.is(net.minecraft.tags.BlockTags.LOGS) || state.is(net.minecraft.tags.BlockTags.LEAVES)) {
                         changes.put(pos.immutable(),state);
@@ -375,6 +432,17 @@ public final class DetachedDecorationSampler {
         }
         return new ScratchRegion();
     }
+    public static boolean isGroundPlant(BlockState state) {
+        if(!state.getFluidState().isEmpty())return false;
+        var block=state.getBlock();
+        return block instanceof net.minecraft.world.level.block.BushBlock
+            || block instanceof net.minecraft.world.level.block.DoublePlantBlock
+            || block instanceof net.minecraft.world.level.block.TallGrassBlock
+            || block instanceof net.minecraft.world.level.block.GrowingPlantBlock
+            || block instanceof net.minecraft.world.level.block.DryVegetationBlock
+            || block instanceof net.minecraft.world.level.block.FlowerBedBlock;
+    }
+
     private static void check(BooleanSupplier cancelled) { if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException(); }
 
     /** Session-local single-flight cache of immutable placed blocks. */

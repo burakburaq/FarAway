@@ -240,6 +240,7 @@ public final class TileScheduler implements AutoCloseable {
     private TileMesh.Format meshFormat=settings().meshFormat();
     private boolean binaryGreedy=settings().generation().binaryGreedyMeshing();
     private boolean transparentWater=settings().transparentLodWater();
+    private LodSettings.VegetationOptions vegetation=settings().generation().vegetation();
     private volatile int planeThreshold=settings().planeThreshold();
     private static final long RESULT_RESERVATION_BYTES=8L*1024*1024;
     private final WorldDefinition world;
@@ -430,10 +431,13 @@ public final class TileScheduler implements AutoCloseable {
         boolean nextBinary=settings().generation().binaryGreedyMeshing();
         boolean binaryChanged=nextBinary!=binaryGreedy;
         boolean waterChanged=settings().transparentLodWater()!=transparentWater;
-        if(nextFormat==meshFormat && !binaryChanged && !waterChanged)return;
+        var nextVegetation=settings().generation().vegetation();
+        boolean vegetationChanged=!nextVegetation.equals(vegetation);
+        if(nextFormat==meshFormat && !binaryChanged && !waterChanged && !vegetationChanged)return;
         synchronized(publicationLock) {
             boolean solidMeshChanged=nextFormat!=meshFormat || binaryChanged;
-            meshFormat=nextFormat;binaryGreedy=nextBinary;transparentWater=settings().transparentLodWater();
+            var previousVegetation=vegetation;
+            meshFormat=nextFormat;binaryGreedy=nextBinary;transparentWater=settings().transparentLodWater();vegetation=nextVegetation;
             for(var old:entries.values()) {
                 boolean needsWaterMesh=waterChanged && !world.volumeTerrain()
                     && (old.state!=State.RESIDENT || old.resident==null || old.resident.hasWater
@@ -442,7 +446,12 @@ public final class TileScheduler implements AutoCloseable {
                                 generateHeightmaps,generateVoxels,transparentWater)!=old.resident.representation);
                 boolean needsSolidMesh=solidMeshChanged && (old.state!=State.RESIDENT || old.resident==null
                     || old.resident.representation!=TileRepresentationSelector.Type.PLANE);
-                if(!needsWaterMesh && !needsSolidMesh)continue;
+                boolean treeChange=old.generateTrees && (previousVegetation.trees()!=nextVegetation.trees()
+                    || (old.key.spacing()<=(1<<previousVegetation.treeMaxLod()))!=(old.key.spacing()<=(1<<nextVegetation.treeMaxLod())));
+                boolean plantChange=generator.groundPlantsEnabled(old.key,previousVegetation)
+                    || generator.groundPlantsEnabled(old.key,nextVegetation);
+                boolean needsVegetationMesh=vegetationChanged && !world.volumeTerrain() && (treeChange || plantChange);
+                if(!needsWaterMesh && !needsSolidMesh && !needsVegetationMesh)continue;
                 var next=new Entry(old.key,++nextRevision,planeThreshold);
                 next.resident=old.resident;next.lastUsedNanos=old.lastUsedNanos;
                 if(replaceEntry(old,next)) discardCacheRead(old);
@@ -468,7 +477,7 @@ public final class TileScheduler implements AutoCloseable {
             var request=new TileGenerator.Request(key,settings.generateStructures(),settings.generateTrees(),
                 settings.opaqueLeaves(),settings.steppedHeightmap(),settings.generatePlaneTiles(),settings.generateHeightmapTiles(),
                 settings.generateVoxelTiles(),settings.planeThreshold(),x,z,radius,new long[8],cancelled,cancelled,
-                settings.generation().binaryGreedyMeshing(),settings.meshFormat(),new TileGenerator.TreeProgress(),settings.transparentLodWater());
+                settings.generation().binaryGreedyMeshing(),settings.meshFormat(),new TileGenerator.TreeProgress(),settings.transparentLodWater(),settings.generation().vegetation());
             boolean supported=settings.generateStructures() && supportsStructures(key);
             boolean adapted=supported && (world.volumeTerrain() || settings.generateHeightmapTiles() || settings.generateVoxelTiles())
                 && DirectLodPlanner.intersects(key,x,z,radius);
@@ -708,9 +717,10 @@ public final class TileScheduler implements AutoCloseable {
         return cacheKey(entry.key,SampleContext.of(options,adapted,entry.generateTrees,generator.sourceRevision()));
     }
 
-    private record SampleContext(LodSettings.ScratchTerrain scratchTerrain,boolean selectedSurface,boolean adapted,boolean trees,long sourceRevision) {
+    private record SampleContext(LodSettings.ScratchTerrain scratchTerrain,boolean selectedSurface,boolean adapted,boolean trees,long sourceRevision,LodSettings.TreeGeneration treeGeneration,int treeMaxLod) {
         static SampleContext of(LodSettings.GenerationOptions options,boolean adapted,boolean trees,long sourceRevision) {
-            return new SampleContext(options.scratchTerrain(),options.selectedSurface(),adapted,trees,sourceRevision);
+            return new SampleContext(options.scratchTerrain(),options.selectedSurface(),adapted,trees,sourceRevision,
+                options.vegetation().trees(),options.vegetation().treeMaxLod());
         }
     }
 
@@ -724,6 +734,8 @@ public final class TileScheduler implements AutoCloseable {
         if(identity==null)return null;
         var scope=world.volumeTerrain()?identity+(world.terrainShape()==WorldDefinition.TerrainShape.NETHER?"/nether-volume-2/":"/end-cells-2/")+context.adapted+"/"+context.trees:identity+"/"+cacheBlendMaxLod+"/"+context.scratchTerrain
             +"/"+context.selectedSurface+"/"+context.adapted+"/"+context.trees;
+        if(!world.volumeTerrain() && context.trees && generator.registeredTrees(context.treeGeneration))
+            scope+="/registered-trees-v1/"+context.treeMaxLod;
         return new LodDiskCache.Key(world.sourceLevel().dimension().identifier().toString(),scope,key);
     }
 
@@ -752,7 +764,8 @@ public final class TileScheduler implements AutoCloseable {
     private boolean usePool(Entry entry) {
         return (entry.resident==null || entry.resident.representation!=TileRepresentationSelector.Type.PLANE
             || entry.resident.samples==null || entry.generateStructures!=entry.resident.structures)
-            && (WorldTerrainSampler.resumableSurface(world,entry.key.spacing()) || entry.generateTrees&&entry.key.spacing()<=8&&world.detachedDecorations());
+            && (WorldTerrainSampler.resumableSurface(world,entry.key.spacing()) || (entry.generateTrees&&entry.key.spacing()<=(1<<entry.vegetation.treeMaxLod())&&world.detachedDecorations()
+                || generator.groundPlantsEnabled(entry.key,entry.vegetation)));
     }
 
     private static long partialBytes(TileKey key) {
@@ -1215,13 +1228,14 @@ public final class TileScheduler implements AutoCloseable {
             }
             boolean generatedPlane=TileRepresentationSelector.select(entry.key,heights.deviation(entry.transparentWater),
                 entry.threshold,entry.generatePlanes,entry.generateHeightmaps,entry.generateVoxels,false,false)==TileRepresentationSelector.Type.PLANE;
-            if(partial!=null) {
+            boolean placeDecorations=decorationsNeeded(entry)
+                && (!generatedPlane || generator.planeDecorationsNeeded(request));
+            if(partial!=null && placeDecorations) {
                 // Resolve reusable decoration results before creating a mesh that would have to be parked.
-                if(!generatedPlane && decorationsNeeded(entry)) {
-                    stage(entry,State.STRUCTURES);
-                    preparedDecorations=structures(entry,request,sampler,true,fullCoverage?cachedStructures:null,capture);
-                    meshStarted=System.nanoTime();
-                }
+                stage(entry,State.STRUCTURES);
+                preparedDecorations=generatedPlane?planeDecorations(entry,request,sampler,true):
+                    structures(entry,request,sampler,true,fullCoverage?cachedStructures:null,capture);
+                meshStarted=System.nanoTime();
             }
             stage(entry,State.MESHING);
             if(generatedPlane) {
@@ -1241,9 +1255,11 @@ public final class TileScheduler implements AutoCloseable {
             // A tile is not publishable until every supported structure patch is placed
             // and included in the same mesh. No independent, delayed structure stream.
             long terrainMeshDone=System.nanoTime();
-            if(preparedDecorations!=null || partial==null && mesh.plane()==null && decorationsNeeded(entry)) {
+            if(preparedDecorations!=null || partial==null && placeDecorations) {
                 stage(entry,State.STRUCTURES);
-                var decorations=preparedDecorations!=null?preparedDecorations:structures(entry,request,sampler,false,fullCoverage?cachedStructures:null,capture);
+                var decorations=preparedDecorations;
+                if(decorations==null) decorations=generatedPlane?planeDecorations(entry,request,sampler,false):
+                    structures(entry,request,sampler,false,fullCoverage?cachedStructures:null,capture);
                 long appendStart=System.nanoTime();
                 try(var phase=WorldgenProfiler.scope(Phase.DECORATION_MESH)) { mesh=mesh.append(decorations); }
                 entry.decorationPhases[7]=System.nanoTime()-appendStart;
@@ -1399,7 +1415,8 @@ public final class TileScheduler implements AutoCloseable {
     }
 
     private boolean decorationsNeeded(Entry entry) {
-        return world.detachedDecorations() && (entry.generateTrees || entry.generateStructures && supportsStructures(entry.key))
+        return world.detachedDecorations() && (entry.generateTrees || entry.generateStructures && supportsStructures(entry.key)
+            || generator.groundPlantsEnabled(entry.key,entry.vegetation))
             && DirectLodPlanner.intersects(entry.key,cameraX,cameraZ,structureRadius);
     }
 
@@ -1407,7 +1424,13 @@ public final class TileScheduler implements AutoCloseable {
         if(entry.activeRequest!=null)return entry.activeRequest;
         return entry.activeRequest=new TileGenerator.Request(entry.key,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,
             entry.stepped,entry.generatePlanes,entry.generateHeightmaps,entry.generateVoxels,entry.threshold,(int)cameraX,(int)cameraZ,structureRadius,entry.decorationPhases,
-            () -> !workAllowed(entry),() -> closed || !settings().generationEnabled(),entry.binaryGreedy,entry.meshFormat,entry.trees,entry.transparentWater);
+            () -> !workAllowed(entry),() -> closed || !settings().generationEnabled(),entry.binaryGreedy,entry.meshFormat,entry.trees,entry.transparentWater,entry.vegetation);
+    }
+
+    private TileMesh planeDecorations(Entry entry,TileGenerator.Request request,WorldTerrainSampler terrain,boolean resumable) {
+        try(var yielding=CachePause.allow(resumable);var priority=CachePause.priority(entry.dispatchPriority)){
+            return generator.planeDecorations(request,terrain,resumable);
+        }
     }
 
     private TileMesh structures(Entry entry,TileGenerator.Request request,WorldTerrainSampler terrain,boolean resumable,
@@ -1627,6 +1650,7 @@ public final class TileScheduler implements AutoCloseable {
         final TileMesh.Format meshFormat=settings().meshFormat();
         final boolean binaryGreedy=settings().generation().binaryGreedyMeshing();
         final boolean transparentWater=settings().transparentLodWater();
+        final LodSettings.VegetationOptions vegetation=settings().generation().vegetation();
         final boolean opaqueLeaves=settings().opaqueLeaves();
         final int threshold;
         volatile Resident resident;

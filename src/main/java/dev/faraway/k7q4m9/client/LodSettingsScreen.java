@@ -73,6 +73,10 @@ public final class LodSettingsScreen extends Screen {
     private LodSettings.VertexFetch vertexFetch;
     private boolean binaryGreedy;
     private Button generatePlanesButton,generateVoxelsButton,structuresButton,treesButton;
+    private LodSettings.TreeGeneration treeGeneration;
+    private LodSettings.GroundPlants groundPlants;
+    private Button treeGenerationButton,groundPlantsButton;
+    private SettingSlider treeMaxLod,plantMaxLod,plantDensity;
     private Button screenSpaceButton;
     private Button gpuSurfaceButton;
     private LodSettings.GenerationBackend generationBackend;
@@ -315,6 +319,21 @@ public final class LodSettingsScreen extends Screen {
         debugcamButton=addRenderableWidget(new FlatButton(left,top+140,150,debugcamLabel(),b -> { Freecam.toggle(); updateCameraLabels(); }));
 
 
+        var vegetation=values.generation().vegetation();
+        treeGeneration=vegetation.trees();groundPlants=vegetation.plants();
+        treeGenerationButton=addRenderableWidget(new FlatButton(left,top,CONTROLS_WIDTH,treeGenerationLabel(),b -> {
+            var modes=LodSettings.TreeGeneration.values();
+            treeGeneration=modes[(treeGeneration.ordinal()+1)%modes.length];
+            b.setMessage(treeGenerationLabel());
+        }));
+        groundPlantsButton=addRenderableWidget(new FlatButton(left,top,CONTROLS_WIDTH,groundPlantsLabel(),b -> {
+            var modes=LodSettings.GroundPlants.values();
+            groundPlants=modes[(groundPlants.ordinal()+1)%modes.length];
+            b.setMessage(groundPlantsLabel());updateWidgetStates();
+        }));
+        treeMaxLod=addRenderableWidget(new SettingSlider(left,top,CONTROLS_WIDTH,"Tree Geometry Max LOD",0,3,vegetation.treeMaxLod(),27));
+        plantMaxLod=addRenderableWidget(new SettingSlider(left,top,150,"Ground Plant Max LOD",0,3,vegetation.plantMaxLod(),27));
+        plantDensity=addRenderableWidget(new SettingSlider(left,top,150,"Ground Plant Density",1,4,vegetation.plantDensity()/25,28));
         opaqueLeaves=values.opaqueLeaves();
         transparentLodWater=values.transparentLodWater();
         lodWaterButton=addRenderableWidget(new FlatButton(left+160,top,150,lodWaterLabel(),b -> {
@@ -486,6 +505,11 @@ public final class LodSettingsScreen extends Screen {
         pageControl(advancedRows,cacheCodecButton,left,20,150,"cache_compression");
         pageControl(advancedRows,cacheLevel,left+160,20,150,"compression_level");
         pageControl(advancedRows,customDiskCapacity,left+160,21,150);
+        pageControl(advancedRows,treeGenerationButton,left,24,CONTROLS_WIDTH,"tree_generation");
+        pageControl(advancedRows,treeMaxLod,left,25,CONTROLS_WIDTH,"tree_geometry_max_lod");
+        pageControl(advancedRows,groundPlantsButton,left,26,CONTROLS_WIDTH,"ground_plants");
+        pageControl(advancedRows,plantMaxLod,left,27,150,"ground_plant_max_lod");
+        pageControl(advancedRows,plantDensity,left+160,27,150,"ground_plant_density");
     }
 
     private void initializeDiskCacheControls(int left,int top) {
@@ -701,7 +725,7 @@ public final class LodSettingsScreen extends Screen {
     private java.util.Map<AbstractWidget,Integer> pageRows(Tab tab) {
         return switch(tab){case BASIC -> basicRows;case ADVANCED -> advancedRows;case DEVTOOLS -> debugRows;};
     }
-    private int logicalPageRows(Tab tab) {return switch(tab){case BASIC -> 4;case ADVANCED -> 23;case DEVTOOLS -> DEBUG_ROW_COUNT;};}
+    private int logicalPageRows(Tab tab) {return switch(tab){case BASIC -> 4;case ADVANCED -> 29;case DEVTOOLS -> DEBUG_ROW_COUNT;};}
     private int pageRowCount(Tab tab) {return pageRowsByPosition.get(tab).length;}
     private int panelLeft() { return (width-PANEL_WIDTH)/2; }
     private int controlsLeft() { return panelLeft()+(PANEL_WIDTH-CONTROLS_WIDTH)/2; }
@@ -714,6 +738,7 @@ public final class LodSettingsScreen extends Screen {
         addSection(Tab.ADVANCED,left,4,"LOD","section.lod");
         addSection(Tab.ADVANCED,left,11,"Rendering","section.rendering");
         addSection(Tab.ADVANCED,left,18,"Disk Cache","section.disk_cache");
+        addSection(Tab.ADVANCED,left,23,"Vegetation","section.vegetation");
         if(!LodSettings.devToolsAvailable())return;
         addSection(Tab.DEVTOOLS,left,0,"Tile Rendering","section.tile_rendering");
         addSection(Tab.DEVTOOLS,left,8,"Utility","section.utility");
@@ -884,6 +909,12 @@ public final class LodSettingsScreen extends Screen {
         bindDefault(generateHeightmapsButton,this::generateHeightmapsLabel,() -> generateHeightmaps=d.generateHeightmapTiles());
         bindDefault(structuresButton,this::structuresLabel,() -> generateStructures=d.generateStructures());
         bindDefault(treesButton,this::treesLabel,() -> generateTrees=d.generateTrees());
+        var vegetation=d.generation().vegetation();
+        bindDefault(treeGenerationButton,this::treeGenerationLabel,() -> treeGeneration=vegetation.trees());
+        bindDefault(groundPlantsButton,this::groundPlantsLabel,() -> {groundPlants=vegetation.plants();updateWidgetStates();});
+        bindDefault(() -> treeMaxLod.setNumber(vegetation.treeMaxLod()),treeMaxLod);
+        bindDefault(() -> plantMaxLod.setNumber(vegetation.plantMaxLod()),plantMaxLod);
+        bindDefault(() -> plantDensity.setNumber(vegetation.plantDensity()/25),plantDensity);
         bindDefault(vertexFetchButton,this::vertexFetchLabel,() -> vertexFetch=d.generation().vertexFetch());
         bindDefault(meshingAlgorithmButton,this::meshingAlgorithmLabel,() -> binaryGreedy=d.generation().binaryGreedyMeshing());
         bindDefault(screenSpaceButton,this::screenSpaceLabel,() -> screenSpaceLod=d.screenSpaceLod());
@@ -998,6 +1029,8 @@ public final class LodSettingsScreen extends Screen {
     private Component generatePlanesLabel() {return coloredToggleLabel("Generate Plane Tiles",generatePlanes);}
     private Component generateVoxelsLabel() {return coloredToggleLabel("Generate Voxel Tiles",generateVoxels);}
     private Component structuresLabel() {return coloredToggleLabel("Generate Structures",generateStructures);}
+    private Component treeGenerationLabel(){return Component.literal("Tree Generation: "+treeGeneration.label());}
+    private Component groundPlantsLabel(){return Component.literal("Generate Ground Plants: "+groundPlants.label());}
     private Component treesLabel() {return coloredToggleLabel("Generate Trees",generateTrees);}
     private static String sampleSpacingText(double pixels) {
         return pixels==(int)pixels?Integer.toString((int)pixels):Double.toString(pixels);
@@ -1029,6 +1062,7 @@ public final class LodSettingsScreen extends Screen {
     }
 
     private void updateWidgetStates() {
+        plantMaxLod.active=plantDensity.active=groundPlants!=LodSettings.GroundPlants.OFF;
         for(var tab:Tab.values())for(var widget:pageRows(tab).keySet())widget.active=true;
         for(var widget:sectionButtons.values())widget.active=masterEnabled;
         commandCompactionButton.active=dev.faraway.k7q4m9.render.CommandCompactor.supported();
@@ -1146,7 +1180,9 @@ public final class LodSettingsScreen extends Screen {
         int planeThreshold=Integer.parseInt(planeThresholdField.getValue());
         double pollRate=Double.parseDouble(diagnosticsRateField.getValue());
         int strength=(int)sliders[10].number(),scale=(int)sliders[11].number(),offset=(int)sliders[12].number();
-        return new LodSettings.Values(pixels,(int)sliders[1].number(),renderDistanceFog,clipDistance,distance,sliders[3].number(),sliders[4].number(),enabled,true,wireframe,(int)sliders[5].number(),atmosphericFog,previewMode,colorByLod,(int)sliders[6].number(),(int)sliders[7].number(),performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,strength,scale,offset,(int)sliders[13].number(),(int)sliders[14].number(),scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,pollRate,frustumCullingEdges,screenSpaceLod,toleranceValue(1),toleranceValue(0),asyncPlanning,Double.parseDouble(planRateField.getValue()),(int)sliders[17].number(),advancedHud,renderTiles,drawCalls,true,adaptiveLods,showPlannedLods,generatePlanes,generateVoxels,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,new LodSettings.GenerationOptions(scratchTerrain,tileGenPool,(int)genPoolLimit.number(),(int)genPoolMemory.number(),selectedSurface,generationPriority,Integer.parseInt(netherRenderCapField.getValue()),(int)vanillaRenderDistance.number(),(int)vanillaSimulationDistance.number(),binaryGreedy,vertexFetch,new LodSettings.SchedulerOptions(Double.parseDouble(schedulerFields[0].getValue()),Double.parseDouble(schedulerFields[1].getValue()),Double.parseDouble(schedulerFields[2].getValue()),Double.parseDouble(schedulerFields[3].getValue()),Integer.parseInt(schedulerFields[4].getValue()),toleranceValue(2),toleranceValue(3)),new LodSettings.DiagnosticsOptions(diagnosticsEnabled,pollRate),progressiveTransitions,commandCompaction,generationBackend,prioritizeP0Coverage,(int)p0MinLodGap.number()),hiZDetailsHud,frustumCulling,generateHeightmaps,masterEnabled,planTiles,disableCloud,overrideDistance,limitRam,limitVram,(int)atmosphericFogLimit.number(),(int)distanceFogStart.number(),fogDistance,transparentLodWater);
+        return new LodSettings.Values(pixels,(int)sliders[1].number(),renderDistanceFog,clipDistance,distance,sliders[3].number(),sliders[4].number(),enabled,true,wireframe,(int)sliders[5].number(),atmosphericFog,previewMode,colorByLod,(int)sliders[6].number(),(int)sliders[7].number(),performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,strength,scale,offset,(int)sliders[13].number(),(int)sliders[14].number(),scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,pollRate,frustumCullingEdges,screenSpaceLod,toleranceValue(1),toleranceValue(0),asyncPlanning,Double.parseDouble(planRateField.getValue()),(int)sliders[17].number(),advancedHud,renderTiles,drawCalls,true,adaptiveLods,showPlannedLods,generatePlanes,generateVoxels,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,new LodSettings.GenerationOptions(scratchTerrain,tileGenPool,(int)genPoolLimit.number(),(int)genPoolMemory.number(),selectedSurface,generationPriority,Integer.parseInt(netherRenderCapField.getValue()),(int)vanillaRenderDistance.number(),(int)vanillaSimulationDistance.number(),binaryGreedy,vertexFetch,new LodSettings.SchedulerOptions(Double.parseDouble(schedulerFields[0].getValue()),Double.parseDouble(schedulerFields[1].getValue()),Double.parseDouble(schedulerFields[2].getValue()),Double.parseDouble(schedulerFields[3].getValue()),Integer.parseInt(schedulerFields[4].getValue()),toleranceValue(2),toleranceValue(3)),new LodSettings.DiagnosticsOptions(diagnosticsEnabled,pollRate),progressiveTransitions,commandCompaction,generationBackend,prioritizeP0Coverage,(int)p0MinLodGap.number(),
+            new LodSettings.VegetationOptions(treeGeneration,groundPlants,(int)treeMaxLod.number(),
+                (int)plantMaxLod.number(),(int)plantDensity.number()*25)),hiZDetailsHud,frustumCulling,generateHeightmaps,masterEnabled,planTiles,disableCloud,overrideDistance,limitRam,limitVram,(int)atmosphericFogLimit.number(),(int)distanceFogStart.number(),fogDistance,transparentLodWater);
     }
     private void save() {
         try {
@@ -1295,6 +1331,7 @@ public final class LodSettingsScreen extends Screen {
             if(index==22) display=(int)n+"×";
             if(index==23) display=n==0?"Auto":(int)n+" MiB";
             if(index==24 || index==25) display=(int)n+"%";
+            if(index==28) display=(int)n*25+"%";
             setMessage(index==5 && n<0?coloredValueLabel(name,display,ChatFormatting.RED):Component.literal(name+": "+display));
         }
         @Override protected void applyValue() {}

@@ -52,14 +52,42 @@ public final class DecorationMeshBuilder {
     }
     public TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled,boolean binary) {return buildDetailed(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,TileMesh.Format.INDEXED);}
     public TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled,boolean binary,TileMesh.Format format) {
-        return buildDetailed(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,format,key.spacing(),false);
+        return buildDetailed(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,format,null);
+    }
+    public TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,
+                                  BooleanSupplier cancelled,boolean binary,TileMesh.Format format,BlockTint layerTint) {
+        return buildDetailed(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,format,key.spacing(),false,null,layerTint);
     }
     /** Tree geometry keeps block resolution independently of the terrain's LOD grid. */
-    public TileMesh buildTrees(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled,boolean binary,TileMesh.Format format) {
-        return buildDetailed(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,format,1,true);
+    @FunctionalInterface
+    public interface BlockTint {int color(BlockState state,BlockPos pos,int tintIndex);}
+
+    public TileMesh buildGroundPlants(TileKey key,Map<BlockPos,BlockState> plants,BlockTint tint,BooleanSupplier cancelled) {
+        var writer=new QuadEncoder(key);
+        int low=Integer.MAX_VALUE,high=Integer.MIN_VALUE;
+        for(var entry:plants.entrySet()){
+            if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+            var pos=entry.getKey();var state=entry.getValue();
+            if(!owns(key,pos))continue;
+            var appearance=TextureMaterial.plantAppearance(state);
+            if(appearance.material()==TextureMaterial.UNKNOWN)continue;
+            writer.groundPlant(pos.getX()-key.originX(),pos.getY(),pos.getZ()-key.originZ(),
+                appearance.material(),tint.color(state,pos,appearance.tintIndex()));
+            low=Math.min(low,pos.getY());high=Math.max(high,pos.getY()+1);
+        }
+        return writer.finish(key,new byte[0],new byte[0],low<=high?low:0,low<=high?high:0);
     }
-    private TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled,boolean binary,TileMesh.Format format,int detailSpacing,boolean ownedBounds) {
-        var writer=format.writer(key);
+
+    public TileMesh buildTrees(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled,boolean binary,TileMesh.Format format) {
+        return buildTrees(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,format,null);
+    }
+
+    public TileMesh buildTrees(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,
+                               BooleanSupplier cancelled,boolean binary,TileMesh.Format format,BlockTint tint) {
+        return buildDetailed(key,blocks,foliageColor,opaqueLeaves,cancelled,binary,format,1,true,tint,tint);
+    }
+    private TileMesh buildDetailed(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliageColor,boolean opaqueLeaves,BooleanSupplier cancelled,boolean binary,TileMesh.Format format,int detailSpacing,boolean ownedBounds,BlockTint tint,BlockTint layerTint) {
+        var writer=format.writer(key,layerTint);
         var out=new ByteArrayOutputStream(); var v=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
         var fullFaces=new FaceMesher(binary); var leafFaces=new FaceMesher(binary && opaqueLeaves);
         int leafStep=Math.min(detailSpacing,4);
@@ -90,7 +118,10 @@ public final class DecorationMeshBuilder {
                     if(occludes) continue;
                 }
                 if(box.minX==0 && box.minY==0 && box.minZ==0 && box.maxX==1 && box.maxY==1 && box.maxZ==1) {
-                    fullFaces.add(p.getX(),p.getY(),p.getZ(),f,TextureMaterial.block(state,f)+1,color);
+                    int material=TextureMaterial.block(state,f);
+                    int faceColor=tint==null || material==TextureMaterial.UNKNOWN?color:tint.color(state,p,TextureMaterial.tintIndex(state,f));
+                    var layers=TextureMaterial.layerColors(material,color,layerTint,p);
+                    fullFaces.add(p.getX(),p.getY(),p.getZ(),f,material+1,faceColor,layers);
                     continue;
                 }
                 // Some vanilla shapes contain decimal endpoints that cannot fit the packed dyadic grid.
@@ -104,7 +135,7 @@ public final class DecorationMeshBuilder {
         }
         for(var e:leaves.entrySet()) {
             if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
-            var p=e.getKey(); int material=TextureMaterial.block(e.getValue());
+            var p=e.getKey();var state=e.getValue();int material=TextureMaterial.block(state);
             if(ownedBounds&&!owns(key,p))continue;
             int color=material==20?0x619961:material==21?0x80a755:material==26 || material==27?0xffffff:foliageColor.applyAsInt(p.getX(),p.getZ());
             low=Math.min(low,p.getY()); high=Math.max(high,p.getY()+leafStep);
@@ -113,7 +144,10 @@ public final class DecorationMeshBuilder {
                 if(leaves.containsKey(adjacent)) continue;
                 var solid=leafStep==1?blocks.get(adjacent):null;
                 if(solid!=null && solid.isSolidRender()) continue;
-                leafFaces.add(Math.floorDiv(p.getX(),leafStep),Math.floorDiv(p.getY(),leafStep),Math.floorDiv(p.getZ(),leafStep),f,material+1,color);
+                int faceMaterial=tint==null?material:TextureMaterial.block(state,f);
+                int faceColor=tint==null || faceMaterial<=TextureMaterial.UNKNOWN?color:tint.color(state,p,TextureMaterial.tintIndex(state,f));
+                var layers=TextureMaterial.layerColors(faceMaterial,color,layerTint,p);
+                leafFaces.add(Math.floorDiv(p.getX(),leafStep),Math.floorDiv(p.getY(),leafStep),Math.floorDiv(p.getZ(),leafStep),f,faceMaterial+1,faceColor,layers);
             }
         }
         fullFaces.emit(writer,1,1,key.originX(),key.originZ(),cancelled);
@@ -132,7 +166,11 @@ public final class DecorationMeshBuilder {
     }
     public TileMesh buildGrid(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliage,BooleanSupplier cancelled,boolean binary) {return buildGrid(key,blocks,foliage,cancelled,binary,TileMesh.Format.INDEXED);}
     public TileMesh buildGrid(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliage,BooleanSupplier cancelled,boolean binary,TileMesh.Format format) {
-        var writer=format.writer(key);
+        return buildGrid(key,blocks,foliage,cancelled,binary,format,null);
+    }
+    public TileMesh buildGrid(TileKey key,Map<BlockPos,BlockState> blocks,IntBinaryOperator foliage,BooleanSupplier cancelled,
+                              boolean binary,TileMesh.Format format,BlockTint layerTint) {
+        var writer=format.writer(key,layerTint);
         int step=key.spacing(),vertical=Math.min(step,4);
         var cells=new HashMap<BlockPos,Map<BlockState,Integer>>();
         for(var entry:blocks.entrySet()) {
@@ -176,22 +214,30 @@ public final class DecorationMeshBuilder {
         }
         public TileMesh build(TileKey key,WorldDefinition world,SurfaceGridSampler sampler,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled,boolean binary) {return build(key,world,sampler,cameraX,cameraZ,radius,cancelled,binary,TileMesh.Format.INDEXED);}
         public TileMesh build(TileKey key,WorldDefinition world,SurfaceGridSampler sampler,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled,boolean binary,TileMesh.Format format) {
+            return build(key,world,sampler,cameraX,cameraZ,radius,cancelled,binary,format,false);
+        }
+        public TileMesh build(TileKey key,WorldDefinition world,SurfaceGridSampler sampler,int cameraX,int cameraZ,int radius,
+                              BooleanSupplier cancelled,boolean binary,TileMesh.Format format,boolean canopyOnly) {
             return build(key,world.seed(),(x,z) -> {
                 var s=sampler.vegetationSurface(x,z,key.spacing());
                 var p=sampler.vegetationProfile(s.biomeId());
                 int foliage=VegetationField.foliageTint(p,s.foliageColor());
                 return new VegetationField.Surface(s.terrainTopY(),s.water() || !s.terrain(),p,foliage);
-            },cameraX,cameraZ,radius,cancelled,binary,format);
+            },cameraX,cameraZ,radius,cancelled,binary,format,canopyOnly);
         }
         public TileMesh build(TileKey key,long seed,VegetationField.Source source,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled) {
             return build(key,seed,source,cameraX,cameraZ,radius,cancelled,false);
         }
         public TileMesh build(TileKey key,long seed,VegetationField.Source source,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled,boolean binary) {return build(key,seed,source,cameraX,cameraZ,radius,cancelled,binary,TileMesh.Format.INDEXED);}
         public TileMesh build(TileKey key,long seed,VegetationField.Source source,int cameraX,int cameraZ,int radius,BooleanSupplier cancelled,boolean binary,TileMesh.Format format) {
+            return build(key,seed,source,cameraX,cameraZ,radius,cancelled,binary,format,false);
+        }
+        TileMesh build(TileKey key,long seed,VegetationField.Source source,int cameraX,int cameraZ,int radius,
+                       BooleanSupplier cancelled,boolean binary,TileMesh.Format format,boolean canopyOnly) {
             var writer=format.writer(key);
             long start=System.nanoTime(); int s=key.spacing(),sy=Math.min(s,4),samples=0,candidates=0,side=key.blocks()/key.spacing();
             var cells=new HashMap<Long,Integer>();
-            if(s<=8) {
+            if(s<=8 && !canopyOnly) {
                 // Fixed 8-block anchor grid for every near LOD, with a 24-block crown halo.
                 int minX=Math.floorDiv(key.originX()-24,8),maxX=Math.floorDiv(key.originX()+key.blocks()+24,8);
                 int minZ=Math.floorDiv(key.originZ()-24,8),maxZ=Math.floorDiv(key.originZ()+key.blocks()+24,8);
@@ -274,9 +320,17 @@ public final class DecorationMeshBuilder {
     private static final class FaceMesher {
         private final GreedyMesher.Faces greedy;
         private final BinaryGreedyMesher.Faces binary;
+        private java.util.Map<TextureMaterial.LayerColors,Integer> tintIds;
+        private java.util.List<TextureMaterial.LayerColors> tints;
         FaceMesher(boolean useBinary) {
             greedy=useBinary?null:new GreedyMesher.Faces();
             binary=useBinary?new BinaryGreedyMesher.Faces():null;
+        }
+        void add(int x,int y,int z,int face,int material,int color,TextureMaterial.LayerColors layers) {
+            if(layers==null){add(x,y,z,face,material,color);return;}
+            if(tintIds==null){tintIds=new HashMap<>();tints=new java.util.ArrayList<>();}
+            int id=tintIds.computeIfAbsent(layers,value->{tints.add(value);return tints.size()-1;});
+            add(x,y,z,face,material,~id);
         }
         void add(int x,int y,int z,int face,int material,int color) {
             if(binary!=null)binary.add(x,y,z,face,material,color);
@@ -286,8 +340,13 @@ public final class DecorationMeshBuilder {
             GreedyMesher.FaceRectangle emit=(f,plane,u,v,w,h,material,color) -> {
                 int x=f<2?plane:u,y=f<2 || f>=4?v:plane,z=f<2?u:f>=4?plane:v;
                 int dx=f<2?1:w,dy=f<2 || f>=4?h:1,dz=f<2?w:f>=4?1:h;
+                int rgba;
+                if(color<0 && tints!=null){
+                    var layers=tints.get(~color);
+                    rgba=writer instanceof QuadEncoder encoder?encoder.layeredColor(layers,material,f):writer.color(layers.base(),material,f);
+                } else rgba=writer.color(color,material,f);
                 writer.quad(f,x*(float)stepX-originX,y*(float)stepY,z*(float)stepX-originZ,
-                    dx*(float)stepX,dy*(float)stepY,dz*(float)stepX,writer.color(color,material,f));
+                    dx*(float)stepX,dy*(float)stepY,dz*(float)stepX,rgba);
             };
             if(binary!=null)binary.emit(cancelled,emit);else greedy.emit(cancelled,emit);
         }

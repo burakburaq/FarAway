@@ -14,7 +14,11 @@ public final class VoxelMeshBuilder {
     public TileMesh build(VoxelTile tile,BooleanSupplier cancelled){return build(tile,cancelled,false);}
     public TileMesh build(VoxelTile tile,BooleanSupplier cancelled,boolean binary){return build(tile,cancelled,binary,TileMesh.Format.INDEXED);}
     public TileMesh build(VoxelTile tile,BooleanSupplier cancelled,boolean binary,TileMesh.Format format){
-        var output=format.writer(tile.key());var greedy=binary?null:new GreedyMesher.Faces();var bits=binary?new BinaryGreedyMesher.Faces():null;
+        return build(tile,cancelled,binary,format,null);
+    }
+    public TileMesh build(VoxelTile tile,BooleanSupplier cancelled,boolean binary,TileMesh.Format format,
+                          DecorationMeshBuilder.BlockTint layerTint){
+        var output=format.writer(tile.key(),layerTint);var greedy=binary?null:new GreedyMesher.Faces();var bits=binary?new BinaryGreedyMesher.Faces():null;
         var cache=MATERIALS.get();int revision=TextureMaterial.revision();if(cache.revision!=revision||cache.states.size()>4096){cache.states.clear();cache.revision=revision;}
         int cells=tile.surface().cells(),step=tile.range().step(),spacing=tile.key().spacing();
         for(int z=0;z<cells;z++)for(int x=0;x<cells;x++){

@@ -67,10 +67,41 @@ public final class LodSettings {
         AUTO("Auto"), CPU("CPU"), GPU("GPU");
         private final String label;GenerationBackend(String label){this.label=label;}public String label(){return label;}
     }
+    public enum TreeGeneration {
+        AUTO("Auto"), VANILLA_FEATURES("Vanilla Features"), BIOME_FEATURES("Biome Features");
+        private final String label;
+        TreeGeneration(String label){this.label=label;}
+        public String label(){return label;}
+    }
+    public enum GroundPlants {
+        OFF("Off"), MODDED_BIOMES("Modded Biomes"), ALL_BIOMES("All Biomes");
+        private final String label;
+        GroundPlants(String label){this.label=label;}
+        public String label(){return label;}
+    }
+    public record VegetationOptions(TreeGeneration trees,GroundPlants plants,int treeMaxLod,int plantMaxLod,int plantDensity) {
+        static final VegetationOptions DEFAULT=new VegetationOptions(TreeGeneration.AUTO,GroundPlants.MODDED_BIOMES,3,1,100);
+        public VegetationOptions {
+            java.util.Objects.requireNonNull(trees);
+            java.util.Objects.requireNonNull(plants);
+            if(treeMaxLod<0 || treeMaxLod>3 || plantMaxLod<0 || plantMaxLod>3
+                || plantDensity<25 || plantDensity>100 || plantDensity%25!=0)
+                throw new IllegalArgumentException("Invalid vegetation settings");
+        }
+    }
     public record GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
                                     boolean selectedSurface,GenerationPriority priority,int netherRenderCap,
-                                    int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction,GenerationBackend backend,boolean prioritizeP0Coverage,int p0MinLodGap) {
+                                    int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction,GenerationBackend backend,boolean prioritizeP0Coverage,int p0MinLodGap,VegetationOptions vegetation) {
         private static final int DEFAULT_P0_MIN_LOD_GAP=3;
+        public GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
+                                 boolean selectedSurface,GenerationPriority priority,int netherRenderCap,int vanillaRenderDistance,
+                                 int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,
+                                 DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction,
+                                 GenerationBackend backend,boolean prioritizeP0Coverage,int p0MinLodGap) {
+            this(scratchTerrain,poolEnabled,poolMultiplier,poolMiB,selectedSurface,priority,netherRenderCap,vanillaRenderDistance,
+                vanillaSimulationDistance,binaryGreedyMeshing,vertexFetch,scheduler,diagnostics,progressiveTransitions,commandCompaction,
+                backend,prioritizeP0Coverage,p0MinLodGap,VegetationOptions.DEFAULT);
+        }
 
         public boolean p0CoverageActive() { return prioritizeP0Coverage && priority==GenerationPriority.VIEW_FIRST; }
         public GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
@@ -98,6 +129,7 @@ public final class LodSettings {
 
         public GenerationOptions {
             java.util.Objects.requireNonNull(scratchTerrain);
+            java.util.Objects.requireNonNull(vegetation);
             java.util.Objects.requireNonNull(backend);
             java.util.Objects.requireNonNull(vertexFetch);
             java.util.Objects.requireNonNull(scheduler);
@@ -225,7 +257,7 @@ public final class LodSettings {
     /** Public preferences survive development-to-production switches; hidden controls use defaults. */
     private static Values productionValues(Values v) {
         var d=DEFAULTS;var g=d.generation();
-        var generation=new GenerationOptions(g.scratchTerrain(),g.poolEnabled(),g.poolMultiplier(),g.poolMiB(),g.selectedSurface(),v.generation().priority(),g.netherRenderCap(),g.vanillaRenderDistance(),g.vanillaSimulationDistance(),g.binaryGreedyMeshing(),g.vertexFetch(),g.scheduler(),g.diagnostics(),g.progressiveTransitions(),g.commandCompaction(),g.backend(),v.generation().prioritizeP0Coverage(),v.generation().p0MinLodGap());
+        var generation=new GenerationOptions(g.scratchTerrain(),g.poolEnabled(),g.poolMultiplier(),g.poolMiB(),g.selectedSurface(),v.generation().priority(),g.netherRenderCap(),g.vanillaRenderDistance(),g.vanillaSimulationDistance(),g.binaryGreedyMeshing(),g.vertexFetch(),g.scheduler(),g.diagnostics(),g.progressiveTransitions(),g.commandCompaction(),g.backend(),v.generation().prioritizeP0Coverage(),v.generation().p0MinLodGap(),v.generation().vegetation());
         return new Values(
             v.samplePixels(),d.workers(),v.renderDistanceFog(),d.clipDistance(),v.renderDistance(),
             v.heapGiB(),v.vramGiB(),v.enabled(),d.steppedHeightmap(),d.wireframe(),
@@ -253,7 +285,8 @@ public final class LodSettings {
             "renderTiles","generationEffort","performanceMode","performance","generationPriority","prioritizeP0Coverage","p0MinLodGap",
             "biomeBlendMaxLod","adaptiveLods","adaptiveMaxLod","renderDistanceFog","distanceFogStart","atmosphericFog","atmosphericFogLimit","atmosphericFogDistance","opaqueLeaves","transparentLodWater",
             "anisotropicFiltering","randomizedTextures","rotatedTextures","diskCache.enabled","diskCache.codec",
-            "diskCache.level","diskCache.capacity","diskCache.customMiB"};
+            "diskCache.level","diskCache.capacity","diskCache.customMiB",
+            "treeGeneration","groundPlants","treeGeometryMaxLod","groundPlantMaxLod","groundPlantDensity"};
         for(var key:keys)if(saved.containsKey(key))publicSettings.setProperty(key,saved.getProperty(key));
         return publicSettings;
     }
@@ -308,6 +341,12 @@ public final class LodSettings {
         p.setProperty("generationPriority",generation.priority().name());
         p.setProperty("prioritizeP0Coverage",Boolean.toString(generation.prioritizeP0Coverage()));
         p.setProperty("p0MinLodGap",Integer.toString(generation.p0MinLodGap()));
+        var vegetation=generation.vegetation();
+        p.setProperty("treeGeneration",vegetation.trees().name());
+        p.setProperty("groundPlants",vegetation.plants().name());
+        p.setProperty("treeGeometryMaxLod",Integer.toString(vegetation.treeMaxLod()));
+        p.setProperty("groundPlantMaxLod",Integer.toString(vegetation.plantMaxLod()));
+        p.setProperty("groundPlantDensity",Integer.toString(vegetation.plantDensity()));
         p.setProperty("binaryGreedyMeshing",Boolean.toString(generation.binaryGreedyMeshing()));
         p.setProperty("vertexFetch",generation.vertexFetch().name());
         p.setProperty("progressiveTransitions",Boolean.toString(generation.progressiveTransitions()));
@@ -451,8 +490,19 @@ public final class LodSettings {
                     Double.parseDouble(properties.getProperty("scheduler.fovPercent","10")),
                     Double.parseDouble(properties.getProperty("scheduler.uploadMs","1")),
                     Integer.parseInt(properties.getProperty("scheduler.uploadMiB","4")),Integer.parseInt(properties.getProperty("p1RefineTolerance","14")),Integer.parseInt(properties.getProperty("p1CoarsenTolerance","14"))),new DiagnosticsOptions(Boolean.parseBoolean(properties.getProperty("diagnostics.enabled","true")),Double.parseDouble(properties.getProperty("diagnostics.hz","5"))),Boolean.parseBoolean(properties.getProperty("progressiveTransitions","true")),Boolean.parseBoolean(properties.getProperty("commandCompaction",Boolean.toString(GenerationOptions.DEFAULT.commandCompaction()))),GenerationBackend.valueOf(properties.getProperty("generationBackend","AUTO")),
-                Boolean.parseBoolean(properties.getProperty("prioritizeP0Coverage","true")),loadP0MinLodGap(properties));
+                Boolean.parseBoolean(properties.getProperty("prioritizeP0Coverage","true")),loadP0MinLodGap(properties),loadVegetation(properties));
         } catch(IllegalArgumentException invalid) { return GenerationOptions.DEFAULT; }
+    }
+
+    private static VegetationOptions loadVegetation(Properties p) {
+        var d=VegetationOptions.DEFAULT;
+        try {
+            return new VegetationOptions(TreeGeneration.valueOf(p.getProperty("treeGeneration",d.trees().name())),
+                GroundPlants.valueOf(p.getProperty("groundPlants",d.plants().name())),
+                Integer.parseInt(p.getProperty("treeGeometryMaxLod",Integer.toString(d.treeMaxLod()))),
+                Integer.parseInt(p.getProperty("groundPlantMaxLod",Integer.toString(d.plantMaxLod()))),
+                Integer.parseInt(p.getProperty("groundPlantDensity",Integer.toString(d.plantDensity()))));
+        } catch(IllegalArgumentException invalid) { return d; }
     }
 
     private static int loadP0MinLodGap(Properties properties) {

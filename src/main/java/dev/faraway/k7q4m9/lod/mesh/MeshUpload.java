@@ -14,7 +14,7 @@ public final class MeshUpload implements AutoCloseable {
     public static volatile int maxCompactQuads=1<<20,maxPaletteEntries=65536;
     public static long estimateBytes(TileMesh mesh){
         long quads=mesh.quadCount(),maps=mesh.waterColors()==null?0:64+mesh.waterColors().bytes();
-        if(mesh.plane()!=null){long parts=(mesh.plane().side()+127L)/128;quads=parts*parts;maps=64+mesh.plane().bytes();}
+        if(mesh.plane()!=null){long parts=(mesh.plane().side()+127L)/128;quads+=parts*parts;maps=64+mesh.plane().bytes();}
         if(mesh.surfaceAppearance().bytes()!=0)maps+=mesh.surfaceAppearance().bytes()+(maps==0?64:0);
         return quads*256L+maps;
     }
@@ -53,9 +53,15 @@ public final class MeshUpload implements AutoCloseable {
     public void close(){if(!closed){closed=true;if(cleanup!=null)cleanup.clean();}}
     private Compact direct(TileMesh mesh,BooleanSupplier cancel){
         var batches=mesh.packed();
-        if(mesh.plane()!=null){var encoder=new QuadEncoder(mesh.key());encoder.plane(mesh.plane().planeY(),mesh.key().blocks());batches=encoder.finish(mesh.key(),new byte[0],new byte[0],mesh.minY(),mesh.maxY()).packed();}
+        if(mesh.plane()!=null){
+            var encoder=new QuadEncoder(mesh.key());
+            encoder.plane(mesh.plane().planeY(),mesh.key().blocks());
+            var combined=new ArrayList<>(encoder.finish(mesh.key(),new byte[0],new byte[0],mesh.minY(),mesh.maxY()).packed());
+            combined.addAll(batches);
+            batches=combined;
+        }
         int count=0,appearanceCount=0,colorsCount=0;
-        for(var b:batches){count=Math.addExact(count,b.count());appearanceCount=Math.addExact(appearanceCount,b.appearances().size());for(var a:b.appearances())colorsCount+=a.a()==a.b()&&a.a()==a.c()&&a.a()==a.d()?1:4;}
+        for(var b:batches){count=Math.addExact(count,b.count());appearanceCount=Math.addExact(appearanceCount,b.appearances().size());for(var a:b.appearances())colorsCount+=(a.a()==a.b()&&a.a()==a.c()&&a.a()==a.d()?1:4)+a.overlayColors().size();}
         var records=allocate(count*8);var colors=allocate(colorsCount*4);var appearances=allocate(appearanceCount*8);
         var frameList=new ArrayList<Frame>();var runs=new ArrayList<FaceSelection.Run>();var blockStates=new ArrayList<net.minecraft.world.level.block.state.BlockState>();
         float low=Float.POSITIVE_INFINITY,high=Float.NEGATIVE_INFINITY;int first=0;
@@ -65,8 +71,10 @@ public final class MeshUpload implements AutoCloseable {
             for(var r:b.runs())runs.add(new FaceSelection.Run(first+r.first(),r.count(),r.x(),r.y(),r.z(),r.d(),frame));
             for(var a:b.appearances()){
                 boolean uniform=a.a()==a.b()&&a.a()==a.c()&&a.a()==a.d();
-                appearances.putInt(colors.position()/4|(uniform?0:0x80000000)|(a.shade()<<29)).putInt(a.material());
+                int materialAndTint=a.material()|(a.overlayColors().isEmpty()?0:1<<16);
+                appearances.putInt(colors.position()/4|(uniform?0:0x80000000)|(a.shade()<<29)).putInt(materialAndTint);
                 colors.putInt(a.a());if(!uniform)colors.putInt(a.b()).putInt(a.c()).putInt(a.d());
+                for(int rgb:a.overlayColors())colors.putInt(TileMesh.rgba(rgb,255,1));
                 int material=a.material()-1;
                 blockStates.add(b.frame().kind()==QuadEncoder.BLOCK?TextureMaterial.stateForMaterial(material):null);
             }
