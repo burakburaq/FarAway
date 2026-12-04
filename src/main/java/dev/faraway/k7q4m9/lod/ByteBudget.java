@@ -36,6 +36,12 @@ public final class ByteBudget {
         private final AtomicBoolean closed = new AtomicBoolean();
         private Reservation(long bytes) { this.bytes=bytes; }
         public long bytes() { return bytes; }
+        public synchronized void shrinkTo(long retainedBytes) {
+            if (retainedBytes < 0 || retainedBytes > bytes) throw new IllegalArgumentException("Invalid retained size");
+            if (closed.get()) return;
+            used.addAndGet(retainedBytes - bytes);
+            bytes = retainedBytes;
+        }
         public synchronized boolean tryGrow(long targetBytes) {
             if(closed.get()) return false;
             if(targetBytes<=bytes) return true;

@@ -24,19 +24,29 @@ public final class PackedArena {
     public static final com.mojang.renderpearl.api.vertex.VertexFormat FORMAT=com.mojang.renderpearl.api.vertex.VertexFormat.builder(1)
         .addAttribute("QuadLow",GpuFormat.R32_UINT).addAttribute("QuadHigh",GpuFormat.R32_UINT).build();
     private static final RenderPipeline[][][][] PIPELINES=new RenderPipeline[2][2][2][2];
-    static {for(int p=0;p<2;p++)for(int w=0;w<2;w++)for(int c=0;c<2;c++)for(int paint=0;paint<2;paint++) {
+    private static final RenderPipeline[][] WATER_PIPELINES=new RenderPipeline[2][2];
+    static {
+        for(int p=0;p<2;p++)for(int w=0;w<2;w++){
+            for(int c=0;c<2;c++)for(int paint=0;paint<2;paint++)
+                PIPELINES[p][w][c][paint]=createPipeline(p,w,c,paint,false);
+            WATER_PIPELINES[p][w]=createPipeline(p,w,0,0,true);
+        }
+    }
+    private static RenderPipeline createPipeline(int p,int w,int c,int paint,boolean water) {
         var b=RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
-            .withLocation(Identifier.parse("faraway:pipeline/quad8_"+p+"_"+w+"_"+c+"_"+paint))
+            .withLocation(Identifier.parse("faraway:pipeline/quad8_"+p+"_"+w+"_"+c+"_"+paint+(water?"_water":"")))
             .withVertexShader(Identifier.parse(p==0?"faraway:core/terrain_quad8":"faraway:core/terrain_quad8_pull"))
             .withFragmentShader(Identifier.parse("faraway:core/terrain_quad8")).withShaderDefine("FARAWAY_QUAD_SURFACES")
-            .withBindGroupLayout(BindGroupLayout.builder().withUniform("FarAwayCoverage",UniformType.UNIFORM_BUFFER).withUniform("FarAwayMaterials",UniformType.UNIFORM_BUFFER).withUniform("PackedCamera",UniformType.UNIFORM_BUFFER)
+            .withBindGroupLayout(BindGroupLayout.builder().withUniform("FarAwayCoverage",UniformType.UNIFORM_BUFFER).withUniform("FarAwayMaterials",UniformType.TEXEL_BUFFER,GpuFormat.RGBA32_UINT).withUniform("PackedCamera",UniformType.UNIFORM_BUFFER)
                 .withUniform("QuadGroups",UniformType.TEXEL_BUFFER,GpuFormat.RGBA32_UINT).withUniform("QuadTiles",UniformType.TEXEL_BUFFER,GpuFormat.RGBA32_UINT).withUniform("QuadColors",UniformType.TEXEL_BUFFER,GpuFormat.R32_UINT).withUniform("QuadAppearances",UniformType.TEXEL_BUFFER,GpuFormat.RG32_UINT).withUniform("SurfaceMaps",UniformType.TEXEL_BUFFER,GpuFormat.R32_UINT).build())
             .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.SAMPLER0_SAMPLER2)
             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withPolygonMode(w==1?PolygonMode.WIREFRAME:PolygonMode.FILL).withCull(c==1)
-            .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,paint==0));
+            .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN_OR_EQUAL,paint==0 && !water));
+        if(water)b.withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT));
         if(p==0)b.withVertexBinding(0,FORMAT);else b.withVertexBinding(0,com.mojang.renderpearl.api.vertex.VertexFormat.builder(0).build()).withBindGroupLayout(BindGroupLayout.builder().withUniform("QuadRecords",UniformType.TEXEL_BUFFER,GpuFormat.RG32_UINT).build());
-        PIPELINES[p][w][c][paint]=RenderPipelines.register(b.build());
-    }}
+        return RenderPipelines.register(b.build());
+    }
+    static RenderPipeline waterPipeline(boolean pull,boolean wire){return WATER_PIPELINES[pull?1:0][wire?1:0];}
     static RenderPipeline pipeline(boolean pull,boolean wire,boolean cull,boolean paint){return PIPELINES[pull?1:0][wire?1:0][cull?1:0][paint?1:0];}
     public static boolean supported() {
         try {if(ByteOrder.nativeOrder()!=ByteOrder.LITTLE_ENDIAN)return false;if(!RenderSystem.getDevice().getDeviceInfo().backendName().equals("OpenGL"))return false;
@@ -45,6 +55,8 @@ public final class PackedArena {
         }catch(IllegalStateException|NullPointerException e){return false;}
     }
     final ArrayList<Page> pages=new ArrayList<>();
+    private int transparentSources;
+    boolean hasTransparentWater(){return transparentSources>0;}
     private final dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats pageStats=new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats("quad8");
     void logPages(){dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("FarAway GPU pages {}",pageStats.report(pages.stream().map(Page::usage).toList()));}
     private final ByteBudget budget;
@@ -88,9 +100,10 @@ public final class PackedArena {
         private List<Slot> selectedViews;
         private byte[] headerTemplate,groupTemplate;
         final Page page;final int vertex,colors,appearance,group,tile,tag,vertexRoom,colorRoom,appearanceRoom,groupRoom;
-        final int count,colorCount,appearanceCount,groupCount;final float minY,maxY;final int frameCount;SurfaceDataBuffer.Slot surface;final int[] blockStates;final TileKey key;boolean closed,visible;int hiZId=-1;
+        final int count,colorCount,appearanceCount,groupCount;final float minY,maxY;final int frameCount;final boolean transparentWater;SurfaceDataBuffer.Slot surface;final int[] blockStates;final TileKey key;boolean closed,visible;int hiZId=-1;
         Slot(Page p,MeshUpload.Compact data,TileKey key,java.util.List<MeshUpload.Frame> uploadFrames){
             parent=null;selectedViews=List.of(this);page=p;this.key=key;count=data.count();colorCount=data.colors().remaining()/4;appearanceCount=data.appearances().remaining()/8;groupCount=data.runs().size();frameCount=Math.max(1,uploadFrames.size());
+            transparentWater=uploadFrames.stream().anyMatch(frame->frame.geometry().kind()==QuadEncoder.TRANSPARENT_WATER);
             vertexRoom=count;colorRoom=colorCount;appearanceRoom=appearanceCount;groupRoom=groupCount;
             vertex=p.qRange.allocate(count);colors=p.colorRange.allocate(colorCount);appearance=p.appearanceRange.allocate(appearanceCount);group=p.groupRange.allocate(groupCount);tile=p.tileRange.allocate(frameCount);
             tag=++p.nextTag;minY=data.minY();maxY=data.maxY();blockStates=data.blockStates();p.updateEnds();
@@ -101,7 +114,7 @@ public final class PackedArena {
             count=source.count;colorCount=source.colorCount;appearanceCount=source.appearanceCount;
             groupCount=source.groupCount;frameCount=source.frameCount;vertexRoom=colorRoom=appearanceRoom=0;groupRoom=groupCount;
             group=page.groupRange.allocate(groupCount);tile=page.tileRange.allocate(frameCount);tag=++page.nextTag;
-            minY=source.minY;maxY=source.maxY;blockStates=source.blockStates;
+            minY=source.minY;maxY=source.maxY;blockStates=source.blockStates;transparentWater=source.transparentWater;
             page.slots.add(this);page.references++;page.updateEnds();
             try{
                 var headers=ByteBuffer.wrap(source.headerTemplate.clone()).order(ByteOrder.nativeOrder());
@@ -128,7 +141,7 @@ public final class PackedArena {
         boolean hasRegionViews(){return !aliases.isEmpty()||selectedViews.size()!=1||selectedViews.getFirst()!=this;}
         public void close(){
             if(closed)return;closed=true;visible=false;for(var alias:new ArrayList<>(aliases.values()))alias.close();aliases.clear();page.slots.remove(this);
-            if(parent==null){page.qRange.release(vertex,vertexRoom);page.colorRange.release(colors,colorRoom);page.appearanceRange.release(appearance,appearanceRoom);}page.groupRange.release(group,groupRoom);page.tileRange.release(tile,frameCount);if(surface!=null)surface.close();page.updateEnds();
+            if(parent==null){if(transparentWater)transparentSources--;page.qRange.release(vertex,vertexRoom);page.colorRange.release(colors,colorRoom);page.appearanceRange.release(appearance,appearanceRoom);}page.groupRange.release(group,groupRoom);page.tileRange.release(tile,frameCount);if(surface!=null)surface.close();page.updateEnds();
             if(--page.references==0){pages.remove(page);page.close();if(pages.isEmpty()){if(compute!=0){glDeleteProgram(compute);compute=0;uniformLocations.clear();}releaseIdleCamera();}}
         }
     }
@@ -145,7 +158,7 @@ public final class PackedArena {
                 try{page=new Page(d.count(),a,ap,g,frames.size());pageStats.opened(new long[]{d.count(),a,ap,g,frames.size()},before,page.usage(),page.budgetReduced);pages.add(page);}
                 catch(RuntimeException|Error e){if(e instanceof GeometryArena.BudgetUnavailable)pageStats.budgetFailed();if(pages.isEmpty()&&!(e instanceof GeometryArena.Growing))releaseIdleCamera();throw e;}
             }
-            var slot=new Slot(page,d,mesh.key(),frames);page.slots.add(slot);page.references++;slot.surface=surface;surface=null;
+            var slot=new Slot(page,d,mesh.key(),frames);page.slots.add(slot);page.references++;if(slot.transparentWater)transparentSources++;slot.surface=surface;surface=null;
             var tile=upload.tileHeaders.duplicate().order(ByteOrder.nativeOrder());var groups=upload.groupTemplates.duplicate().order(ByteOrder.nativeOrder());
             try {
                 // Workers prepare all immutable bytes. Only GPU allocation addresses are relocated here.
@@ -212,7 +225,7 @@ public final class PackedArena {
             for(int i=0;i<5;i++)resources.add(new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats.Resource(names[i],storage[i].capacity,ranges[i].end(),live[i],live[i],ranges[i].largestHole()));
             long bytes=24+compactor.bytes();for(var b:storage)bytes+=b.bytes();return new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats.Usage(bytes,slots.size(),resources);
         }
-        int draw(RenderPass pass,HiZ hiZ,CameraRenderState camera,boolean paint) {
+        int draw(RenderPass pass,HiZ hiZ,CameraRenderState camera,boolean paint,boolean water) {
             lastIndirectCount=0;
             boolean any=false;for(var s:slots)if(s.visible){any=true;break;}if(!any||gAt==0)return 0;
             int phase=commandAt/(groupCapacity*44);if(phase>=4)throw new IllegalStateException("Too many quad phases in one frame");
@@ -227,7 +240,8 @@ public final class PackedArena {
                 if(compute==0)compute=hiZ.program("quad_commands");
                 glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
                 glUseProgram(compute);glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,handle(groups));glBindBufferRange(GL_SHADER_STORAGE_BUFFER,1,handle(state.buffer()),state.offset(),state.length());glBindBufferBase(GL_SHADER_STORAGE_BUFFER,2,handle(hiZ.active()?hiZ.visibilityBuffer():groups));glBindBufferBase(GL_SHADER_STORAGE_BUFFER,3,handle(tiles));glBindBufferRange(GL_SHADER_STORAGE_BUFFER,4,handle(output.buffer()),output.offset(),output.length());
-                uniform("Mode",0);uniform("TileStride",6);uniform("Count",gAt);uniform("Capacity",groupCapacity);uniform("UseHiZ",hiZ.active()?1:0);uniform("CullFaces",LodSettings.get().gpuBackfaceCulling()?1:0);uniform("Paint",hiZ.paintAvailable()?1:0);
+                uniform("Mode",0);uniform("TileStride",6);uniform("Count",gAt);uniform("Capacity",groupCapacity);uniform("UseHiZ",hiZ.active()?1:0);uniform("CullFaces",!water&&LodSettings.get().gpuBackfaceCulling()?1:0);uniform("Paint",hiZ.paintAvailable()?1:0);
+                uniform("WaterPass",water?1:paint?2:0);
                 glUniform3i(location("SelectionOrigin"),(int)Math.floor(selection.x),(int)Math.floor(selection.y),(int)Math.floor(selection.z));glUniform3f(location("SelectionFraction"),(float)(selection.x-Math.floor(selection.x)),(float)(selection.y-Math.floor(selection.y)),(float)(selection.z-Math.floor(selection.z)));
                 glDispatchCompute((gAt+63)/64,1,1);glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
             }

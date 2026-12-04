@@ -26,6 +26,7 @@ public final class TileMesh {
     }
     public static float shade(int face) {return face==3?1:face==2?.5f:face<2?.72f:.86f;}
     public static int rgba(int rgb,int material,float shade) {
+        if(material>255)material=TextureMaterial.UNKNOWN+1;
         int r=Math.round((rgb>>>16&255)*shade),g=Math.round((rgb>>>8&255)*shade),b=Math.round((rgb&255)*shade);
         return ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN?r|(g<<8)|(b<<16)|(material<<24):(r<<24)|(g<<16)|(b<<8)|material;
     }
@@ -34,10 +35,14 @@ public final class TileMesh {
     private final int minY, maxY;
     private final int vertexStride,indexStride;
     private PlaneTile plane;
-    /** Cell colors are independent of the water mesh's triangulation and greedy rectangles. */
-    public record WaterColors(int side,int[] rgb) {
-        public WaterColors {if(side<1 || rgb.length!=side*side)throw new IllegalArgumentException("Invalid water color grid");}
-        public long bytes(){return rgb.length*4L;}
+    /** Sample RGB and, for transparent water, depth in the high byte. */
+    public record WaterColors(int side,int[] rgb,int[] heights) {
+        public WaterColors(int side,int[] rgb){this(side,rgb,new int[0]);}
+        public WaterColors {
+            if(side<1 || rgb.length!=side*side || heights.length!=0&&heights.length!=rgb.length)
+                throw new IllegalArgumentException("Invalid water surface grid");
+        }
+        public long bytes(){return (rgb.length+(long)heights.length)*4L;}
     }
     private WaterColors waterColors;
     private SurfaceAppearance.Grid surfaceAppearance=SurfaceAppearance.Grid.EMPTY;
@@ -76,11 +81,13 @@ public final class TileMesh {
     TileMesh withPacked(java.util.List<QuadEncoder.Batch> batches){packed=java.util.List.copyOf(batches);return this;}
     public WaterColors waterColors(){return waterColors;}
     public TileMesh withWaterColors(WaterColors colors){waterColors=colors;return this;}
-    TileMesh withWaterColors(int side,java.util.function.IntBinaryOperator color) {
-        if(waterVertices.length==0 && packed.stream().noneMatch(b->b.frame().kind()==QuadEncoder.WATER))return this;
+    TileMesh withWaterColors(int side,java.util.function.IntBinaryOperator color,java.util.function.IntBinaryOperator height) {
+        if(waterVertices.length==0 && packed.stream().noneMatch(b->b.frame().kind()==QuadEncoder.WATER || b.frame().kind()==QuadEncoder.TRANSPARENT_WATER))return this;
         int[] rgb=new int[side*side];
-        for(int z=0;z<side;z++)for(int x=0;x<side;x++)rgb[z*side+x]=color.applyAsInt(x,z)&0xffffff;
-        return withWaterColors(new WaterColors(side,rgb));
+        for(int z=0;z<side;z++)for(int x=0;x<side;x++)rgb[z*side+x]=color.applyAsInt(x,z);
+        var heights=height==null?new int[0]:new int[rgb.length];
+        if(height!=null)for(int z=0;z<side;z++)for(int x=0;x<side;x++)heights[z*side+x]=height.applyAsInt(x,z);
+        return withWaterColors(new WaterColors(side,rgb,heights));
     }
     private MeshUpload upload;
     public MeshUpload upload() { return upload; }
@@ -232,20 +239,24 @@ public final class TileMesh {
         private final TileKey key;
         private final int side;
         private final short[] heights;
-        private final int[] appearances;
+        private final int[] colors;
+        private final long[] sideMaterials;
 
         VoxelSurface(Columns tile) {
             key=tile.key();
             side=tile.cells();
             heights=new short[side*side];
-            appearances=new int[heights.length];
+            colors=new int[heights.length];
+            sideMaterials=new long[heights.length];
             for(int z=0;z<side;z++) for(int x=0;x<side;x++) {
                 int index=z*side+x;
-                boolean wet=tile.wet(x,z);
+                boolean wet=tile.wet(x,z) && !tile.transparentWater();
                 heights[index]=(short)(wet?tile.waterSurface(x,z):tile.terrainSurface(x,z));
-                int material=wet?0:tile.material(x,z)+1;
-                int rgb=wet?tile.waterColor(x,z):material==1?tile.surfaceColor(x,z):0xffffff;
-                appearances[index]=(material<<24)|(rgb&0xffffff);
+                colors[index]=wet?Integer.MIN_VALUE|(tile.waterColor(x,z)&0xffffff):tile.surfaceColor(x,z)&0xffffff;
+                if(!wet)sideMaterials[index]=(long)tile.material(x,z,0)
+                    |((long)tile.material(x,z,1)<<16)
+                    |((long)tile.material(x,z,4)<<32)
+                    |((long)tile.material(x,z,5)<<48);
             }
         }
 
@@ -253,8 +264,15 @@ public final class TileMesh {
             return (z-key.originZ())/key.spacing()*side+(x-key.originX())/key.spacing();
         }
         public int height(int x,int z) { return heights[index(x,z)]; }
-        public int appearance(int x,int z) { return appearances[index(x,z)]; }
-        public long bytes() { return heights.length*6L; }
+        public long appearance(int x,int z,int face) {
+            int i=index(x,z);
+            int color=colors[i];
+            if(color<0)return color&0xffffff;
+            int shift=(face<2?face:face-2)*16;
+            int material=(int)(sideMaterials[i]>>>shift)&65535;
+            return ((long)(material+1)<<24)|(material==0?color:0xffffff);
+        }
+        public long bytes() { return heights.length*14L; }
     }
 
 }

@@ -65,15 +65,14 @@ public final class MeshUpload implements AutoCloseable {
             for(var r:b.runs())runs.add(new FaceSelection.Run(first+r.first(),r.count(),r.x(),r.y(),r.z(),r.d(),frame));
             for(var a:b.appearances()){
                 boolean uniform=a.a()==a.b()&&a.a()==a.c()&&a.a()==a.d();
-                appearances.putInt(colors.position()/4|(uniform?0:0x80000000)|(a.shade()<<29)).putInt(0);
+                appearances.putInt(colors.position()/4|(uniform?0:0x80000000)|(a.shade()<<29)).putInt(a.material());
                 colors.putInt(a.a());if(!uniform)colors.putInt(a.b()).putInt(a.c()).putInt(a.d());
-                int material=(ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN?a.a()>>>24:a.a()&255)-1;
+                int material=a.material()-1;
                 blockStates.add(b.frame().kind()==QuadEncoder.BLOCK?TextureMaterial.stateForMaterial(material):null);
             }
             low=Math.min(low,b.minY());high=Math.max(high,b.maxY());first+=b.count();
         }
         int[] identities=dev.faraway.k7q4m9.lod.cache.BlockPalette.current().intern(blockStates);
-        for(int i=0;i<identities.length;i++)appearances.putInt(i*8+4,identities[i]);
         records.flip();colors.flip();appearances.flip();frames=List.copyOf(frameList);prepareSurface(mesh);
         tileHeaders=allocate(frames.size()*TILE_BYTES);groupTemplates=allocate(runs.size()*32);
         for(var frame:frames){var f=frame.geometry();int ox=(int)Math.floor(f.x()),oy=(int)Math.floor(f.y()),oz=(int)Math.floor(f.z());
@@ -95,12 +94,16 @@ public final class MeshUpload implements AutoCloseable {
         int side=p!=null?p.side():w!=null?w.side():grid.side(),samples=p!=null||w!=null?side*side:0;
         int idWords=material==null?0:(material.ids().length+3)/4,paletteWords=material==null?0:material.palette().length,canopyWords=material==null?0:material.canopyTints().length;
         int ids=16+samples,palette=ids+idWords,canopy=palette+paletteWords,corners=canopy+canopyWords,ground=corners+grid.cornerTints().length,leaves=ground+grid.groundY().length;
-        surface=allocate((leaves+grid.canopyY().length)*4);for(int i=0;i<surface.capacity();i+=4)surface.putInt(i,0);
+        int waterBed=leaves+grid.canopyY().length,bedWords=material==null?0:material.waterBed().length;
+        int waterHeights=waterBed+bedWords,heightWords=w==null?0:w.heights().length;
+        surface=allocate((waterHeights+heightWords)*4);for(int i=0;i<surface.capacity();i+=4)surface.putInt(i,0);
         surface.putInt(samples==0?0:16).putInt(ids).putInt(palette).putInt(material==null?0:material.bits()).putInt(side).putInt(mesh.key().spacing()).putInt(canopyWords==0?0:canopy).putInt(material==null?0:1)
-            .putInt(grid.cornerTints().length==0?0:corners).putInt(grid.groundY().length==0?0:ground).putInt(grid.canopyY().length==0?0:leaves).putInt(grid.blend()?1:0).putInt(0).putInt(0).putInt(0).putInt(0);
+            .putInt(grid.cornerTints().length==0?0:corners).putInt(grid.groundY().length==0?0:ground).putInt(grid.canopyY().length==0?0:leaves).putInt(grid.blend()?1:0).putInt(bedWords==0?0:waterBed).putInt(heightWords==0?0:waterHeights).putInt(0).putInt(0);
         if(p!=null)surface.put(p.rgba());else if(w!=null)for(int rgb:w.rgb())surface.putInt(rgb);
         if(material!=null){surface.put(material.ids());surface.position(palette*4);for(int value:material.palette())surface.putInt(value);for(int value:material.canopyTints())surface.putInt(value);}
         for(int value:grid.cornerTints())surface.putInt(value);for(int value:grid.groundY())surface.putInt(value);for(int value:grid.canopyY())surface.putInt(value);
+        if(bedWords!=0)for(int value:material.waterBed())surface.putInt(value);
+        if(heightWords!=0)for(int value:w.heights())surface.putInt(value);
         surface.position(0).limit(surface.capacity());
     }
     public static final class FaceSelection {

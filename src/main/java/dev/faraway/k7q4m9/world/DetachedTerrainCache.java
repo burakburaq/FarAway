@@ -98,9 +98,11 @@ public final class DetachedTerrainCache {
         private SurfaceTerrainBuilder() {}
         public static int bottom(int top,int minY) { return Math.max(minY,top-GROUND_DEPTH); }
         public static ProtoChunk build(ProtoChunk target,WorldTerrainSampler sampler,BooleanSupplier cancelled) {
+            return build(target,sampler,sampler.placementColumns(target.getPos(),cancelled),cancelled);
+        }
+        static ProtoChunk build(ProtoChunk target,WorldTerrainSampler sampler,WorldTerrainSampler.Surface[] columns,BooleanSupplier cancelled) {
             var pos=new BlockPos.MutableBlockPos();int min=sampler.minY(),max=sampler.maxY();
             int ox=target.getPos().x()*16,oz=target.getPos().z()*16;
-            var columns=sampler.placementColumns(target.getPos(),cancelled);
             for(int z=0;z<16;z++) for(int x=0;x<16;x++) {
                 if(cancelled.getAsBoolean()) throw new java.util.concurrent.CancellationException();
                 var column=columns[z*16+x];

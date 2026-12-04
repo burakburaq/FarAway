@@ -26,8 +26,13 @@ final class WorldgenProgram {
     private final StringBuilder code=new StringBuilder();
     private final SamplerContext context;
     private int serial;
+    private final boolean surfaceKernel;
 
     WorldgenProgram(DensitySampler.Bound bound) {
+        this(bound,false);
+    }
+    WorldgenProgram(DensitySampler.Bound bound,boolean surfaceKernel) {
+        this.surfaceKernel=surfaceKernel;
         if(net.minecraft.SharedConstants.DEBUG_ENABLE_FARLANDS)throw new UnsupportedOperationException("Farlands debug noise requires CPU");
         context=bound.context();
         String root=node(bound.sampler());
@@ -42,7 +47,24 @@ final class WorldgenProgram {
             StringBuilder main=new StringBuilder("\nvoid main(){uint i=gl_GlobalInvocationID.x;ivec3 size=Pass>=0?LatticeSize[Pass]:Size;uint count=uint(size.x*size.y*size.z);if(i>=count)return;int y=int(i)%size.y;int x=(int(i)/size.y)%size.x;int z=int(i)/(size.x*size.y);ivec3 p;\n");
             for(int stage=0;stage<stages.size();stage++)main.append("if(Pass==").append(stage).append("){p=LatticeOrigin[Pass]+ivec3(x,y,z)*Cell[Pass];Lattice[LatticeOffset[Pass]+int(i)]=").append("stage").append(stage).append("(p);return;}\n");
             main.append("Output[i]=").append("root").append("(Origin+ivec3(x,y,z)*Step);}");
-            source=new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8)+kernels+main;
+            String library=new String(input.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+            if(surfaceKernel){
+                if(!stages.isEmpty())throw new UnsupportedOperationException("Interpolated surface envelope");
+                library=library.replace("#version 430 core","#version 450\n#define SURFACE_VULKAN");
+                source=library+kernels+"""
+                    void main(){
+                        uint i=gl_GlobalInvocationID.x;
+                        if(i>=uint(columns.length()) || i>=uint(bounds.z))return;
+                        ivec2 xz=columns[i];
+                        int lo=bounds.x,hi=bounds.y;
+                        while(hi-lo>1){
+                            int mid=lo+(hi-lo)/2;
+                            if(root(ivec3(xz.x,mid,xz.y))>0.0)lo=mid;else hi=mid;
+                        }
+                        heights[i]=hi;
+                    }
+                    """;
+            }else source=library+kernels+main;
 
         }catch(java.io.IOException failure){throw new IllegalStateException(failure);}
         try{var digest=java.security.MessageDigest.getInstance("SHA-256");digest.update(source.getBytes(java.nio.charset.StandardCharsets.UTF_8));var bytes=java.nio.ByteBuffer.allocate(permutations.length*4);bytes.asIntBuffer().put(permutations);digest.update(bytes.array());key=java.util.HexFormat.of().formatHex(digest.digest());}catch(java.security.NoSuchAlgorithmException impossible){throw new AssertionError(impossible);}
@@ -115,7 +137,7 @@ final class WorldgenProgram {
         else if(type.endsWith("NoiseFunction$ShiftedXzSampler") || type.endsWith("NoiseFunction$ShiftedXyzSampler"))body=noise(value,true);
         else if(type.endsWith("ShiftNoiseFunction$ShiftB$1")) {
             Object noise=get(value,"val$noise");
-            body=noiseBody(noise,"dvec3(p.z,p.x,0)",.25,.25,4f,true);
+            body=noiseBody(noise,"NOISE_POINT(p.z,p.x,0)",.25,.25,4f,true);
         } else if(type.endsWith("SplineFunction$Sampler"))body="return "+splineSampler(get(value,"sampler"))+"(p);";
         else if(type.contains("IntervalSelectFunction$"))body=interval(value,type);
         else throw unsupported(value);
@@ -173,16 +195,17 @@ final class WorldgenProgram {
 
     private String noise(Object v,boolean shifted) {
         Object noise=get(v,"noise");double xs=((Number)get(v,"xzScale")).doubleValue(),ys=((Number)get(v,"yScale")).doubleValue();
-        if(!shifted)return noiseBody(noise,"dvec3(p)",xs,ys,1f,true);
-        String shifts="dvec3("+call(get(v,"shiftX"))+","+(has(v,"shiftY")?call(get(v,"shiftY")):"0.0")+","+call(get(v,"shiftZ"))+")";
-        return noiseBody(noise,"(dvec3(p)*dvec3("+d(xs)+","+d(ys)+","+d(xs)+")+"+shifts+")",1,1,1f,false);
+        if(!shifted)return noiseBody(noise,"NOISE_POINT(p)",xs,ys,1f,true);
+        String shifts="NOISE_POINT("+call(get(v,"shiftX"))+","+(has(v,"shiftY")?call(get(v,"shiftY")):"0.0")+","+call(get(v,"shiftZ"))+")";
+        return noiseBody(noise,"(NOISE_POINT(p)*NOISE_POINT("+d(xs)+","+d(ys)+","+d(xs)+")+"+shifts+")",1,1,1f,false);
     }
     private String noiseBody(Object noise,String point,double xs,double ys,float amplitude,boolean volume) {
         var key=new NoiseKey(noise,xs,ys,amplitude,volume);Integer header=noiseFunctions.get(key);
         if(header==null){var layers=new ArrayList<int[]>();addNoise(layers,noise,xs,ys,amplitude,volume,false);header=table.size();table.add(layers.size());for(int[] layer:layers)for(int item:layer)table.add(item);noiseFunctions.put(key,header);}
         return "return stackNoise("+header+","+point+");";
     }
-    private static int[] layer(int base,double x,double y,float amplitude,boolean volume){long xb=Double.doubleToRawLongBits(x),yb=Double.doubleToRawLongBits(y);return new int[]{base,(int)xb,(int)(xb>>>32),(int)yb,(int)(yb>>>32),Float.floatToRawIntBits(amplitude),volume?1:0};}
+    private long noiseBits(double value){return surfaceKernel?Float.floatToRawIntBits((float)value):Double.doubleToRawLongBits(value);}
+    private int[] layer(int base,double x,double y,float amplitude,boolean volume){long xb=noiseBits(x),yb=noiseBits(y);return new int[]{base,(int)xb,(int)(xb>>>32),(int)yb,(int)(yb>>>32),Float.floatToRawIntBits(amplitude),volume?1:0};}
     private void addNoise(List<int[]> result,Object noise,double xs,double ys,float amp,boolean volume,boolean nested) {
         String type=noise.getClass().getName();
         if(type.startsWith("net.minecraft.world.level.levelgen.synth.NoiseStack")) {
@@ -201,7 +224,7 @@ final class WorldgenProgram {
             result.add(layer(id,xs,ys,amp,volume));
         } else throw unsupported(noise);
     }
-    private void putDouble(double value){long bits=Double.doubleToRawLongBits(value);table.add((int)bits);table.add((int)(bits>>>32));}
+    private void putDouble(double value){long bits=noiseBits(value);table.add((int)bits);table.add((int)(bits>>>32));}
     private String splineSampler(Object sampler) {
         for(Class<?> c=sampler.getClass();c!=null;c=c.getSuperclass())for(Field field:c.getDeclaredFields()) {
             if(Modifier.isStatic(field.getModifiers()))continue;
@@ -235,5 +258,5 @@ final class WorldgenProgram {
     private static boolean has(Object v,String name){try{get(v,name);return true;}catch(UnsupportedOperationException e){return false;}}
     private static UnsupportedOperationException unsupported(Object v){return new UnsupportedOperationException("Unsupported worldgen node: "+v.getClass().getName());}
     private static String f(Object v){return "uintBitsToFloat("+Integer.toUnsignedString(Float.floatToRawIntBits(((Number)v).floatValue()))+"u)";}
-    private static String d(double v){long bits=Double.doubleToRawLongBits(v);return "packDouble2x32(uvec2("+Long.toUnsignedString(bits&0xffffffffL)+"u,"+Long.toUnsignedString(bits>>>32)+"u))";}
+    private String d(double v){if(surfaceKernel)return f(v);long bits=Double.doubleToRawLongBits(v);return "packDouble2x32(uvec2("+Long.toUnsignedString(bits&0xffffffffL)+"u,"+Long.toUnsignedString(bits>>>32)+"u))";}
 }

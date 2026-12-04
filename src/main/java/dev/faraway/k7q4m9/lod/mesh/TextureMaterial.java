@@ -17,9 +17,11 @@ import net.minecraft.util.RandomSource;
 import net.minecraft.util.random.Weighted;
 import net.minecraft.world.level.block.state.BlockState;
 
-/** Compact approximate materials; 255 denotes an untextured legacy vertex. */
+/** Session-local texture IDs. Zero in a GPU appearance means no texture. */
 public final class TextureMaterial {
     public static final int UNKNOWN=80;
+    public static final int MAX_MATERIALS=65_535;
+    public static final int PLANE_MODE_SHIFT=16, PLANE_LEAF_SHIFT=18, PLANE_CANOPY=1<<26;
     private static final int LAVA_SURFACE=81,LAVA_FLOW=82;
     private static final Identifier LAVA_SPRITE=Identifier.withDefaultNamespace("block/lava_still");
     private static final Identifier LAVA_FLOW_SPRITE=Identifier.withDefaultNamespace("block/lava_flow");
@@ -33,24 +35,23 @@ public final class TextureMaterial {
         "crimson_fungus","warped_fungus","nether_quartz_ore","nether_gold_ore","ancient_debris_top","ancient_debris_side"
     };
     private static final String[] WOODS={"oak","spruce","birch","jungle","acacia","dark_oak","mangrove","cherry","pale_oak","bamboo","crimson","warped","poplar"};
-    public static final String[] SPRITES=new String[254];
-    public static final int MATERIAL_UNIFORM_BYTES = (SPRITES.length * 2 + TextureVariantRules.VARIANT_CAPACITY) * 16;
+    private static final String[] SPRITES=new String[80];
     private static final java.util.Map<String,Integer> INDICES=new java.util.HashMap<>();
     private record ModelMaterial(net.minecraft.resources.Identifier sprite,TextureVariantRules.Rule variants) {}
     private static final java.util.Map<ModelMaterial,Integer> MODEL_INDICES=new java.util.HashMap<>();
-    private static final TextureVariantRules.Rule[] VARIANTS=new TextureVariantRules.Rule[SPRITES.length];
+    private static final TextureVariantRules.Rule[] VARIANTS=new TextureVariantRules.Rule[MAX_MATERIALS];
     private static final java.util.Map<Identifier,Integer> SPRITE_INDICES=new java.util.HashMap<>();
     private static final java.util.Set<String> MODEL_WARNINGS=new java.util.HashSet<>();
     private static final java.util.Map<BlockState,int[]> MODEL_STATES=new java.util.HashMap<>();
     private static final java.util.Map<BlockState,Boolean> PLANE_TINTS=new java.util.HashMap<>();
-    private static final net.minecraft.resources.Identifier[] MODEL_SPRITES=new net.minecraft.resources.Identifier[254];
+    private static final net.minecraft.resources.Identifier[] MODEL_SPRITES=new net.minecraft.resources.Identifier[MAX_MATERIALS];
     private static int nextModel=LAVA_FLOW+1,revision;
     private static volatile boolean netherMaterials;
-    private static final java.util.concurrent.atomic.AtomicReferenceArray<BlockState> REPRESENTATIVES=new java.util.concurrent.atomic.AtomicReferenceArray<>(254);
+    private static final java.util.concurrent.atomic.AtomicReferenceArray<BlockState> REPRESENTATIVES=new java.util.concurrent.atomic.AtomicReferenceArray<>(MAX_MATERIALS);
     public static synchronized BlockState stateForMaterial(int material) {
         if(material<0||material>=REPRESENTATIVES.length())return null;
         if(REPRESENTATIVES.get(material)!=null)return REPRESENTATIVES.get(material);
-        if(material==254 || material==UNKNOWN)return null;
+        if(material==UNKNOWN || material>=SPRITES.length && material!=LAVA_SURFACE && material!=LAVA_FLOW)return null;
         return switch(material){case 0->net.minecraft.world.level.block.Blocks.GRASS_BLOCK.defaultBlockState();case 1->net.minecraft.world.level.block.Blocks.SAND.defaultBlockState();case 2->net.minecraft.world.level.block.Blocks.STONE.defaultBlockState();case 3->net.minecraft.world.level.block.Blocks.SNOW_BLOCK.defaultBlockState();case 4->net.minecraft.world.level.block.Blocks.TERRACOTTA.defaultBlockState();case 81,82->net.minecraft.world.level.block.Blocks.LAVA.defaultBlockState();default->{String name=SPRITES[material];var block=BuiltInRegistries.BLOCK.getValue(Identifier.withDefaultNamespace(name));yield block==null||block==net.minecraft.world.level.block.Blocks.AIR?null:block.defaultBlockState();}};
     }
     static {
@@ -172,19 +173,22 @@ public final class TextureMaterial {
     }
 
     public static int lavaSurface() { return LAVA_SURFACE; }
-    public static synchronized int planeWater() {
-        int material=registerModelSprite(Identifier.withDefaultNamespace("block/water_still"),TextureVariantRules.Rule.NONE);
-        return material==UNKNOWN?0:material|(3<<8);
+    public static synchronized int planeWaterMaterial() {
+        return registerModelSprite(Identifier.withDefaultNamespace("block/water_still"),TextureVariantRules.Rule.NONE);
+    }
+    public static int planeWater() {
+        int material=planeWaterMaterial();
+        return material==UNKNOWN?0:material|(3<<PLANE_MODE_SHIFT);
     }
     /** Mode 0: baked fallback, 1: untinted, 2: tinted cutout, 3: opaque LOD water. */
     public static synchronized int planeSurface(BlockState state,int fallback) {
         if(state==null) {
-            if(fallback==UNKNOWN || fallback<0 || fallback>=SPRITES.length)return 0;
-            return fallback|((fallback==0?2:1)<<8);
+            if(fallback==UNKNOWN || fallback<0 || fallback>=MAX_MATERIALS)return 0;
+            return fallback|((fallback==0?2:1)<<PLANE_MODE_SHIFT);
         }
         int material=block(state,3);
         if(material==UNKNOWN)return 0;
-        if(state.is(net.minecraft.world.level.block.Blocks.GRASS_BLOCK))return material|(2<<8);
+        if(state.is(net.minecraft.world.level.block.Blocks.GRASS_BLOCK))return material|(2<<PLANE_MODE_SHIFT);
         // Non-grass tinted models need a dedicated tint source, not their map color.
         boolean tinted=PLANE_TINTS.computeIfAbsent(state,s -> {
             var client=net.minecraft.client.Minecraft.getInstance();
@@ -192,7 +196,7 @@ public final class TextureMaterial {
             var faces=TextureVariantRules.quads(client.getModelManager().getBlockStateModelSet().get(s));
             return faces[3]!=null && faces[3].materialInfo().tintIndex()>=0;
         });
-        return tinted?0:material|(1<<8);
+        return tinted?0:material|(1<<PLANE_MODE_SHIFT);
     }
     public static int lavaFace(int face,boolean source) { return face==3 && source?LAVA_SURFACE:LAVA_FLOW; }
 
@@ -228,34 +232,47 @@ public final class TextureMaterial {
         return rule;
     }
 
-    public static synchronized void writeTextureVariants(java.nio.ByteBuffer data) {
-        var choices = new java.util.ArrayList<TextureVariantRules.Choice>();
-        var offsets = new java.util.HashMap<java.util.List<TextureVariantRules.Choice>, Integer>();
-        for (int material = 0; material < SPRITES.length; material++) {
-            var rule = materialVariants(material);
-            var variants = rule.choices();
-            Integer offset = offsets.get(variants);
-            if (!variants.isEmpty() && offset == null && choices.size() + variants.size() <= TextureVariantRules.VARIANT_CAPACITY) {
-                offset = choices.size();
-                offsets.put(variants, offset);
-                choices.addAll(variants);
-            }
-            if (offset == null) {
-                data.putInt(0).putInt(0).putInt(0).putInt(0);
-            } else {
-                data.putInt(offset).putInt(variants.size()).putInt(variants.getLast().endWeight()).putInt(rule.faceMask());
-            }
+    public record GpuTable(int revision,byte[] data) {}
+
+    /** One RGBA32UI texel for the header, then two per material and one per variant. */
+    public static synchronized GpuTable gpuTable(TextureAtlas atlas) {
+        int count=nextModel;
+        int materialCapacity=Math.max(512,Integer.highestOneBit(count-1)<<1);
+        int variantStart=1+materialCapacity*2;
+        var choices=new ArrayList<TextureVariantRules.Choice>();
+        var offsets=new java.util.HashMap<List<TextureVariantRules.Choice>,Integer>();
+        var variants=new int[count*4];
+        for(int material=0;material<count;material++) {
+            var rule=materialVariants(material);
+            if(rule.choices().isEmpty())continue;
+            int offset=offsets.computeIfAbsent(rule.choices(),entries -> {
+                int index=variantStart+choices.size();
+                choices.addAll(entries);
+                return index;
+            });
+            int i=material*4;
+            variants[i]=offset;
+            variants[i+1]=rule.choices().size();
+            variants[i+2]=rule.choices().getLast().endWeight();
+            variants[i+3]=rule.faceMask();
         }
-        for (var choice : choices) {
-            data.putInt(choice.transforms()).putInt(choice.endWeight()).putInt(0).putInt(0);
+        var data=java.nio.ByteBuffer.allocate((variantStart+choices.size())*16).order(java.nio.ByteOrder.nativeOrder());
+        data.putInt(count).position(16);
+        for(int material=0;material<count;material++) {
+            var sprite=atlas.getSprite(sprite(material));
+            data.putFloat(sprite.getU0()).putFloat(sprite.getV0()).putFloat(sprite.getU1()).putFloat(sprite.getV1());
+            for(int lane=0;lane<4;lane++)data.putInt(variants[material*4+lane]);
         }
-        while (data.hasRemaining()) data.putInt(0);
+        data.position(variantStart*16);
+        for(var choice:choices)data.putInt(choice.transforms()).putInt(choice.endWeight()).putLong(0);
+        return new GpuTable(revision,data.array());
     }
+
     public static synchronized int revision() { return revision; }
     public static synchronized net.minecraft.resources.Identifier sprite(int index) {
         if(index==LAVA_SURFACE) return LAVA_SPRITE;
         if(index==LAVA_FLOW) return LAVA_FLOW_SPRITE;
-        return MODEL_SPRITES[index]!=null?MODEL_SPRITES[index]:net.minecraft.resources.Identifier.withDefaultNamespace("block/"+SPRITES[index]);
+        return MODEL_SPRITES[index]!=null?MODEL_SPRITES[index]:net.minecraft.resources.Identifier.withDefaultNamespace("block/"+(index<SPRITES.length?SPRITES[index]:"stone"));
     }
     public static synchronized void beginWorld(boolean nether) {
         netherMaterials=nether;

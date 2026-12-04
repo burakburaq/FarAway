@@ -28,6 +28,8 @@ public final class DiagnosticsCommands {
     private int hudFrameCount,hudFrameNext;
     private long previousHudFrame,previousHudEpoch;
     private int smokePhase;
+    private static final int THROUGHPUT_SECONDS=Math.max(1,Integer.getInteger("faraway.throughputSeconds",180));
+    private int[] uniqueUploadsByLod;
     private boolean openLodSettings;
     private long smokePhaseStart;
     private String activeCaptureId="";
@@ -102,7 +104,7 @@ public final class DiagnosticsCommands {
                 for(int i=Math.max(0,frameTimes.length-count);i<frameTimes.length;i++)worst+=frameTimes[i];
                 String low=worst>0?Long.toString(Math.round(1e9*count/worst)):"--";
                 left.add(new HudLine("FPS:"+fps+", 1%:"+low));left.add(new HudLine(String.format(locale,"Mem: %.1f/%.1fG",used/1073741824.0,maximum/1073741824.0)));
-                left.add(new HudLine("VRAM: "+resource.gpuBytes()/1048576+"/"+Math.round(settings.vramGiB()*1024)+"M"));left.add(new HudLine(""));left.add(new HudLine("Workers: "+workers+"/"+workerLimit));left.add(new HudLine(""));
+                left.add(new HudLine("VRAM: "+resource.gpuBytes()/1048576+(settings.limitVram()?"/"+Math.round(settings.vramGiB()*1024)+"M":"M")));left.add(new HudLine(""));left.add(new HudLine("Workers: "+workers+"/"+workerLimit));left.add(new HudLine(""));
             }
             var triangleMode=settings.triangleHudMode();
             if((settings.enabled()||settings.renderTiles())&&triangleMode!=LodSettings.TriangleHudMode.OFF){
@@ -327,15 +329,27 @@ public final class DiagnosticsCommands {
         }
         long seconds=(now-smokePhaseStart)/1_000_000_000L;
         if(Boolean.getBoolean("faraway.throughput")) {
+            if(!client.level.dimension().equals(net.minecraft.world.level.Level.OVERWORLD)){
+                FarAwayClient.LOGGER.error("Throughput benchmark requires an Overworld save");
+                smokePhase=5;
+                client.stop();
+                return;
+            }
             if(smokePhase==1 && seconds>=5) {
+                preview.startThroughputCapture();
                 session.startCoverage(client,LodSettings.MAX_RENDER_DISTANCE);
                 startCapture(client,now);
                 smokePhaseStart=now;
                 smokePhase=2;
-            } else if(smokePhase==2 && seconds>=60) {
-                save(client,recorder.stop(),"throughput-60s");
+            } else if(smokePhase==2 && seconds>=THROUGHPUT_SECONDS) {
+                uniqueUploadsByLod=preview.finishThroughputCapture();
+                FarAwayClient.LOGGER.info("Throughput benchmark: elapsedMs={} uniqueUploads={} byLod={} dimension={} position={}",
+                    (now-smokePhaseStart)/1_000_000,java.util.Arrays.stream(uniqueUploadsByLod).sum(),java.util.Arrays.toString(uniqueUploadsByLod),
+                    client.level.dimension().identifier(),client.player.position());
+                FarAwayClient.LOGGER.info("Throughput generation stats: {}",preview.status());
+                save(client,recorder.stop(),"throughput-"+THROUGHPUT_SECONDS+"s");
                 smokePhase=5;
-                client.stop();
+                net.minecraft.client.Screenshot.grab(client.gameDirectory,client.gameRenderer.mainRenderTarget(),message->client.execute(client::stop));
             }
             return;
         }
@@ -376,11 +390,20 @@ public final class DiagnosticsCommands {
         values.put("sourceSha256",build.sourceSha256());
         values.put("spacingBlocks",TileKey.WORLD?"dynamic:1..262144":"16");
         values.put("lodSamplePixels",Double.toString(LodSettings.get().samplePixels()));
+        if(Boolean.getBoolean("faraway.throughput")) {
+            var server=client.getSingleplayerServer();
+            if(server!=null)values.put("seed",Long.toString(server.overworld().getSeed()));
+            values.put("exactSeedSurface",Boolean.toString(Boolean.getBoolean("faraway.exactSeedSurface")));
+            values.put("minLod",Integer.toString(LodSettings.get().minLodVisible()));
+            values.put("maxLod",Integer.toString(LodSettings.get().maxLodVisible()));
+            values.put("lodRadiusChunks",Integer.toString(LodSettings.MAX_RENDER_DISTANCE));
+            if(uniqueUploadsByLod!=null)values.put("uniqueUploadsByLod",java.util.Arrays.toString(uniqueUploadsByLod));
+        }
         values.put("tileCells","32");
         values.put("tileBudget","4096");
         values.put("sampler","vanilla-26.3-early-surface-1");
         values.put("batchProbe",Boolean.toString(Boolean.getBoolean("faraway.batchProbe")));
-        values.put("gpuBudgetBytes",Long.toString(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveVramGiB())));
+        values.put("gpuBudgetBytes",Long.toString(LodSettings.get().vramBudgetBytes()));
         values.put("farawayHeapBudgetBytes",Long.toString(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveHeapGiB())));
         values.put("resultBudgetBytes",Long.toString(Math.max(512L*1024,Math.min(32L*1024*1024,dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveHeapGiB())/8))));
         values.put("uploadBudgetNs","1000000");

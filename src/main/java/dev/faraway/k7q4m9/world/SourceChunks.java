@@ -17,6 +17,7 @@ public final class SourceChunks implements AutoCloseable {
     private record Slot(long revision,CompletableFuture<ExistingTreeBlocks> result) {}
     private final WorldDefinition world;
     public final ExistingTreeBlocks.Storage blocks;
+    public final ExistingTreeBlocks.Storage trees;
     private final Path directory;
     private final AtomicBoolean queued=new AtomicBoolean();
     private final AtomicLong metadataVersion=new AtomicLong();
@@ -28,7 +29,9 @@ public final class SourceChunks implements AutoCloseable {
     private final LinkedHashMap<Long,Slot> snapshots=new LinkedHashMap<>(64,.75f,true);
     private final Map<Long,CompletableFuture<BitSet>> headers=new HashMap<>();
     public SourceChunks(WorldDefinition world){
-        this.world=world;blocks=new ExistingTreeBlocks.Storage(world,true);
+        this.world=world;
+        blocks=new ExistingTreeBlocks.Storage(world,world.surfaceOnlyOverworld()?ExistingTreeBlocks.Contents.SURFACE:ExistingTreeBlocks.Contents.VOLUME);
+        trees=world.surfaceOnlyOverworld()?new ExistingTreeBlocks.Storage(world):blocks;
         directory=DimensionType.getStorageFolder(world.sourceLevel().dimension(),world.sourceLevel().getServer().getWorldPath(LevelResource.ROOT)).resolve("region");
         refresh();
     }
@@ -65,8 +68,7 @@ public final class SourceChunks implements AutoCloseable {
         refresh();await(firstLoaded);var inventory=await(files);long chunk=ChunkPos.pack(x>>4,z>>4),region=ChunkPos.pack(x>>9,z>>9);
         if(!loaded.contains(chunk)){
             if(!inventory.contains(region))return null;
-            CompletableFuture<BitSet> header;synchronized(this){header=headers.computeIfAbsent(region,key->CompletableFuture.supplyAsync(()->readHeader(directory.resolve("r."+(x>>9)+"."+(z>>9)+".mca")),Util.backgroundExecutor().forName("FarAway region headers")));}
-            if(!await(header).get(((z>>4)&31)*32+((x>>4)&31)))return null;
+            if(!await(header(region)).get(((z>>4)&31)*32+((x>>4)&31)))return null;
         }
         long revision=revision();Slot slot;
         synchronized(this){slot=snapshots.get(chunk);if(slot==null||slot.revision()!=revision){int ox=(x>>4)*16,oz=(z>>4)*16;slot=new Slot(revision,blocks.captureAsync(ox,oz,ox+15,oz+15,()->closed));snapshots.put(chunk,slot);var it=snapshots.entrySet().iterator();while(snapshots.size()>512&&it.hasNext())if(it.next().getValue().result().isDone())it.remove();}}
@@ -74,6 +76,33 @@ public final class SourceChunks implements AutoCloseable {
     }
     public boolean possible(TileKey tile){
         return possible(tile.originX()-tile.spacing(),tile.originZ()-tile.spacing(),tile.originX()+tile.blocks(),tile.originZ()+tile.blocks());
+    }
+    private synchronized CompletableFuture<BitSet> header(long region){
+        return headers.computeIfAbsent(region,key->{
+            var pos=ChunkPos.unpack(key);
+            var path=directory.resolve("r."+pos.x()+"."+pos.z()+".mca");
+            return CompletableFuture.supplyAsync(()->readHeader(path),Util.backgroundExecutor().forName("FarAway region headers"));
+        });
+    }
+    /** Small decoration footprints need chunk-level presence even in partially explored regions. */
+    public boolean containsChunks(int minX,int minZ,int maxX,int maxZ){
+        if(!possible(minX,minZ,maxX,maxZ))return false;
+        await(firstLoaded);
+        var inventory=await(files);
+        int x0=minX>>4,z0=minZ>>4,x1=maxX>>4,z1=maxZ>>4;
+        var live=loaded;
+        for(int rz=z0>>5;rz<=(z1>>5);rz++){
+            for(int rx=x0>>5;rx<=(x1>>5);rx++){
+                long region=ChunkPos.pack(rx,rz);
+                var saved=inventory.contains(region)?await(header(region)):null;
+                for(int z=Math.max(z0,rz*32);z<=Math.min(z1,rz*32+31);z++){
+                    for(int x=Math.max(x0,rx*32);x<=Math.min(x1,rx*32+31);x++){
+                        if(live.contains(ChunkPos.pack(x,z)) || (saved!=null && saved.get((z&31)*32+(x&31))))return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
     public boolean possible(int x0,int z0,int x1,int z1){
         refresh();var inventory=files;if(!firstLoaded.isDone()||inventory==null||!inventory.isDone())return true;
@@ -88,5 +117,5 @@ public final class SourceChunks implements AutoCloseable {
         catch(java.io.IOException ignored){}return bits;
     }
     private static <T> T await(CompletableFuture<T> result){CachePause.waitFor(result);return dev.faraway.k7q4m9.diagnostics.WorldgenProfiler.await(result::join);}
-    public void close(){closed=true;blocks.clear();firstLoaded.completeExceptionally(new CancellationException());synchronized(this){snapshots.clear();headers.clear();}}
+    public void close(){closed=true;blocks.clear();if(trees!=blocks)trees.clear();firstLoaded.completeExceptionally(new CancellationException());synchronized(this){snapshots.clear();headers.clear();}}
 }

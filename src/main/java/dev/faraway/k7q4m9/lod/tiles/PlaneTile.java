@@ -13,16 +13,39 @@ import dev.faraway.k7q4m9.lod.mesh.SurfaceAppearance;
 public record PlaneTile(TileKey key,int planeY,int side,byte[] rgba,Materials materials) {
     public PlaneTile(TileKey key,int planeY,int side,byte[] rgba) {this(key,planeY,side,rgba,null);}
     /** Runtime-only palette; disk entries retain canonical samples, never atlas material IDs. */
-    public record Materials(byte[] ids,int[] palette,int bits,int[] canopyTints,SurfaceAppearance.Grid appearance) {
+    public record Materials(byte[] ids,int[] palette,int bits,int[] canopyTints,SurfaceAppearance.Grid appearance,int[] waterBed) {
+        public Materials(byte[] ids,int[] palette,int bits,int[] canopyTints,SurfaceAppearance.Grid appearance){
+            this(ids,palette,bits,canopyTints,appearance,new int[0]);
+        }
         public Materials(byte[] ids,int[] palette,int bits){this(ids,palette,bits,new int[0],SurfaceAppearance.Grid.EMPTY);}
         public Materials(byte[] ids,int[] palette,int bits,int[] canopyTints){this(ids,palette,bits,canopyTints,SurfaceAppearance.Grid.EMPTY);}
         public Materials {
             if(bits!=0 && bits!=8 && bits!=16 || palette.length<1 || palette.length>65536)
                 throw new IllegalArgumentException("Invalid plane material palette");
         }
-        public long bytes(){return ids.length+4L*(palette.length+canopyTints.length)+appearance.bytes();}
+        public long bytes(){return ids.length+4L*(palette.length+canopyTints.length+waterBed.length)+appearance.bytes();}
     }
     public long bytes(){return rgba.length+(materials==null?0:materials.bytes());}
+    /** One word per wet plane sample: depth in the high byte and ground color in RGB. */
+    public PlaneTile withWaterBed(SurfaceSample[] samples,boolean enabled,BooleanSupplier cancelled) {
+        if(!enabled && materials.waterBed().length==0)return this;
+        int[] bed=new int[0];
+        if(enabled) {
+            int stride=side+2;
+            for(int z=0;z<side;z++)for(int x=0;x<side;x++) {
+                if(cancelled.getAsBoolean())throw new java.util.concurrent.CancellationException();
+                var sample=samples[(z+1)*stride+x+1];
+                if(!sample.water())continue;
+                if(bed.length==0)bed=new int[side*side];
+                int depth=Math.clamp(sample.waterTopY()-sample.terrainTopY(),1,255);
+                bed[z*side+x]=(depth<<24)|(sample.color()&0xffffff);
+            }
+        }
+        var appearance=materials;
+        return new PlaneTile(key,planeY,side,rgba,new Materials(appearance.ids(),appearance.palette(),appearance.bits(),
+            appearance.canopyTints(),appearance.appearance(),bed));
+    }
+
     /** Reconstruct from cached samples on a worker, without resampling terrain. */
     public PlaneTile withMaterials(SurfaceSample[] samples,BooleanSupplier cancelled) {
         return withMaterials(samples,null,false,cancelled);
@@ -56,7 +79,7 @@ public record PlaneTile(TileKey key,int planeY,int side,byte[] rgba,Materials ma
                     int leaf=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.leafForLog(profile.logMaterial());
                     int stepY=Math.min(key.spacing(),4),top=sample.terrainTopY()+VegetationField.height(sampler.seed(),key.originX()+x*key.spacing(),key.originZ()+z*key.spacing(),profile);
                     canopyY[cell]=-Math.floorDiv(-top,stepY)*stepY;
-                    descriptor=ground|(leaf<<16)|(1<<24);
+                    descriptor=ground|(leaf<<dev.faraway.k7q4m9.lod.mesh.TextureMaterial.PLANE_LEAF_SHIFT)|dev.faraway.k7q4m9.lod.mesh.TextureMaterial.PLANE_CANOPY;
                     canopyTints[cell*2]=sample.color()&0xffffff;
                     canopyTints[cell*2+1]=(VegetationField.foliageTint(profile,sample.foliageColor())&0xffffff)|((int)Math.round(coverage*255)<<24);
                 }else if(sampler!=null || rgb==(sample.color()&0xffffff))
@@ -108,19 +131,39 @@ public record PlaneTile(TileKey key,int planeY,int side,byte[] rgba,Materials ma
     public static boolean usePlane(TileKey key,int seaLevel,SurfaceSample[] samples,int threshold) {
         return usePlaneForMaximum(key,seaLevel,maxSurfaceY(key,seaLevel,samples),threshold);
     }
-    /** Maximum over the tile interior, excluding the neighbour halo. */
     public static int maxSurfaceY(TileKey key,int seaLevel,SurfaceSample[] samples) {
-        int side=key.blocks()/key.spacing(),stride=side+2,max=seaLevel;
+        return surfaceHeights(key,seaLevel,samples).maximumY();
+    }
+
+    public record SurfaceHeights(int seaLevel,int maximumY,int maximumDeviation) {
+        public int deviation(boolean transparentWater) {
+            return transparentWater?maximumDeviation:maximumY-seaLevel;
+        }
+    }
+
+    /** Measures the tile interior, excluding its neighbour halo. */
+    public static SurfaceHeights surfaceHeights(TileKey key,int seaLevel,SurfaceSample[] samples) {
+        int side=key.blocks()/key.spacing(),stride=side+2,maximumY=seaLevel,maximumDeviation=0;
         if(samples.length!=stride*stride) throw new IllegalArgumentException("Invalid surface grid size");
         for(int z=0;z<side;z++) for(int x=0;x<side;x++) {
             var sample=samples[(z+1)*stride+x+1];
-            max=Math.max(max,sample.terrainTopY());
-            if(sample.water()) max=Math.max(max,sample.waterTopY());
+            int terrainY=sample.terrainTopY();
+            maximumY=Math.max(maximumY,terrainY);
+            if(sample.terrain()) maximumDeviation=Math.max(maximumDeviation,Math.abs(terrainY-seaLevel));
+            if(sample.water()) {
+                maximumY=Math.max(maximumY,sample.waterTopY());
+                maximumDeviation=Math.max(maximumDeviation,sample.waterTopY()-seaLevel);
+            }
         }
-        return max;
+        return new SurfaceHeights(seaLevel,maximumY,maximumDeviation);
     }
+
     public static boolean usePlaneForMaximum(TileKey key,int seaLevel,int maxSurfaceY,int threshold) {
-        return (long)key.spacing()*1000L>(long)threshold*((long)(maxSurfaceY-seaLevel)*1000L+111L);
+        return usePlaneForDeviation(key,maxSurfaceY-seaLevel,threshold);
+    }
+
+    static boolean usePlaneForDeviation(TileKey key,int deviation,int threshold) {
+        return (long)key.spacing()*1000L>(long)threshold*((long)deviation*1000L+111L);
     }
     private static int color(SurfaceGridSampler sampler,TileKey key,int x,int z,SurfaceSample sample,boolean trees) {
         if(sample.water())return sample.waterColor();

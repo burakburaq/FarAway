@@ -206,6 +206,7 @@ final class NoiseColumns {
         private BlockState surface;
 
         void reset(int startY) { y=startY; waterY=0; wet=false; surface=null; }
+        void skipTo(int nextY) { y=nextY; }
 
         @Override public boolean test(BlockState state) {
             int currentY=y--;

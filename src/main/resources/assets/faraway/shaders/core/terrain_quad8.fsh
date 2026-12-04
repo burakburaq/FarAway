@@ -18,6 +18,8 @@ layout(location=4) flat in vec4 quadInfo;
 layout(location=6) flat in uint quadFace;
 layout(location=7) flat in uvec2 quadTint;
 layout(location=8) in vec2 quadTintUv;
+layout(location=9) flat in int quadMaterial;
+layout(location=10) in float fogDeltaY;
 uniform usamplerBuffer QuadColors;
 layout(location = 0) out vec4 fragColor;
 #ifdef FARAWAY_QUAD_SURFACES
@@ -71,7 +73,7 @@ void main() {
             adjacent[axis] = positive ? 1 : -1;
         }
     }
-    int material = int(round(surfaceTint.a * 255.0)) - 1;
+    int material = quadMaterial;
     if (TextureMat[0].y < 0.5) {
         ivec2 owner = quadOriginChunks + localChunk;
         if (CoverageOrigin.w != 0) {
@@ -95,14 +97,22 @@ void main() {
     if(TextureMat[2].y>1.5) { fragColor=vec4(surfaceTint.rgb,1.0); return; }
     if(TextureMat[2].y>0.5) { int c=int(quadInfo.z); fragColor=vec4(float((c>>16)&255),float((c>>8)&255),float(c&255),255.0)/255.0; return; }
     if(quadSurface.w!=0u){
+        uint bed=farawayPlaneWaterBed(tilePosition);
+        if((quadSurface.w==3u||bed!=0u)&&farawayWaterSeamReplaces(worldChunk,tilePosition))discard;
         vec4 sampled=farawayQuadSurface(material,surfaceTint.rgb,tilePosition,dx,dy);
-        if(sampled.a<0.1)discard;
+        if(bed!=0u){
+            fragColor=vec4(farawayApplyFog(farawayCompositePlaneWater(sampled,bed),cameraDelta,fogDeltaY),1.0);
+            return;
+        }
+        if(quadSurface.w==3u?sampled.a<=0.0:sampled.a<0.1)discard;
         int lightingMaterial=quadSurface.w==2u?farawayPlaneLightingMaterial(tilePosition):material;
-        fragColor=farawayFinishSurface(sampled.rgb,cameraDelta,lightingMaterial);return;
+        fragColor=farawayFinishSurface(sampled.rgb,cameraDelta,fogDeltaY,lightingMaterial);
+        if(quadSurface.w==3u)fragColor.a=sampled.a;
+        return;
     }
     vec3 tint=surfaceTint.rgb;
     if(material==0&&quadFace==3u)tint=farawayGrassTint(tint,tilePosition);
     vec4 sampled=farawayMaterialColor(material,tint,surfacePosition,quadOriginChunks,quadFace,dx,dy,false);
     if(sampled.a<0.1)discard;
-    fragColor=farawayFinishSurface(sampled.rgb,cameraDelta,material);
+    fragColor=farawayFinishSurface(sampled.rgb,cameraDelta,fogDeltaY,material,farawaySubmergedSkyLight(surfacePosition,quadFace));
 }

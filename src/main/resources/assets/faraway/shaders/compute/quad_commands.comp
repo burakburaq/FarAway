@@ -9,7 +9,7 @@ layout(std430,binding=1) readonly buffer States {uvec4 S[];};
 layout(std430,binding=2) readonly buffer Visibility {uint Visible[];};
 layout(std430,binding=3) readonly buffer Tiles {uvec4 T[];};
 layout(std430,binding=4) writeonly buffer Commands {uint Words[];};
-uniform int Count,Capacity,UseHiZ,CullFaces,Paint,Mode,TileStride;
+uniform int Count,Capacity,UseHiZ,CullFaces,Paint,Mode,TileStride,WaterPass;
 uniform ivec3 SelectionOrigin;
 uniform vec3 SelectionFraction;
 void command(uint at,uint count,uvec4 draw){if(Mode==0){Words[at]=6u;Words[at+1u]=count;Words[at+2u]=0u;Words[at+3u]=0u;Words[at+4u]=draw.x;}else{Words[at]=count;Words[at+1u]=1u;Words[at+2u]=draw.x;Words[at+3u]=Mode==1?draw.w:0u;if(Mode==1)Words[at+4u]=0u;}}
@@ -19,6 +19,10 @@ void main(){uint i=gl_GlobalInvocationID.x;if(i>=uint(Count))return;Group g=G[i]
  if(tileStride==2u)camera.y+=float(int(tile.z));else camera-=uintBitsToFloat(T[g.draw.z*tileStride+2u].yzw);
  float distance=dot(g.plane.xyz,camera);float margin=max(0.0001,max(abs(distance),abs(g.plane.w))*0.000000477);
  bool selected=state.x!=0u && (Mode!=0||g.draw.w==T[g.draw.z*tileStride+1u].w) && (CullFaces==0||distance>=g.plane.w-margin);
+ if(Mode==0&&tileStride==6u&&WaterPass!=2) {
+     bool water=T[g.draw.z*tileStride+3u].w==3u;
+     selected=selected && water==(WaterPass==1);
+ }
  bool hidden=UseHiZ!=0&&state.y!=0xffffffffu&&Visible[state.y]==0u;
  uint n=selected?g.draw.y:0u;
  uint stride=Mode==2?4u:5u;

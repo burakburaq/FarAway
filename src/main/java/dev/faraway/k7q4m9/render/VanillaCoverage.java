@@ -26,6 +26,9 @@ public final class VanillaCoverage {
     private final LongOpenHashSet columns=new LongOpenHashSet();
     private final LinkedHashMap<Long,Surface> surfaces=new LinkedHashMap<>(256,.75f,true);
     private final int[] bits=new int[WORDS],seamBits=new int[WORDS];
+    private final int[] publishedSurfaceBits=new int[WORDS];
+    private int publishedOriginX,publishedOriginZ;
+    private java.util.Set<Long> publishedSurface=java.util.Set.of();
     private final ByteBuffer upload=ByteBuffer.allocate(BYTES).order(ByteOrder.nativeOrder());
     private int originX,originZ,ready;
     private final int[] sectionBits=new int[SECTION_WORDS];
@@ -36,6 +39,21 @@ public final class VanillaCoverage {
 
     public void reset() { surfaces.clear(); columns.clear(); Arrays.fill(bits,0); Arrays.fill(sectionBits,0); volume=false; ready=0; }
     public int readyColumns() { return ready; }
+
+    java.util.Set<Long> surfaceColumns() {
+        if(publishedOriginX==originX && publishedOriginZ==originZ && Arrays.equals(publishedSurfaceBits,bits))
+            return publishedSurface;
+        publishedOriginX=originX;
+        publishedOriginZ=originZ;
+        System.arraycopy(bits,0,publishedSurfaceBits,0,WORDS);
+        var current=new java.util.HashSet<Long>();
+        for(int i=0;i<WORDS;i++)for(int word=bits[i];word!=0;word&=word-1) {
+            int index=i*32+Integer.numberOfTrailingZeros(word);
+            current.add(ChunkPos.pack(originX+index%WIDTH,originZ+index/WIDTH));
+        }
+        if(!current.equals(publishedSurface))publishedSurface=java.util.Set.copyOf(current);
+        return publishedSurface;
+    }
     private boolean ready(int x,int z) {
         int mx=x-originX,mz=z-originZ;
         if(mx<0 || mz<0 || mx>=WIDTH || mz>=WIDTH) return false;

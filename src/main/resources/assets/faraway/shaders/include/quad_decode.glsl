@@ -16,6 +16,8 @@ layout(location=5) flat out uvec4 quadSurface;
 layout(location=6) flat out uint quadFace;
 layout(location=7) flat out uvec2 quadTint;
 layout(location=8) out vec2 quadTintUv;
+layout(location=9) flat out int quadMaterial;
+layout(location=10) out float fogDeltaY;
 const ivec3 corners[24]=ivec3[24](
  ivec3(0,0,1),ivec3(0,1,1),ivec3(0,0,0),ivec3(0,1,0),
  ivec3(1,0,0),ivec3(1,1,0),ivec3(1,0,1),ivec3(1,1,1),
@@ -50,6 +52,7 @@ void decode(uvec2 q){
  }
  uvec2 description=texelFetch(QuadAppearances,int(appearance.x+(q.y>>16u))).xy;
  uint color=texelFetch(QuadColors,int(appearance.y+(description.x&0x1fffffffu)+((description.x&0x80000000u)!=0u?uint(corner):0u))).x;vertexColor=vec4(float(color&255u),float((color>>8u)&255u),float((color>>16u)&255u),float(color>>24u))/255.0;
+ quadMaterial=int(description.y)-1;
  uint shadeMode=(description.x>>29u)&3u;vertexColor.rgb=farawayShadeTint(vertexColor.rgb,uint(face),shadeMode);quadFace=uint(face);
  quadTint=uvec2(appearance.y+(description.x&0x1fffffffu),0u);quadTintUv=vec2(0.0);
  if(clipping&&(description.x&0x80000000u)!=0u){
@@ -59,6 +62,7 @@ void decode(uvec2 q){
  }
  vec3 relativeOrigin=vec3(ivec3(int(tile.x),int(tile.z),int(tile.y))-RasterOrigin.xyz)-CameraFraction.xyz;
  vec3 relative=relativeOrigin+fraction+local;
+ fogDeltaY=relative.y;
  gl_Position=valid?ProjMat*ModelViewMat*vec4(relative,1.0):vec4(0.0,0.0,0.0,1.0);
  tilePosition=local.xz+sourceOffset;surfacePosition=vec3(tilePosition.x,local.y+float(int(tile.z))+fraction.y,tilePosition.y);
  quadOriginChunks=ivec2(source.xy)/16;

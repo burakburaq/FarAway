@@ -21,13 +21,14 @@ import net.minecraft.world.phys.shapes.VoxelShape;
 
 /** Vertical joins at the outside perimeter of the currently drawable vanilla chunks. */
 final class VanillaSeamMesh {
+    static final int VERTEX_BYTES=20;
     private static final int SURFACE_DEPTH=16;
     private final List<VanillaCoverage.Edge> pending;
     private final LongOpenHashSet patchedChunks=new LongOpenHashSet();
     private final int originX,originZ;
     private final int minOutsideX,minOutsideZ,maxOutsideX,maxOutsideZ;
     private final ByteArrayOutputStream out=new ByteArrayOutputStream();
-    private final ByteBuffer vertex=ByteBuffer.allocate(16).order(ByteOrder.nativeOrder());
+    private final ByteBuffer vertex=ByteBuffer.allocate(VERTEX_BYTES).order(ByteOrder.nativeOrder());
 
     VanillaSeamMesh(List<VanillaCoverage.Edge> edges) {
         pending=new ArrayList<>(edges);
@@ -70,7 +71,7 @@ final class VanillaSeamMesh {
                 int x=startX+stepX*i,z=startZ+stepZ*i;
                 int sampleX=x+(edge.dx()<0?-1:0),sampleZ=z+(edge.dz()<0?-1:0);
                 int along=i;
-                int lodAppearance=surface.appearance(sampleX,sampleZ);
+                long lodAppearance=surface.appearance(sampleX,sampleZ,faceIndex^1);
                 boolean water=(lodAppearance>>>24)==0;
                 int lodY=surface.height(sampleX,sampleZ);
                 addColumn(x,z,edge.face(),lodY,edge.height(i),
@@ -80,11 +81,11 @@ final class VanillaSeamMesh {
                             state.canOcclude()?state.getFaceOcclusionShape(edge.face()):Shapes.empty();
                         if(shape.isEmpty()) return state.getFluidState().isEmpty()?Face.AIR:Face.FLUID;
                         // Only the exposed side above the LOD surface needs a vanilla material.
-                        int appearance=0;
+                        long appearance=0;
                         if(y>=lodY && !colored) {
                             int material=TextureMaterial.block(state,faceIndex);
                             int color=material==0?state.getMapColor(edge.chunk().getLevel(),cursor).col:0xffffff;
-                            appearance=((material+1)<<24)|color;
+                            appearance=((long)(material+1)<<24)|color;
                         }
                         return appearance==0 && shape==Shapes.block()?Face.SOLID:new Face(shape,appearance);
                     });
@@ -93,21 +94,23 @@ final class VanillaSeamMesh {
         }
     }
 
-    record Face(VoxelShape shape,int appearance,boolean fluid) {
+    record Face(VoxelShape shape,long appearance,boolean fluid) {
         private static final Face AIR=new Face(Shapes.empty(),0);
         private static final Face FLUID=new Face(Shapes.empty(),0,true);
         private static final Face SOLID=new Face(Shapes.block(),0);
-        Face(VoxelShape shape,int appearance) { this(shape,appearance,false); }
+        Face(VoxelShape shape,long appearance) { this(shape,appearance,false); }
     }
 
     void addColumn(int x,int z,Direction direction,int lodY,int vanillaY,int minY,boolean water,
-                   int lodAppearance,int debugColor,IntFunction<Face> vanillaBlock) {
+                   long lodAppearance,int debugColor,IntFunction<Face> vanillaBlock) {
         float sideShade=direction.getAxis()==Direction.Axis.X?.72f:.86f;
         int low=Math.max(minY,Math.min(lodY,vanillaY)-SURFACE_DEPTH);
         int high=Math.max(lodY,vanillaY);
-        int runStart=low,runSide=0,runAppearance=0;
+        int runStart=low,runSide=0;
+        long runAppearance=0;
         for(int y=low;y<=high;y++) {
-            int side=0,appearance=0;
+            int side=0;
+            long appearance=0;
             VoxelShape visible=Shapes.empty();
             if(y<high) {
                 var vanilla=vanillaBlock.apply(y);
@@ -144,7 +147,7 @@ final class VanillaSeamMesh {
     }
 
     private void quad(int x,int z,Direction direction,boolean fromVanilla,double start,double end,
-                      double low,double high,int appearance) {
+                      double low,double high,long appearance) {
         boolean xFace=direction.getAxis()==Direction.Axis.X;
         boolean forward=(direction.getStepX()-direction.getStepZ()>0)==fromVanilla;
         double a=forward?start:end,b=forward?end:start;
@@ -153,17 +156,17 @@ final class VanillaSeamMesh {
         point(bx,low,bz,appearance);point(ax,high,az,appearance);point(bx,high,bz,appearance);
     }
 
-    private void point(double x,double y,double z,int appearance) {
+    private void point(double x,double y,double z,long appearance) {
         vertex.clear();
         vertex.putFloat((float)(x-originX)).putFloat((float)y).putFloat((float)(z-originZ))
-            .put((byte)(appearance>>>16)).put((byte)(appearance>>>8)).put((byte)appearance).put((byte)(appearance>>>24));
+            .put((byte)(appearance>>>16)).put((byte)(appearance>>>8)).put((byte)appearance).put((byte)255).putInt((int)(appearance>>>24));
         out.writeBytes(vertex.array());
     }
 
-    private static int shade(int appearance,float factor) {
-        int r=Math.round((appearance>>>16&255)*factor);
-        int g=Math.round((appearance>>>8&255)*factor);
-        int b=Math.round((appearance&255)*factor);
-        return (appearance&0xff000000)|(r<<16)|(g<<8)|b;
+    private static long shade(long appearance,float factor) {
+        int r=Math.round(((int)(appearance>>>16)&255)*factor);
+        int g=Math.round(((int)(appearance>>>8)&255)*factor);
+        int b=Math.round(((int)appearance&255)*factor);
+        return (appearance&~0xffffffL)|(r<<16)|(g<<8)|b;
     }
 }

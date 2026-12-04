@@ -56,12 +56,12 @@ public final class StructureMeshCheck {
         for(var unsupported:new net.minecraft.world.level.block.Block[]{Blocks.COBWEB,Blocks.CHEST,Blocks.TRAPPED_CHEST})
             check(!builder.buildDetailed(new TileKey(0,0,1),Map.of(pos,unsupported.defaultBlockState()),() -> false).vertices().hasRemaining(),"Unsupported cobwebs and chests must not create LOD geometry");
         check(builder.buildDetailed(new TileKey(0,0,1),Map.of(pos,Blocks.OAK_FENCE.defaultBlockState()),() -> false).vertices().hasRemaining(),"Supported partial blocks must remain visible");
-        check(TextureMaterial.SPRITES[TextureMaterial.block(Blocks.OAK_FENCE.defaultBlockState())].equals("oak_planks"),"Oak fences must use oak planks");
-        check(TextureMaterial.SPRITES[TextureMaterial.block(Blocks.SPRUCE_SLAB.defaultBlockState())].equals("spruce_planks"),"Spruce slabs must use spruce planks");
-        check(TextureMaterial.SPRITES[TextureMaterial.block(Blocks.STONE_BRICK_SLAB.defaultBlockState())].equals("stone_bricks"),"Stone brick slabs must use stone bricks");
-        check(TextureMaterial.SPRITES[TextureMaterial.block(Blocks.FARMLAND.defaultBlockState(),3)].equals("farmland"),"Farmland top must use farmland texture");
-        check(TextureMaterial.SPRITES[TextureMaterial.block(Blocks.FARMLAND.defaultBlockState(),0)].equals("dirt"),"Farmland sides must use dirt");
-        check(TextureMaterial.SPRITES[TextureMaterial.block(Blocks.BIRCH_DOOR.defaultBlockState())].equals("birch_door_bottom"),"Door texture must match wood type and half");
+        check(TextureMaterial.sprite(TextureMaterial.block(Blocks.OAK_FENCE.defaultBlockState())).getPath().equals("block/oak_planks"),"Oak fences must use oak planks");
+        check(TextureMaterial.sprite(TextureMaterial.block(Blocks.SPRUCE_SLAB.defaultBlockState())).getPath().equals("block/spruce_planks"),"Spruce slabs must use spruce planks");
+        check(TextureMaterial.sprite(TextureMaterial.block(Blocks.STONE_BRICK_SLAB.defaultBlockState())).getPath().equals("block/stone_bricks"),"Stone brick slabs must use stone bricks");
+        check(TextureMaterial.sprite(TextureMaterial.block(Blocks.FARMLAND.defaultBlockState(),3)).getPath().equals("block/farmland"),"Farmland top must use farmland texture");
+        check(TextureMaterial.sprite(TextureMaterial.block(Blocks.FARMLAND.defaultBlockState(),0)).getPath().equals("block/dirt"),"Farmland sides must use dirt");
+        check(TextureMaterial.sprite(TextureMaterial.block(Blocks.BIRCH_DOOR.defaultBlockState())).getPath().equals("block/birch_door_bottom"),"Door texture must match wood type and half");
         check(TextureMaterial.block(Blocks.GOLD_BLOCK.defaultBlockState())==TextureMaterial.UNKNOWN,"Unmapped blocks must use the visible unknown material");
         for(var block:new net.minecraft.world.level.block.Block[]{Blocks.OAK_SLAB,Blocks.OAK_STAIRS}) {
             var blocks=Map.of(pos,block.defaultBlockState());

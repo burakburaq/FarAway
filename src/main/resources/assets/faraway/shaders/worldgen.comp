@@ -1,25 +1,45 @@
 #version 430 core
+#ifdef SURFACE_VULKAN
+#define NOISE_POINT vec3
+#define NOISE_REAL float
+layout(push_constant) uniform Dispatch { ivec4 bounds; };
+layout(std430,binding=0) writeonly buffer Result { int heights[]; };
+layout(std430,binding=2) readonly buffer Columns { ivec2 columns[]; };
+#else
 #extension GL_ARB_gpu_shader_fp64 : require
-layout(local_size_x=64) in;
+#define NOISE_POINT dvec3
+#define NOISE_REAL double
 layout(std430,binding=0) writeonly buffer Result { float Output[]; };
+#endif
+layout(local_size_x=64) in;
 layout(std430,binding=1) readonly buffer Permutations { int Perm[]; };
+#ifndef SURFACE_VULKAN
 layout(std430,binding=2) buffer Coarse { float Lattice[]; };
 uniform ivec3 Origin, Size, Step;
 uniform ivec3 LatticeOrigin[16], LatticeSize[16], Cell[16], ParentOrigin[16];
 uniform int Pass, DirectGrid[16], LatticeOffset[16];
 float lattice(int id,ivec3 p){p=clamp(p,ivec3(0),LatticeSize[id]-1);return Lattice[LatticeOffset[id]+(p.z*LatticeSize[id].x+p.x)*LatticeSize[id].y+p.y];}
 precise float jd(float a,float b){precise double q=double(a)/double(b);return float(q);}
+#else
+precise float jd(float a,float b){return a/b;}
+#endif
 int fmod(int a,int b){int r=a%b;return r<0?r+b:r;}
 precise float jl(float t,float a,float b){precise float d=b-a;precise float m=t*d;precise float r=a+m;return r;}
 precise float fade(float a){return a*a*a*(a*(a*6.0-15.0)+10.0);}
 int perm(int base,int x){return Perm[base+(x&255)];}
 const ivec3 G[16]=ivec3[16](ivec3(1,1,0),ivec3(-1,1,0),ivec3(1,-1,0),ivec3(-1,-1,0),ivec3(1,0,1),ivec3(-1,0,1),ivec3(1,0,-1),ivec3(-1,0,-1),ivec3(0,1,1),ivec3(0,-1,1),ivec3(0,1,-1),ivec3(0,-1,-1),ivec3(1,1,0),ivec3(0,-1,1),ivec3(-1,1,0),ivec3(0,-1,-1));
 precise float gd(int hash,vec3 r,bool volume){ivec3 g=G[hash&15];precise float x=float(g.x)*r.x;precise float y=float(g.y)*r.y;precise float z=float(g.z)*r.z;precise float a=volume?x+z:x+y;precise float b=volume?a+y:a+z;return b;}
+#ifdef SURFACE_VULKAN
+precise float wrapn(float x){return abs(x)<16777216.0?x:x-floor(x/33554432.0+0.5)*33554432.0;}
+float pd(int i){return intBitsToFloat(Perm[i]);}
+#else
 precise double wrapn(double x){double threshold=packDouble2x32(uvec2(4294967295u,1097859071u));return x>=-threshold&&x<threshold?x:x-floor(x/33554432.0lf+0.5lf)*33554432.0lf;}
-precise float pn(int base,dvec3 q,dvec3 offset,bool volume,double fudge,bool smeared){
- precise dvec3 p=dvec3(wrapn(q.x),wrapn(q.y),wrapn(q.z))+offset;
- ivec3 b=ivec3(floor(p));precise vec3 r=vec3(p-dvec3(b));precise float rawY=r.y;
- if(smeared&&fudge!=0.0lf){precise double ry=p.y-double(b.y);precise double lim=q.y>=0.0lf&&q.y<ry?q.y:ry;precise double ratio=lim/fudge+double(uintBitsToFloat(869711765u));precise double shift=double(int(floor(ratio)))*fudge;r.y=float(ry-shift);}
+double pd(int i){return packDouble2x32(uvec2(uint(Perm[i]),uint(Perm[i+1])));}
+#endif
+precise float pn(int base,NOISE_POINT q,NOISE_POINT offset,bool volume,NOISE_REAL fudge,bool smeared){
+ precise NOISE_POINT p=NOISE_POINT(wrapn(q.x),wrapn(q.y),wrapn(q.z))+offset;
+ ivec3 b=ivec3(floor(p));precise vec3 r=vec3(p-NOISE_POINT(b));precise float rawY=r.y;
+ if(smeared&&fudge!=0.0){precise NOISE_REAL ry=p.y-NOISE_REAL(b.y);precise NOISE_REAL lim=q.y>=0.0&&q.y<ry?q.y:ry;precise NOISE_REAL ratio=lim/fudge+NOISE_REAL(uintBitsToFloat(869711765u));precise NOISE_REAL shift=NOISE_REAL(int(floor(ratio)))*fudge;r.y=float(ry-shift);}
  int x0=perm(base,b.x),x1=perm(base,b.x+1);
  int xy00=perm(base,x0+b.y),xy01=perm(base,x0+b.y+1),xy10=perm(base,x1+b.y),xy11=perm(base,x1+b.y+1);
  precise float a000=gd(perm(base,xy00+b.z),r,volume),a100=gd(perm(base,xy10+b.z),r-vec3(1,0,0),volume);
@@ -31,13 +51,12 @@ precise float pn(int base,dvec3 q,dvec3 offset,bool volume,double fudge,bool sme
 }
 
 
-double pd(int i){return packDouble2x32(uvec2(uint(Perm[i]),uint(Perm[i+1])));}
-precise float stackNoise(int header,dvec3 point){
+precise float stackNoise(int header,NOISE_POINT point){
  precise float total=0.0;
  for(int i=0;i<Perm[header];i++){
   int entry=header+1+i*7;int base=Perm[entry];
-  precise dvec3 q=point*dvec3(pd(entry+1),pd(entry+3),pd(entry+1));
-  precise dvec3 offset=dvec3(pd(base+256),pd(base+258),pd(base+260));
+  precise NOISE_POINT q=point*NOISE_POINT(pd(entry+1),pd(entry+3),pd(entry+1));
+  precise NOISE_POINT offset=NOISE_POINT(pd(base+256),pd(base+258),pd(base+260));
   precise float value=pn(base,q,offset,Perm[entry+6]!=0,pd(base+262),Perm[base+264]!=0);
   total+=intBitsToFloat(Perm[entry+5])*value;
  }

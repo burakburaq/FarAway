@@ -74,8 +74,14 @@ public final class StructureIndex {
                 dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("FarAway structure index region={},{} totalMs={} starts={} patches={}",gx,gz,(System.nanoTime()-start)/1_000_000,starts.size(),patches.size());
                 return new Snapshot(starts,Set.copyOf(patches));
             }));
-            // Retain only recent metadata regions; callers keep their own in-flight snapshot.
-            while(regions.size()>32) regions.remove(regions.keySet().iterator().next());
+            int limit=(int)Math.clamp(dev.faraway.k7q4m9.client.LodSettings.toBytes(
+                dev.faraway.k7q4m9.client.LodSettings.effectiveHeapGiB())/(2L*1024*1024),64,2048);
+            if(regions.size()>limit){
+                var oldest=regions.values().iterator();
+                while(regions.size()>limit && oldest.hasNext()){
+                    if(oldest.next().isDone())oldest.remove();
+                }
+            }
         }
         try { return task.read(key); }
         catch(InterruptedException stopped) { Thread.currentThread().interrupt(); throw new CancellationException(); }

@@ -54,6 +54,9 @@ public record WorldDefinition(long seed, String fingerprint, RegistryAccess.Froz
     }
 
     public boolean volumeTerrain() { return terrainShape!=TerrainShape.SURFACE; }
+    public boolean surfaceOnlyOverworld() {
+        return terrainShape==TerrainShape.SURFACE && sourceLevel!=null && sourceLevel.dimension().equals(Level.OVERWORLD);
+    }
     public int terrainMinY() { return volumeTerrain()?noiseGenerator().generatorSettings().value().noiseSettings().minY():heights.getMinY(); }
     public int terrainMaxY() {
         if(!volumeTerrain())return heights.getMaxY();

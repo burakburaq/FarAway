@@ -21,6 +21,88 @@ public final class TileTransitions {
             return used.cardinality();
         }
     }
+    @FunctionalInterface
+    public interface RegionView {
+        boolean intersects(int minX,int minZ,int maxX,int maxZ);
+    }
+
+    /** Spatial index of the visible LOD clips and actual drawable vanilla surface columns. */
+    public static final class Coverage {
+        private static final int ROOT_SIZE=TileKey.WorldGrid.TILE_BLOCKS;
+        private static final int UNCOVERED=19;
+        private final Map<Long,Cell> roots=new HashMap<>();
+
+        public Coverage(List<Drawable> drawables,Set<Long> vanillaColumns) {
+            for(long column:vanillaColumns) {
+                int x=net.minecraft.world.level.ChunkPos.getX(column)*16;
+                int z=net.minecraft.world.level.ChunkPos.getZ(column)*16;
+                add(x,z,x+16,z+16,0);
+            }
+            for(var drawable:drawables) {
+                var key=drawable.key();
+                int x=key.originX(),z=key.originZ(),lod=Integer.numberOfTrailingZeros(key.spacing());
+                for(var clip:drawable.clips())add(x+clip.minX(),z+clip.minZ(),x+clip.maxX(),z+clip.maxZ(),lod);
+            }
+        }
+
+        public int priority(TileKey target,int minGap,RegionView view) {
+            int x=target.originX(),z=target.originZ(),size=target.blocks();
+            int rx=Math.floorDiv(x,ROOT_SIZE),rz=Math.floorDiv(z,ROOT_SIZE);
+            int targetLod=Integer.numberOfTrailingZeros(target.spacing());
+            int gap=gap(roots.get(rootKey(rx,rz)),rx*ROOT_SIZE,rz*ROOT_SIZE,ROOT_SIZE,
+                x,z,x+size,z+size,UNCOVERED,targetLod,minGap,view);
+            return -gap;
+        }
+
+        private void add(int x,int z,int maxX,int maxZ,int lod) {
+            int lastX=Math.floorDiv(maxX-1,ROOT_SIZE),lastZ=Math.floorDiv(maxZ-1,ROOT_SIZE);
+            for(int rz=Math.floorDiv(z,ROOT_SIZE);rz<=lastZ;rz++)
+                for(int rx=Math.floorDiv(x,ROOT_SIZE);rx<=lastX;rx++)
+                    roots.computeIfAbsent(rootKey(rx,rz),unused->new Cell())
+                        .add(rx*ROOT_SIZE,rz*ROOT_SIZE,ROOT_SIZE,x,z,maxX,maxZ,lod);
+        }
+
+        private static long rootKey(int x,int z) {return ((long)x<<32)|(z&0xffffffffL);}
+
+        private static final class Cell {
+            int lod=UNCOVERED;
+            Cell[] children;
+
+            void add(int x,int z,int size,int minX,int minZ,int maxX,int maxZ,int addedLod) {
+                if(addedLod>=lod)return;
+                if(minX<=x && minZ<=z && maxX>=x+size && maxZ>=z+size) {
+                    lod=addedLod;
+                    if(lod==0)children=null;
+                    return;
+                }
+                if(children==null)children=new Cell[4];
+                int half=size/2;
+                for(int i=0;i<4;i++) {
+                    int cx=x+(i&1)*half,cz=z+(i>>1)*half;
+                    if(cx>=maxX || cz>=maxZ || cx+half<=minX || cz+half<=minZ)continue;
+                    if(children[i]==null)children[i]=new Cell();
+                    children[i].add(cx,cz,half,minX,minZ,maxX,maxZ,addedLod);
+                }
+            }
+        }
+
+        private static int gap(Cell cell,int x,int z,int size,int minX,int minZ,int maxX,int maxZ,
+                               int inherited,int targetLod,int minGap,RegionView view) {
+            int lod=cell==null?inherited:Math.min(inherited,cell.lod);
+            int difference=lod==UNCOVERED?UNCOVERED:lod-targetLod;
+            if(difference<minGap)return 0;
+            int ix=Math.max(x,minX),iz=Math.max(z,minZ),ex=Math.min(x+size,maxX),ez=Math.min(z+size,maxZ);
+            if(ix>=ex || iz>=ez)return 0;
+            if(cell==null || cell.children==null)return view.intersects(ix,iz,ex,ez)?difference:0;
+            if(size<=maxX-minX && !view.intersects(ix,iz,ex,ez))return 0;
+            int half=size/2,biggest=0;
+            for(int i=0;i<4 && biggest<difference;i++)
+                biggest=Math.max(biggest,gap(cell.children[i],x+(i&1)*half,z+(i>>1)*half,half,minX,minZ,maxX,maxZ,
+                    lod,targetLod,minGap,view));
+            return biggest;
+        }
+    }
+
     private static final class Node {
         final int x,z,size;Node[] children;boolean needed,exact;TileKey ready,background,fallback,bridge,selected;boolean split;
         Node(int x,int z,int size){this.x=x;this.z=z;this.size=size;}

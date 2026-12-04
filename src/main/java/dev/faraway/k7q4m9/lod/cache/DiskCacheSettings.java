@@ -43,6 +43,7 @@ public record DiskCacheSettings(boolean enabled, Profile profile, Capacity capac
         public final String label;
         final long mib;
         Capacity(String label,long mib) { this.label=label; this.mib=mib; }
+        public long mib() { return mib; }
     }
 
     public enum Codec { NONE, LZ4, ZSTD }

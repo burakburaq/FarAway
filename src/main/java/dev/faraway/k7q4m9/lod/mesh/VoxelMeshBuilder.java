@@ -24,7 +24,7 @@ public final class VoxelMeshBuilder {
                 int[] materials;
                 if(tile.synthetic()){materials=null;}else {var state=net.minecraft.world.level.block.Block.stateById(tile.runState(r));materials=cache.states.computeIfAbsent(state,s->{var a=new int[6];for(int f=0;f<6;f++)a[f]=TextureMaterial.block(s,f);return a;});}
                 for(int face=0;face<6;face++){
-                    int material=materials==null?tile.surface().material(x,z):materials[face],color=material==0?tile.surface().surfaceColor(x,z):0xffffff;
+                    int material=materials==null?tile.surface().material(x,z,face):materials[face],color=material==0?tile.surface().surfaceColor(x,z):0xffffff;
                     if(face==2||face==3){
                         int y=face==2?low:high-1,air=face==2?low-1:high;
                         if((face!=2||low>0)&&tile.visibleAir(x,air,z))add(greedy,bits,x,y,z,1,1,1,face,material+1,color);

@@ -152,7 +152,7 @@ public final class RenderProfile {
     /** Timestamp one frame in eight; poll old queries without blocking or reusing pending slots. */
     public static final class GpuPassProfile {
         private GpuQueryPool pool;
-        private final boolean[] pending=new boolean[8];
+        private final boolean[] pending=new boolean[8],transparentWater=new boolean[8];
         private final long[] issued=new long[8],values=new long[8],epochs=new long[8];
         private long frame;
         private int active=-1;
@@ -180,10 +180,11 @@ public final class RenderProfile {
                     if(epochs[slot]!=Diagnostics.epoch()){pending[slot]=false;continue;}
                     for(int i=0;i<4;i++) if(Boolean.getBoolean("faraway.verboseFrameProfile"))RenderProfile.INSTANCE.gpu(i,values[i*2+1]-values[i*2]);
                     Diagnostics.record(Diagnostics.Metric.OPAQUE,values[1]-values[0]);
+                    if(transparentWater[slot])Diagnostics.record(Diagnostics.Metric.TRANSPARENT_WATER,values[5]-values[4]);
                     pending[slot]=false;
                 }
 
-                for(int slot=0;slot<8;slot++) if(!pending[slot]) { active=slot;epochs[slot]=Diagnostics.epoch();java.util.Arrays.fill(written,false); return; }
+                for(int slot=0;slot<8;slot++) if(!pending[slot]) { active=slot;epochs[slot]=Diagnostics.epoch();transparentWater[slot]=false;java.util.Arrays.fill(written,false); return; }
                 RenderProfile.INSTANCE.skippedGpu();
             } catch(RuntimeException failure) { disable(failure); }
         }
@@ -192,6 +193,7 @@ public final class RenderProfile {
             try { if(!written[index]) { pass.writeTimestamp(pool,active*8+index); written[index]=true; } }
             catch(RuntimeException failure) { disable(failure); }
         }
+        public void markTransparentWater(){if(active>=0)transparentWater[active]=true;}
         public void startStage(RenderPass pass,int stage) { point(pass,stage*2); }
         public void endStage(RenderPass pass,int stage) { startStage(pass,stage); point(pass,stage*2+1); }
         public void end(RenderPass pass) {

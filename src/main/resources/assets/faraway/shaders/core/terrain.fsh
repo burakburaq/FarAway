@@ -10,9 +10,12 @@ layout(std140) uniform FarAwayCoverage {
 layout(location = 0) in vec4 vertexColor;
 layout(location = 1) in vec2 tilePosition;
 layout(location = 2) in vec3 surfacePosition;
+layout(location=3) flat in int textureMaterial;
+layout(location=4) in float fogDeltaY;
 uniform sampler2D Sampler0;
 uniform sampler2D Sampler2;
 #include <faraway:material_sampling.glsl>
+#include <faraway:terrain_fog.glsl>
 layout(location = 0) out vec4 fragColor;
 bool coverageContains(ivec2 chunk, bool seam) {
     ivec2 cell = chunk - CoverageOrigin.xy;
@@ -51,7 +54,7 @@ void main() {
             adjacent[axis] = positive ? 1 : -1;
         }
     }
-    int material = int(round(vertexColor.a * 255.0)) - 1;
+    int material = textureMaterial;
     if (TextureMat[0].y < 0.5) {
         ivec2 owner = ivec2(ModelOffset.xz) + localChunk;
         if (CoverageOrigin.w != 0) {
@@ -74,34 +77,20 @@ void main() {
     if(TextureMat[2].y>0.5) { int c=int(ModelOffset.y); fragColor=vec4(float((c>>16)&255),float((c>>8)&255),float(c&255),255.0)/255.0; return; }
     if (material == 80) { fragColor = vec4(1.0, 0.0, 1.0, 1.0); return; }
     vec3 base = vertexColor.rgb;
-    if (material >= 0 && material < 254) {
+    if (material >= 0 && material < farawayMaterialCount()) {
         bool horizontal = normal.y >= max(normal.x, normal.z);
         bool xFace = normal.x >= normal.z;
         vec2 uv = horizontal ? surfacePosition.xz : xFace ? surfacePosition.zy : surfacePosition.xy;
         vec2 gradX = horizontal ? dx.xz : xFace ? dx.zy : dx.xy;
         vec2 gradY = horizontal ? dy.xz : xFace ? dy.zy : dy.xy;
-        vec2 cellUv = fract(uv);
-        if (TextureMat[0].x > 0.5) {
-            uvec4 variants = MaterialVariants[material];
-            int axis = horizontal ? 1 : xFace ? 0 : 2;
-            bool positive = (outward[axis] > 0.0) == gl_FrontFacing;
-            uint face = uint(axis * 2 + (positive ? 1 : 0));
-            if ((variants.w & (1u << face)) != 0u) {
-                ivec3 block = ivec3(floor(surfacePosition));
-                // On an integer face plane, choose the block on the inside of the face.
-                float plane = surfacePosition[axis];
-                block[axis] = positive ? int(ceil(plane - 0.0001)) - 1 : int(floor(plane + 0.0001));
-                block.xz += ivec2(ModelOffset.xz) * 16;
-                uint transform = blockTransform(variants, block, face);
-                cellUv = transformUv(cellUv - 0.5, transform) + 0.5;
-                // Transform the continuous gradients to keep the mip footprint intact.
-                gradX = transformUv(gradX, transform);
-                gradY = transformUv(gradY, transform);
-            }
-        }
-        vec4 rect = MaterialRects[material];
-        vec2 size = rect.zw - rect.xy;
-        vec4 texel = farawayAtlasSample(Sampler0,rect,cellUv,gradX,gradY);
+        int axis=horizontal?1:xFace?0:2;
+        bool positive=(outward[axis]>0.0)==gl_FrontFacing;
+        uint face=uint(axis*2+(positive?1:0));
+        ivec3 block=ivec3(floor(surfacePosition));
+        float plane=surfacePosition[axis];
+        block[axis]=positive?int(ceil(plane-0.0001))-1:int(floor(plane+0.0001));
+        block.xz+=ivec2(ModelOffset.xz)*16;
+        vec4 texel=farawayMaterialSample(Sampler0,material,uv,gradX,gradY,block,face,TextureMat[0].x>0.5);
         // All leaf species use an opaque LOD surface, including atlas cutout pixels.
         if (!opaqueLeaves && texel.a < 0.1) discard;
         base *= texel.rgb;
@@ -110,7 +99,5 @@ void main() {
     if (TextureMat[0].z>0.5 && (material==81 || material==82)) light=ivec2(15,0);
     vec3 skylight = texelFetch(Sampler2, light, 0).rgb;
     vec3 lit=base * skylight * ColorModulator.rgb;
-    float fogRadius=TextureMat[2].x;
-    float fog=fogRadius>0.0?smoothstep(fogRadius*0.8,fogRadius,length(cameraDelta)):0.0;
-    fragColor = vec4(mix(lit,TextureMat[1].rgb,fog), 1.0);
+    fragColor=vec4(farawayApplyFog(lit,cameraDelta,fogDeltaY),1.0);
 }

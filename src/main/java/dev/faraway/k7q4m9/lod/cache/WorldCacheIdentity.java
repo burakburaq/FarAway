@@ -24,6 +24,8 @@ public final class WorldCacheIdentity {
     public static String compute(WorldDefinition world,ResourceManager server,ResourceManager client) throws IOException {
         var hash=sha256();
         add(hash,GENERATION_SCHEMA);
+        if(world.surfaceOnlyOverworld())add(hash,"overworld-surface-only-v3/"+Boolean.getBoolean("faraway.exactSeedSurface"));
+        if(world.surfaceOnlyOverworld() && Boolean.getBoolean("faraway.vulkanSurface"))add(hash,"vulkan-fp32-surface-v1");
         if(world.terrainShape()==WorldDefinition.TerrainShape.END)add(hash,"end-cells-2");
         add(hash,world.sourceLevel().dimension().identifier().toString());
         add(hash,world.seed()+":"+world.heights().getMinY()+":"+world.heights().getHeight());

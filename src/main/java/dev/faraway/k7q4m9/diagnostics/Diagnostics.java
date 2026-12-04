@@ -16,6 +16,7 @@ public final class Diagnostics {
         PYRAMID("Hi-Z depth pyramid",Domain.GPU), OCCLUSION("Occlusion culling",Domain.GPU),
         COMPACTION("Draw command compaction",Domain.GPU), COMMAND_READBACK("Command statistics readback (CPU)",Domain.TASK),
         COMMANDS("Backface / draw commands",Domain.GPU), OPAQUE("Opaque rendering + commands",Domain.GPU),
+        TRANSPARENT_WATER("Transparent water + commands",Domain.GPU),
         FRUSTUM("Frustum selection (CPU)",Domain.TASK);
         public final String label;public final Domain domain;
         Metric(String label,Domain domain){this.label=label;this.domain=domain;}
@@ -76,7 +77,7 @@ public final class Diagnostics {
             for(var domain:Domain.values()){
                 lines.add("");lines.add(switch(domain){case FRAME->"Per frame";case TASK->"Per task";case GPU->"GPU stages";});
                 for(var metric:Metric.values())if(metric.domain==domain){lines.add(metric.label+": "+values.get(metric.ordinal()).text());}
-                if(domain==Domain.GPU){lines.add("Frustum culling: CPU task above");lines.add("Hardware backface: included in rendering");lines.add("Transparent rendering: N/A (opaque water)");}
+                if(domain==Domain.GPU){lines.add("Frustum culling: CPU task above");lines.add("Hardware backface: included in rendering");}
             }
             if(token==epoch()&&enabled){snapshot=new Snapshot(token,System.nanoTime(),List.copyOf(values),List.copyOf(lines));if(System.nanoTime()>=nextLog){nextLog=System.nanoTime()+10_000_000_000L;dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.info("FarAway diagnostics {}",snapshot.lines());}var work=hud.getAndSet(null);if(work!=null)work.run();}
         }catch(RuntimeException failure){dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.warn("Diagnostics snapshot failed",failure);}

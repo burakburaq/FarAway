@@ -46,10 +46,12 @@ import net.minecraft.world.level.chunk.status.ChunkStatus;
 import net.minecraft.world.level.levelgen.Beardifier;
 import net.minecraft.world.level.levelgen.Heightmap;
 import net.minecraft.world.level.levelgen.NoiseChunk;
+import net.minecraft.world.level.levelgen.NoiseRouterData;
 import net.minecraft.world.level.levelgen.WorldGenerationContext;
 import net.minecraft.world.level.levelgen.WorldOptions;
 import net.minecraft.world.level.levelgen.blending.Blender;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySamplerSet;
+import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensityVolume;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.structure.Structure;
@@ -73,6 +75,8 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     private final WorldGenerationContext generationContext;
     private final NoiseColumns noiseColumns;
     private final DensitySamplerSet materialSamplers;
+    private final DensitySampler.Bound terrainEnvelope;
+    private VulkanSurfaceHeights.Heights gpuGrid;
     private final Surface flat;
     private final SurfaceSample empty;
     private static final int BIOME_BLEND_RADIUS=2;
@@ -130,10 +134,12 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
 
     public static final class Shared {
         private final SurfaceSampleCache sparse=new SurfaceSampleCache();
+        private final SurfaceSampleCache envelopeSamples=new SurfaceSampleCache();
         private final int blendMaxLod;
         private boolean nativeColumns=true;
         private final WorldDefinition.StableBiomes stableBiomes;
         private final WorldgenExecution execution;
+        private final VulkanSurfaceHeights vulkan;
         private final ChunkCache<ChunkKey,Surface[]> dense=new ChunkCache<>(Kind.DENSE_SURFACE,256);
         private final ChunkCache<ProfileKey,SurfaceProfile> profiles=new ChunkCache<>(Kind.SURFACE_PROFILE,
             () -> Math.clamp(LodSettings.toBytes(LodSettings.effectiveHeapGiB())/(32*65536L),64,4096));
@@ -163,6 +169,11 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             endTerrain=world.terrainShape()==WorldDefinition.TerrainShape.END?new EndTerrainSampler(world,closed):null;
             netherChunks=world.terrainShape()==WorldDefinition.TerrainShape.NETHER?new ChunkCache<>(Kind.DENSE_SURFACE,64):null;
             selectedSurfaceSupported=com.google.common.base.Suppliers.memoize(() -> stableBiomes.supported&&world.stockOverworld());
+            vulkan=gpuSampling && Boolean.getBoolean("faraway.vulkanSurface") && !Boolean.getBoolean("faraway.exactSeedSurface")
+                && selectedSurfaceSupported.get()?new VulkanSurfaceHeights(()->world.randomState()
+                    .samplersWithContext(SamplerContext.builder().enableCaches().build()).get(world.registries()
+                    .lookupOrThrow(Registries.DENSITY_FUNCTION).getOrThrow(NoiseRouterData.OVERWORLD_FUNCTIONS.slopedCheese()).value()),
+                    world.heights().getMinY(),world.heights().getMaxY()):null;
             structureIndex=world.detachedDecorations()?new StructureIndex(world,closed):null;
             containers=world.detachedDecorations()?PalettedContainerFactory.create(world.registries()):null;
             features=com.google.common.base.Suppliers.memoize(() -> FeatureSorter.buildFeaturesPerStep(
@@ -173,9 +184,11 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
 
         public StructureIndex structureIndex() { return structureIndex; }
         public SourceChunks sources(){return sources;}
-        public void close(){execution.close();if(sources!=null)sources.close();if(endTerrain!=null)endTerrain.close();profiles.clear();tints.clear();dense.clear();selected.clear();}
-        public void expire(long now) { sparse.expire(now); }
-        public String status() { return execution.status()+" "+sparse.status()+" "+profiles.status("surfaceProfiles")+" "+tints.status("tintGrids"); }
+        public void close(){execution.close();if(vulkan!=null)vulkan.close();if(sources!=null)sources.close();if(endTerrain!=null)endTerrain.close();profiles.clear();tints.clear();dense.clear();selected.clear();}
+        public void expire(long now) { sparse.expire(now);envelopeSamples.expire(now); }
+        public String status() { return execution.status()+" "+sparse.status()+" "+profiles.status("surfaceProfiles")+" "+tints.status("tintGrids")
+            +(sources==null?"":" "+sources.blocks.status()+(sources.trees==sources.blocks?"":" "+sources.trees.status()))
+            +(vulkan==null?"":vulkan.status()); }
     }
 
     /** Deduplicates in-flight builds and bounds retained snapshots. */
@@ -232,6 +245,8 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         generationContext=noise?new WorldGenerationContext(world.generator(),world.heights()):null;
         noiseColumns=noise?new NoiseColumns(world,shared.execution):null;
         materialSamplers=noise?world.randomState().samplersWithContext(SamplerContext.builder().enableCaches().build()):null;
+        terrainEnvelope=!Boolean.getBoolean("faraway.exactSeedSurface") && shared.selectedSurfaceSupported.get()?materialSamplers.get(world.registries()
+            .lookupOrThrow(Registries.DENSITY_FUNCTION).getOrThrow(NoiseRouterData.OVERWORLD_FUNCTIONS.slopedCheese()).value()):null;
         empty=new SurfaceSample((short)minY(),(short)0,0,0,0,false,false,0,0);
         if(world.mode()==WorldDefinition.Mode.SUPERFLAT) {
             var column=world.generator().getBaseColumn(0,0,world.heights(),world.randomState());
@@ -252,6 +267,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     }
 
     private void prepare(boolean structures,ScratchTerrain scratchTerrain,boolean selectedSurface) {
+        gpuGrid=null;
         if(adaptTerrain!=(structures&&noiseColumns!=null)||this.scratchTerrain!=scratchTerrain||this.selectedSurface!=(selectedSurface&&shared.selectedSurfaceSupported.get())){
             columnContext.clear();lastChunkKey=null;lastProfileKey=null;lastProfile=null;selectedChunkRead=false;
             adaptations.clear();lakeColumns.clear();
@@ -273,6 +289,18 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
 
     Set<Holder<Biome>> vegetationBiomes(ChunkPos pos) {
         return shared.vegetationBiomes.get(new ChunkKey(pos.pack(),false),() -> {
+            if(terrainEnvelope!=null){
+                // Tree placement only needs candidate biomes around the exposed ground.
+                // Each quadrant samples its four biome columns at the local surface elevation.
+                var present=new java.util.HashSet<Holder<Biome>>();
+                for(int z=0;z<16;z+=8)for(int x=0;x<16;x+=8){
+                    int bx=pos.getMinBlockX()+x,bz=pos.getMinBlockZ()+z;
+                    int y=envelopeHeight(bx+4,bz+4,null)>>2;
+                    for(int dz=0;dz<2;dz++)for(int dx=0;dx<2;dx++)
+                        present.add(noiseBiome((bx>>2)+dx,y,(bz>>2)+dz));
+                }
+                return Set.copyOf(present);
+            }
             var chunk=new ProtoChunk(pos,UpgradeData.EMPTY,world.heights(),shared.containers,null);
             WorldgenProfiler.await(() -> world.generator().createBiomes(world.randomState(),Blender.empty(),null,chunk).join());
             var present=new java.util.HashSet<Holder<Biome>>();
@@ -302,8 +330,9 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             return result;
         }
 
+        prepareHeightGrid(ox,oz,width,depth,spacing);
         if(spacing==1&&noiseColumns!=null&&flat==null){fillUnitRegion(result,ox,oz,width,0,0,width,depth,cancelled);return result;}
-        boolean batched=spacing>FULL_SURFACE_SPACING && spacing<=16;
+        boolean batched=terrainEnvelope==null && spacing>FULL_SURFACE_SPACING && spacing<=16;
         int side=batched?4:1;
         for(int z=0;z<depth;z+=side) for(int x=0;x<width;x+=side) {
             check(cancelled);
@@ -352,7 +381,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     /** A resumable 4x4 group writes only completed samples into caller-owned storage. */
     public void sampleBatchInto(SurfaceSample[] output,int ox,int oz,int stride,int x,int z,int width,int depth,int spacing,BooleanSupplier cancelled){
         if(spacing==1&&flat==null&&noiseColumns!=null){fillUnitRegion(output,ox,oz,stride,x,z,width,depth,cancelled);return;}
-        if(flat==null&&noiseColumns!=null&&spacing>FULL_SURFACE_SPACING&&spacing<=16){fillBatch(output,ox,oz,stride,x,z,width,depth,spacing,cancelled);return;}
+        if(terrainEnvelope==null&&flat==null&&noiseColumns!=null&&spacing>FULL_SURFACE_SPACING&&spacing<=16){fillBatch(output,ox,oz,stride,x,z,width,depth,spacing,cancelled);return;}
         for(int dz=0;dz<depth;dz++)for(int dx=0;dx<width;dx++){
             check(cancelled);int i=(z+dz)*stride+x+dx;if(output[i]==null)output[i]=sample(ox+(x+dx)*spacing,oz+(z+dz)*spacing,spacing);
         }
@@ -376,9 +405,69 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             var value=blend(x,z,1,profile.surfaces[index].sample());
             profile.blended.compareAndSet(index,null,value);return profile.blended.get(index);
         }
+        if(terrainEnvelope!=null) return blend(x,z,spacing,envelopeSurface(x,z,spacing));
         var base=knownSurface(x,z,spacing);
         if(base==null) base=cacheSparse(x,z,scanNoise(x,z));
         return blend(x,z,spacing,base);
+    }
+
+    private SurfaceSample envelopeSurface(int x,int z,int spacing) {
+        long chunk=ChunkPos.pack(x>>4,z>>4);
+        if(spacing<=LAKE_MAX_SPACING) {
+            var lake=lakeSurface(x,z,chunk);
+            if(lake!=null)return lake.sample();
+        }
+        var starts=adaptations(chunk,adaptTerrain);
+        if(!starts.isEmpty())return dense(x,z,chunk,starts).sample();
+
+        long key=SurfaceSampleCache.key(x,z);
+        var cached=shared.envelopeSamples.get(key);
+        if(cached!=null)return cached;
+        int top=envelopeHeight(x,z,null);
+        var sample=envelopeMaterial(x,z,top).sample();
+        shared.envelopeSamples.put(key,sample);
+        return sample;
+    }
+
+    public void prepareHeightGrid(int ox,int oz,int width,int depth,int spacing){
+        gpuGrid=null;
+        if(shared.vulkan==null || terrainEnvelope==null || LodSettings.get().generation().backend()==LodSettings.GenerationBackend.CPU)return;
+        VulkanSurfaceHeights.Grid grid;
+        if(spacing==1){
+            int x=ox&~15,z=oz&~15;
+            int endX=((ox+width-1)&~15)+16,endZ=((oz+depth-1)&~15)+16;
+            grid=new VulkanSurfaceHeights.Grid(x,z,(endX-x)/4+1,(endZ-z)/4+1,4);
+        }else grid=new VulkanSurfaceHeights.Grid(ox,oz,width,depth,spacing);
+        gpuGrid=shared.vulkan.get(grid);
+    }
+
+    private int envelopeHeight(int x,int z,Beardifier beard) {
+        if(beard==null && gpuGrid!=null){
+            int index=gpuGrid.grid().index(x,z);
+            if(index>=0){shared.vulkan.recordHeightRead();return gpuGrid.values()[index];}
+        }
+        try(var ignored=WorldgenProfiler.scope(Phase.NOISE)) {
+            // Locate the solid/air crossing of vanilla's seed-bound mountain and continental noise.
+            // Ignoring caves and aquifers allows a logarithmic height search per output column.
+            int low=minY(),high=maxY()+1;
+            while(high-low>1) {
+                int mid=low+(high-low)/2;
+                float density=terrainEnvelope.sampleValue(x,mid,z);
+                if(beard!=null){
+                    float scaled=Math.clamp(density*.64f,-1f,1f);
+                    density=scaled*.5f-scaled*scaled*scaled/24f+beard.sampleValue(SamplerContext.EMPTY_UNCACHED,x,mid,z);
+                }
+                if(density>0)low=mid;
+                else high=mid;
+            }
+            return high;
+        }
+    }
+
+    private Surface envelopeMaterial(int x,int z,int top) {
+        boolean wet=top<seaLevel();
+        var block=world.noiseGenerator().generatorSettings().value().defaultBlock();
+        return describe(x,z,new NoiseColumns.Column(top,wet?seaLevel():0,wet,block),true,null);
     }
 
     private SurfaceSample knownSurface(int x,int z,int spacing) {
@@ -404,6 +493,13 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         if(shared.sources==null)return null;refreshSource();long chunk=ChunkPos.pack(x>>4,z>>4);
         if(chunk!=lastSourceChunk){lastSource=shared.sources.column(x,z);lastSourceChunk=chunk;}
         if(lastSource==null)return null;
+        if(world.surfaceOnlyOverworld()){
+            var ground=lastSource.ground(x,z);
+            var column=ground.column();
+            var state=column.surface()==null?Blocks.AIR.defaultBlockState():column.surface();
+            WorldgenProfiler.count(WorldgenProfiler.Counter.SOURCE_SURFACE_SAMPLES,1);
+            return colorSurface(x,z,column,null,column.topY(),state,ground.biome()).sample();
+        }
         var source=lastSource;int top=source.topY(x,z);
         var column=scanBlocks(top,y->{var state=source.state(x,y,z);return state.is(net.minecraft.tags.BlockTags.LOGS)||state.is(net.minecraft.tags.BlockTags.LEAVES)||dev.faraway.k7q4m9.lod.mesh.DecorationMeshBuilder.skipUnsupportedDecoration(state)?Blocks.AIR.defaultBlockState():state;});
         WorldgenProfiler.count(WorldgenProfiler.Counter.SOURCE_SURFACE_SAMPLES,1);
@@ -458,11 +554,19 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     }
 
     @Override public SurfaceSample vegetationSurface(int x,int z,int spacing) {
+        if(terrainEnvelope!=null && spacing>1)return sample(x,z,spacing);
         if(flat!=null) return flat.sample();
         int terrainSpacing=Math.max(spacing,FIRST_SPARSE_SPACING);
         var base=knownSurface(x,z,terrainSpacing);
         if(base==null) base=cacheSparse(x,z,scanNoise(x,z));
         return blend(x,z,spacing,base);
+    }
+
+    public boolean approximateSeedTrees(TileKey key) {
+        if(terrainEnvelope==null || key.spacing()==1)return false;
+        // Include the crown halo used by ApproxTreeMeshBuilder.
+        return !shared.sources.containsChunks(key.originX()-24,key.originZ()-24,
+            key.originX()+key.blocks()+24,key.originZ()+key.blocks()+24);
     }
 
     private NoiseColumns.Column scanNoise(int x,int z) {
@@ -495,6 +599,33 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         if(!key.equals(lastChunkKey)) {
             lastChunk=shared.dense.get(key,() -> {
                 var pos=ChunkPos.unpack(chunk);var surfaces=new Surface[256];
+                if(terrainEnvelope!=null){
+                    var beard=beardifier(pos,starts);
+                    // Shared world-aligned corners give adjacent chunks identical boundary heights.
+                    int[] heights=new int[25];
+                    int ox=pos.getMinBlockX(),oz=pos.getMinBlockZ();
+                    for(int z=0;z<=4;z++)for(int x=0;x<=4;x++)heights[z*5+x]=envelopeHeight(ox+x*4,oz+z*4,beard);
+                    for(int z=0;z<16;z+=4)for(int x=0;x<16;x+=4){
+                        int i=(z>>2)*5+(x>>2);
+                        int nw=heights[i],ne=heights[i+1],sw=heights[i+5],se=heights[i+6];
+                        int low=Math.min(Math.min(nw,ne),Math.min(sw,se)),high=Math.max(Math.max(nw,ne),Math.max(sw,se));
+                        // Share material rules on gentle, wholly wet or wholly dry cells.
+                        // Cliffs and shoreline crossings retain per-column material sampling.
+                        Surface[] materials=null;
+                        if(high-low<=3 && (high<seaLevel() || low>=seaLevel()))materials=new Surface[high-low+1];
+                        for(int dz=0;dz<4;dz++)for(int dx=0;dx<4;dx++){
+                            int north=nw*(4-dx)+ne*dx,south=sw*(4-dx)+se*dx;
+                            int top=(north*(4-dz)+south*dz+8)>>4;
+                            var surface=materials==null?null:materials[top-low];
+                            if(surface==null){
+                                surface=envelopeMaterial(ox+x+dx,oz+z+dz,top);
+                                if(materials!=null)materials[top-low]=surface;
+                            }
+                            surfaces[(z+dz)*16+x+dx]=surface;
+                        }
+                    }
+                    return surfaces;
+                }
                 // Exact vanilla surface rules over native density bands; structures and unsupported biomes use the full path.
                 if(shared.nativeColumns&&shared.stableBiomes.supported&&starts.isEmpty()&&shared.selectedSurfaceSupported.get()){
                     var columns=SelectedSurfaceColumns.sample(world,biomes,generationContext,pos,1,null,shared.execution);
@@ -560,7 +691,12 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
     }
 
     private ProtoChunk buildRawChunk(ChunkPos pos,boolean adapted) {
-        return buildRawChunk(pos,adaptations(pos.pack(),adapted));
+        var starts=adaptations(pos.pack(),adapted);
+        if(terrainEnvelope!=null){
+            var target=new ProtoChunk(pos,UpgradeData.EMPTY,world.heights(),shared.containers,null);
+            return DetachedTerrainCache.SurfaceTerrainBuilder.build(target,this,denseChunk(pos.pack(),starts),()->false);
+        }
+        return buildRawChunk(pos,starts);
     }
 
     private ProtoChunk buildRawChunk(ChunkPos pos,List<StructureStart> starts) {
@@ -577,15 +713,7 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
             var access=(NoiseGeneratorAccess)(Object)generator;
             var volume=new DensityVolume(16,noise.height(),16,pos.getMinBlockX(),noise.minY(),pos.getMinBlockZ());
             WorldgenProfiler.count(WorldgenProfiler.Counter.DENSITY_REQUESTED_POINTS,256L*noise.height());
-            Beardifier beardifier=null;
-            if(!starts.isEmpty()) {
-                var manager=new StructureManager(world.sourceLevel(),new WorldOptions(world.seed(),true,false),null) {
-                    @Override public List<StructureStart> startsForStructure(int x,int z,Predicate<Structure> predicate) {
-                        return starts.stream().filter(start -> predicate.test(start.getStructure())).toList();
-                    }
-                };
-                beardifier=Beardifier.forStructuresInChunk(manager,pos);
-            }
+            Beardifier beardifier=beardifier(pos,starts);
             NoiseChunk density;
             try(var profile=WorldgenProfiler.scope(Phase.NOISE)) {
                 density=new NoiseChunk(world.randomState(),beardifier,settings,access.faraway$globalFluidPicker().get(),Blender.empty(),volume);
@@ -603,6 +731,16 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         }
         chunk.setPersistedStatus(ChunkStatus.TERRAIN);
         return chunk;
+    }
+
+    private Beardifier beardifier(ChunkPos pos,List<StructureStart> starts){
+        if(starts.isEmpty())return null;
+        var manager=new StructureManager(world.sourceLevel(),new WorldOptions(world.seed(),true,false),null) {
+            @Override public List<StructureStart> startsForStructure(int x,int z,Predicate<Structure> predicate) {
+                return starts.stream().filter(start -> predicate.test(start.getStructure())).toList();
+            }
+        };
+        return Beardifier.forStructuresInChunk(manager,pos);
     }
 
     private Surface readChunkSurface(ProtoChunk chunk,int x,int z) {
@@ -664,11 +802,37 @@ public final class WorldTerrainSampler implements SurfaceGridSampler {
         if(!biomeBlendEnabled(spacing)) return sample;
         try(var profile=WorldgenProfiler.scope(Phase.BIOME_COLOR)) {
             int y=sample.terrainTopY()-1;
-            var tint=tints.computeIfAbsent(BlockPos.asLong(x,y,z),ignored -> blendedTints(x,y,z));
+            var tint=surfaceTints(x,y,z);
             return new SurfaceSample(sample.terrainTopY(),sample.waterTopY(),sample.biomeId(),
                 sample.terrain() && sample.material()==0?tint.grass():sample.color(),tint.water(),sample.terrain(),sample.water(),sample.material(),tint.foliage(),sample.materialState());
         }
     }
+
+    int treeFoliage(int x,int leafY,int z){
+        if(terrainEnvelope==null)return sample(x,z,1).foliageColor();
+        return biomeBlendEnabled(1)?surfaceTints(x,leafY,z).foliage():biomeAt(x,leafY,z).value().getFoliageColor();
+    }
+
+    private Tints surfaceTints(int x,int y,int z){
+        if(terrainEnvelope==null)return tints.computeIfAbsent(BlockPos.asLong(x,y,z),ignored->blendedTints(x,y,z));
+        int bx=(x&~3)+2,by=(y&~3)+2,bz=(z&~3)+2;
+        return tints.computeIfAbsent(BlockPos.asLong(bx,by,bz),ignored->sampleSurfaceTints(bx,by,bz));
+    }
+
+    private Tints sampleSurfaceTints(int x,int y,int z){
+        int grass=0,water=0,foliage=0;
+        // Space the eight-bit channels ten bits apart so four samples can be summed exactly.
+        for(int dz=-2;dz<=2;dz+=4)for(int dx=-2;dx<=2;dx+=4){
+            var biome=biomeAt(x+dx,y,z+dz).value();
+            grass+=spreadColor(biome.getGrassColor(x+dx,z+dz));
+            water+=spreadColor(biome.getWaterColor());
+            foliage+=spreadColor(biome.getFoliageColor());
+        }
+        return new Tints(averageFour(grass),averageFour(water),averageFour(foliage));
+    }
+
+    private static int spreadColor(int rgb){return ((rgb&0xff0000)<<4)|((rgb&0xff00)<<2)|(rgb&255);}
+    private static int averageFour(int sum){return ((sum>>>6)&0xff0000)|((sum>>>4)&0xff00)|((sum>>>2)&255);}
 
     private Tints blendedTints(int x,int y,int z) {
         var key=new TintKey(ChunkPos.pack(x>>4,z>>4),y);

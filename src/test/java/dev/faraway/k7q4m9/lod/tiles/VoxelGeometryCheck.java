@@ -6,6 +6,7 @@ import dev.faraway.k7q4m9.lod.generation.TileScheduler;
 import dev.faraway.k7q4m9.lod.mesh.HeightmapMeshBuilder;
 import dev.faraway.k7q4m9.lod.mesh.TileMesh.MeshPerimeter;
 import dev.faraway.k7q4m9.world.VegetationField;
+import dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample;
 
 import java.nio.*;
 import dev.faraway.k7q4m9.lod.mesh.*;
@@ -216,7 +217,7 @@ public final class VoxelGeometryCheck {
                 float[] position={f.x()+(word&127)*f.step(),f.y()+((word>>>14)&4095)*f.verticalStep(),f.z()+((word>>>7)&127)*f.step()};
                 float plane=position[n]+(sign>0?(n==1?f.verticalStep():f.step()):0);
                 var a=batch.appearances().get((int)(word>>>48));int color=a.a();
-                if(a.shade()!=0){int value=ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN?color:Integer.reverseBytes(color);int rgb=((value&255)<<16)|(value&0xff00)|((value>>>16)&255);float light=a.shade()==1?TileMesh.shade(face):(face==3?255:face==2?140:face<2?184:219)/255f;color=TileMesh.rgba(rgb,value>>>24,light);}
+                if(a.shade()!=0){int value=ByteOrder.nativeOrder()==ByteOrder.LITTLE_ENDIAN?color:Integer.reverseBytes(color);int rgb=((value&255)<<16)|(value&0xff00)|((value>>>16)&255);float light=a.shade()==1?TileMesh.shade(face):(face==3?255:face==2?140:face<2?184:219)/255f;color=TileMesh.rgba(rgb,a.material(),light);}
                 result.merge(n+"/"+(double)sign+"/"+plane+"/"+color,width*height*f.step()*(n==1?f.step():f.verticalStep()),Double::sum);
             }
         }
@@ -249,6 +250,26 @@ public final class VoxelGeometryCheck {
         var forestPlane=PlaneTile.generate(forestKey,forestSampler,()->false);
         var repeat=PlaneTile.fromSamples(forestKey,forestSampler,Columns.sampleSurface(forestKey,forestSampler,()->false),()->false);
         check(java.util.Arrays.equals(forestPlane.rgba(),repeat.rgba()),"Fresh and cached plane generation must use identical deterministic forest colors");
+        var shallow=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample((short)60,(short)63,0,0x112233,0x345678,true,true);
+        var wetSamples=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample[34*34];
+        java.util.Arrays.fill(wetSamples,shallow);
+        var wetKey=new TileKey(0,0,1);
+        var wetColumns=Columns.fromSamples(wetKey,forestSampler,()->false,false,wetSamples,true);
+        var packed=TileMesh.Format.PACKED_QUADS;
+        var wetMesh=new HeightmapMeshBuilder().buildStepped(wetColumns,()->false,true,packed);
+        var wetVoxel=new dev.faraway.k7q4m9.lod.mesh.VoxelMeshBuilder().build(
+            VoxelTile.generate(wetColumns,new VoxelTile.VerticalRange(-64,80,1),null,()->false),()->false,true,packed);
+        for(var mesh:java.util.List.of(wetMesh,wetVoxel)) {
+            check(mesh.packed().stream().anyMatch(b->b.frame().kind()==dev.faraway.k7q4m9.lod.mesh.QuadEncoder.BLOCK)
+                && mesh.packed().stream().anyMatch(b->b.frame().kind()==dev.faraway.k7q4m9.lod.mesh.QuadEncoder.TRANSPARENT_WATER)
+                && mesh.waterColors().rgb()[0]==0x03345678,"Transparent water must retain seabed geometry and actual water depth");
+        }
+        var wetPlane=PlaneTile.fromSamples(wetKey,forestSampler,wetSamples,()->false)
+            .withMaterials(wetSamples,()->false).withWaterBed(wetSamples,true,()->false);
+        check(wetPlane.materials().waterBed()[0]==0x03112233
+            && wetPlane.withWaterBed(wetSamples,false,()->false).materials().waterBed().length==0,
+            "Plane water depth and bed tint must be derived from the same samples and removable");
+
         var noTrees=PlaneTile.generate(forestKey,forestSampler,false,()->false);
         var cachedNoTrees=PlaneTile.fromSamples(forestKey,forestSampler,Columns.sampleSurface(forestKey,forestSampler,()->false),false,()->false);
         check(java.util.Arrays.equals(noTrees.rgba(),cachedNoTrees.rgba()),"Trees off must also apply when reusing surface samples");
@@ -312,6 +333,7 @@ public final class VoxelGeometryCheck {
         check(!PlaneTile.usePlane(decisionKey,63,decisionSamples,60),"A larger sampled elevation must select voxels");
         decisionSamples[decisionStride+1]=level;
         var reusedPlane=PlaneTile.fromSamples(decisionKey,63,decisionSamples,() -> false);
+        checkPlaneSeaLevelDeviation();
         check(reusedPlane.side()==decisionSide && (reusedPlane.rgba()[0]&255)==0x11,"Plane colors must use the sampled grid without its halo");
         var materialPlane=reusedPlane.withMaterials(decisionSamples,()->false);
         check(materialPlane.materials().bits()==0 && materialPlane.materials().ids().length==0,"Homogeneous planes must omit the ID map");
@@ -334,7 +356,7 @@ public final class VoxelGeometryCheck {
         var forestSamples=Columns.sampleSurface(forestKey,forestSampler,()->false);
         var texturedForest=repeat.withMaterials(forestSamples,forestSampler,true,()->false).materials();
         check(texturedForest.canopyTints().length==forestKey.blocks()/forestKey.spacing()*forestKey.blocks()/forestKey.spacing()*2,"Textured canopy must retain independent ground and foliage tint grids");
-        check(java.util.Arrays.stream(texturedForest.palette()).anyMatch(value->(value&0x1000000)!=0 && ((value>>>16)&255)==7),"Plane canopy must resolve the same leaf material as heightmap trees");
+        check(java.util.Arrays.stream(texturedForest.palette()).anyMatch(value->(value&TextureMaterial.PLANE_CANOPY)!=0 && ((value>>>TextureMaterial.PLANE_LEAF_SHIFT)&255)==7),"Plane canopy must resolve the same leaf material as heightmap trees");
         for(int i=0;i<texturedForest.canopyTints().length;i+=2)if((texturedForest.canopyTints()[i+1]>>>24)!=0)
             check(texturedForest.canopyTints()[i]==0x987654 && (texturedForest.canopyTints()[i+1]&0xffffff)==0x66aa44,"Baked canopy shading must not contaminate either biome tint");
         check(repeat.withMaterials(forestSamples,forestSampler,false,()->false).materials().canopyTints().length==0,"Disabling trees must omit canopy texture metadata");
@@ -400,5 +422,38 @@ public final class VoxelGeometryCheck {
         for(int i=0;i<b.remaining();i+=16) if(b.getFloat(i)==(east?mesh.key().blocks():0)) high=Math.max(high,b.getFloat(i+4));
         return high;
     }
+    private static void checkPlaneSeaLevelDeviation() {
+        var key=new TileKey(0,0,16);
+        int sea=63,threshold=5,side=key.blocks()/key.spacing(),stride=side+2;
+        var samples=new SurfaceSample[stride*stride];
+        var flat=new SurfaceSample((short)sea,(short)0,0,0x112233,0,true,false);
+        java.util.Arrays.fill(samples,flat);
+        samples[0]=new SurfaceSample((short)250,(short)0,0,0x112233,0,true,false);
+        samples[stride+1]=new SurfaceSample(Short.MIN_VALUE,(short)0,0,0,0,false,false);
+        var heights=PlaneTile.surfaceHeights(key,sea,samples);
+        check(heights.deviation(true)==0,"Plane selection must ignore the halo and absent ground");
+        check(PlaneTile.fromSamples(key,sea,samples,()->false).planeY()==sea,"Plane geometry must remain at sea level");
+
+        samples[stride+1]=new SurfaceSample((short)100,(short)0,0,0x112233,0,true,false);
+        heights=PlaneTile.surfaceHeights(key,sea,samples);
+        check(heights.deviation(true)==37 && heights.deviation(false)==37,"A raised plateau must count in both modes");
+
+        samples[stride+1]=new SurfaceSample((short)43,(short)0,0,0x112233,0,true,false);
+        heights=PlaneTile.surfaceHeights(key,sea,samples);
+        check(heights.deviation(true)==20 && heights.deviation(false)==0,"A dry depression must count in Transparent mode");
+
+        samples[stride+1]=new SurfaceSample((short)61,(short)63,0,0x112233,0x345678,true,true);
+        heights=PlaneTile.surfaceHeights(key,sea,samples);
+        check(heights.deviation(true)==2 && TileRepresentationSelector.select(key,heights.deviation(true),threshold,true,true,false,false,false)==Type.PLANE,
+            "Shallow water must satisfy the same Plane Threshold");
+        samples[stride+1]=new SurfaceSample((short)43,(short)63,0,0x112233,0x345678,true,true);
+        heights=PlaneTile.surfaceHeights(key,sea,samples);
+        check(heights.deviation(true)==20 && TileRepresentationSelector.select(key,heights.deviation(true),threshold,true,true,false,false,false)==Type.HEIGHTMAP,
+            "Deep water must keep its heightmap in Transparent mode");
+        check(TileRepresentationSelector.select(key,heights.deviation(false),threshold,true,true,false,false,false)==Type.PLANE
+            && TileRepresentationSelector.select(key,heights.deviation(true),threshold,true,false,false,false,false)==Type.PLANE,
+            "Deep water must allow Opaque and forced planes");
+    }
+
     private static void check(boolean value,String message) { if(!value) throw new AssertionError(message); }
 }

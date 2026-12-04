@@ -163,16 +163,16 @@ public final class TreeRegions implements AutoCloseable {
             try(var phase=WorldgenProfiler.scope(Phase.TREE_FILTER)){
                 existing.addTo(progress.blocks,region.originX()-1,region.originZ()-1,region.originX()+64,region.originZ()+64,stopped);
                 progress.blocks.keySet().removeAll(excluded);
-                var columns=new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
                 for(var block:progress.blocks.entrySet())if(block.getValue().is(net.minecraft.tags.BlockTags.LEAVES)){
-                    var pos=block.getKey();columns.add(net.minecraft.world.level.ChunkPos.pack(pos.getX(),pos.getZ()));
+                    var pos=block.getKey();
+                    progress.colors.merge(net.minecraft.world.level.ChunkPos.pack(pos.getX(),pos.getZ()),pos.getY(),Math::min);
                 }
-                progress.columns=columns.toLongArray();
+                progress.columns=progress.colors.keySet().stream().mapToLong(Long::longValue).toArray();
             }
         }
         while(progress.nextColor<progress.columns.length){
             check(stopped);long column=progress.columns[progress.nextColor];var pos=net.minecraft.world.level.ChunkPos.unpack(column);
-            progress.colors.put(column,terrain.sample(pos.x(),pos.z(),1).foliageColor());progress.nextColor++;
+            progress.colors.put(column,terrain.treeFoliage(pos.x(),progress.colors.get(column),pos.z()));progress.nextColor++;
         }
     }
     private static boolean inside(TileKey region,BlockPos pos){return pos.getX()>=region.originX()-1&&pos.getX()<=region.originX()+64&&pos.getZ()>=region.originZ()-1&&pos.getZ()<=region.originZ()+64;}

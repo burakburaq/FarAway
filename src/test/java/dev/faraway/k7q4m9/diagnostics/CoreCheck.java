@@ -23,6 +23,7 @@ public final class CoreCheck {
         checkFreecam();
         checkWorldGeneration();
         checkTileTransitions();
+        checkP0CoveragePriority();
         checkStagedRefinement();
         checkDualPlans();
         checkFrameRecording();
@@ -392,7 +393,7 @@ public final class CoreCheck {
         var levelsBySize=new java.util.HashMap<Integer,java.util.Set<Integer>>();
         for(var square:previewSquares) levelsBySize.computeIfAbsent(square.region().blocks(),ignored -> new java.util.HashSet<>()).add(square.lod());
         require(levelsBySize.values().stream().anyMatch(levels -> levels.size()>1),"Preview must allow different LOD colors for the same SOT");
-        require(previewSquares.stream().allMatch(square -> square.lod()>=Integer.numberOfTrailingZeros(square.region().sizeSpacing())-(square.lod()>=4?1:0) && square.lod()<=Integer.numberOfTrailingZeros(square.region().sizeSpacing())+1),"Preview SOT must preserve the near layout and allow far tile coalescing");
+        require(previewSquares.stream().allMatch(square -> square.lod()>=Integer.numberOfTrailingZeros(square.region().sizeSpacing())-1 && square.lod()<=Integer.numberOfTrailingZeros(square.region().sizeSpacing())+1),"Preview SOT must stay between 16 and 64 samples per side");
         require(dev.faraway.k7q4m9.render.TileOutlines.pendingOnly(previewSquares,actualPreviewPlan.leaves().stream().map(TileTransitions.Drawable::full).toList()).isEmpty(),"Fully displayed tiles must hide planned LOD outlines");
 
         var root=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,64);
@@ -405,7 +406,11 @@ public final class CoreCheck {
         var largeRadius=direct.plan(roots,16,100,16,0,320,1080,70,8,10000,512);
         require(!smallRadius.leaves().isEmpty() && largeRadius.leaves().size()>smallRadius.leaves().size(),"Render distance must bound the generation plan");
         require(smallRadius.leaves().stream().allMatch(k -> dev.faraway.k7q4m9.lod.planning.DirectLodPlanner.intersects(k,16,16,128)),"No planned leaf may be entirely outside render distance");
-        require(largeRadius.leaves().containsAll(smallRadius.leaves()),"Increasing distance must preserve the quality and keys of existing inner leaves");
+        require(smallRadius.leaves().stream().allMatch(inner -> largeRadius.leaves().stream().anyMatch(outer ->
+            outer.spacing()==inner.spacing() && outer.originX()<=inner.originX() && outer.originZ()<=inner.originZ()
+                && outer.originX()+outer.blocks()>=inner.originX()+inner.blocks()
+                && outer.originZ()+outer.blocks()>=inner.originZ()+inner.blocks())),
+            "Increasing distance must preserve inner coverage and sample spacing after coalescing");
         require(direct.plan(java.util.Set.of(new dev.faraway.k7q4m9.lod.tiles.TileKey(-2,-2,64)),16,100,16,0,320,1080,70,8,10000,128).leaves().isEmpty(),"Roots outside render distance must not generate tiles");
         var limited=direct.plan(roots,16,100,16,0,320,1080,70,8,1);
         require(limited.budgetLimited() && limited.leaves().isEmpty() && limited.deferred().contains(root),"Budget-limited intermediate tiles must be deferred, not generated");
@@ -495,8 +500,8 @@ public final class CoreCheck {
         require(pending.size()==1&&pending.getFirst().key().equals(bg),"Ready P1 must cover pending P0");
         var mode=dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.VIEW_FIRST;
         require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(view,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),mode)==0,"View First must prioritize P0");
-        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(bg,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.REVERSE)==0,"Reverse must prioritize P1");
-        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(bg,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.NEAREST_FIRST)==0,"Nearest First must give both plans the same tier");
+        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(bg,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.DISTANCE_FIRST)==0,"Distance First must prioritize P1");
+        require(dev.faraway.k7q4m9.lod.generation.TileScheduler.planPriority(bg,java.util.Set.of(view),java.util.Set.of(bg),java.util.Map.of(),dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.COMBINED)==0,"Combined must give both plans the same tier");
         var defaults=dev.faraway.k7q4m9.client.LodSettings.defaults();require(defaults.lodLowerTolerance()==7&&defaults.lodUpperTolerance()==7&&defaults.generation().scheduler().backgroundRefine()==14&&defaults.generation().scheduler().backgroundCoarsen()==14,"Independent P0/P1 hysteresis defaults");
         var roots=java.util.Set.of(new dev.faraway.k7q4m9.lod.tiles.TileKey(0,-1,16),new dev.faraway.k7q4m9.lod.tiles.TileKey(-1,-1,16));
         var rotation=new org.joml.Matrix4f().rotationX((float)Math.toRadians(45));
@@ -554,6 +559,33 @@ public final class CoreCheck {
         require(dev.faraway.k7q4m9.lod.generation.TileScheduler.resolveTransitions(children,java.util.Set.of(fallbackRoot),complete,java.util.Set.of()).equals(java.util.Set.of(fallbackRoot)),"A ready coarse tile must replace its children together");
     }
 
+    private static void checkP0CoveragePriority() {
+        var target=new dev.faraway.k7q4m9.lod.tiles.TileKey(-1,0,1);
+        var coarse=dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable.full(
+            new dev.faraway.k7q4m9.lod.tiles.TileKey(-1,0,8,1));
+        var medium=dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable.full(
+            new dev.faraway.k7q4m9.lod.tiles.TileKey(-1,0,4,1));
+        dev.faraway.k7q4m9.lod.generation.TileTransitions.RegionView inView=(x,z,maxX,maxZ)->true;
+        var empty=new dev.faraway.k7q4m9.lod.generation.TileTransitions.Coverage(java.util.List.of(),java.util.Set.of());
+        var lod3=new dev.faraway.k7q4m9.lod.generation.TileTransitions.Coverage(java.util.List.of(coarse),java.util.Set.of());
+        var lod2=new dev.faraway.k7q4m9.lod.generation.TileTransitions.Coverage(java.util.List.of(medium),java.util.Set.of());
+        require(empty.priority(target,3,inView)<lod3.priority(target,3,inView)
+            && lod3.priority(target,3,inView)==-3 && lod2.priority(target,3,inView)==0,
+            "P0 holes must precede three-level refinements, followed by two-level refinements");
+        require(lod3.priority(target,4,inView)==0,"Changing the P0 threshold must reclassify covered targets");
+        var partial=new dev.faraway.k7q4m9.lod.generation.TileTransitions.Coverage(java.util.List.of(),
+            java.util.Set.of(net.minecraft.world.level.ChunkPos.pack(-2,0),net.minecraft.world.level.ChunkPos.pack(-2,1)));
+        require(partial.priority(target,3,inView)==empty.priority(target,3,inView)
+            && partial.priority(target,3,(x,z,maxX,maxZ)->x< -16)==0,
+            "Drawable vanilla columns fill their part of the tile, and out-of-view gaps must be ignored");
+        var clipped=new dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable(coarse.key(),java.util.List.of(
+            new dev.faraway.k7q4m9.lod.generation.TileTransitions.Clip(16,0,32,32)));
+        var mixed=new dev.faraway.k7q4m9.lod.generation.TileTransitions.Coverage(java.util.List.of(clipped),
+            java.util.Set.of(net.minecraft.world.level.ChunkPos.pack(-2,0),net.minecraft.world.level.ChunkPos.pack(-2,1)));
+        require(mixed.priority(target,3,inView)==-3,
+            "Adjacent vanilla coverage and a clipped LOD must leave a refinement without a hole");
+    }
+
     private static void checkFrameRecording() {
         var recorder = new FrameRecorder(3);
         recorder.start(100);
@@ -598,6 +630,8 @@ public final class CoreCheck {
         require(budget.peak()==80, "Releasing memory must preserve the observed high-water mark");
         var growing=budget.tryReserve(40);
         require(growing.tryGrow(90) && budget.used()==90 && !growing.tryGrow(101),"A combined terrain/structure payload may grow only within the byte budget");
+        growing.shrinkTo(25);
+        require(budget.used()==25 && growing.bytes()==25 && budget.peak()==90,"Prepared uploads release unused staging headroom");
         growing.close(); growing.close();
         require(budget.used()==0 && !growing.tryGrow(100),"Growing reservations must release their full size once and remain closed");
         var fineKey=new dev.faraway.k7q4m9.lod.tiles.TileKey(0,0,1,1);
@@ -660,6 +694,16 @@ public final class CoreCheck {
         try {
             original=dev.faraway.k7q4m9.client.LodSettings.get();
             var defaults=dev.faraway.k7q4m9.client.LodSettings.defaults();
+            require(defaults.heapGiB()==4 && defaults.vramGiB()==4 && defaults.limitRam() && defaults.limitVram(),
+                "RAM and VRAM limits must default to 4 GiB");
+            require(defaults.disableVanillaCloud() && defaults.renderDistance()==48,
+                "Vanilla clouds must default to disabled and FarAway distance to 48 chunks");
+            require(defaults.transparentLodWater(),"LOD water must default to transparent");
+            require(defaults.renderDistanceFog()==dev.faraway.k7q4m9.client.LodSettings.FogMode.FARAWAY
+                && defaults.atmosphericFog()==dev.faraway.k7q4m9.client.LodSettings.FogMode.FARAWAY && defaults.atmosphericFogLimit()==50 && defaults.distanceFogStart()==75 && defaults.atmosphericFogDistance()==128,
+                "Both fog layers must default to FarAway with the expected start and limit");
+            require(defaults.generation().p0CoverageActive() && defaults.generation().p0MinLodGap()==3,
+                "P0 coverage must default to enabled with a three-level gap");
             require(defaults.generation().progressiveTransitions()&&defaults.generation().commandCompaction(),"Progressive transitions and compaction must default to On");
             var load=dev.faraway.k7q4m9.client.LodSettings.class.getDeclaredMethod("load");load.setAccessible(true);
             var planSettings=new java.util.Properties();
@@ -670,6 +714,7 @@ public final class CoreCheck {
             planSettings.setProperty("scheduler.position","24");planSettings.setProperty("scheduler.rotation","2");
             planSettings.setProperty("scheduler.fovPercent","5");planSettings.setProperty("scheduler.uploadMs","2.5");planSettings.setProperty("scheduler.uploadMiB","8");
             var lowVram=readSettings(planSettings,file,load);
+            require(lowVram.transparentLodWater(),"A config without an LOD water setting must use Transparent");
             require(lowVram.generation().scheduler().equals(new dev.faraway.k7q4m9.client.LodSettings.SchedulerOptions(24,2,5,2.5,8)) && lowVram.lodPlanHz()==60,"Scheduler thresholds, upload budgets and the expanded plan-rate range must load without resetting other options");
             dev.faraway.k7q4m9.client.LodSettings.save(lowVram);
             var savedScheduler=new java.util.Properties();try(var input=java.nio.file.Files.newInputStream(file)){savedScheduler.load(input);}
@@ -701,9 +746,9 @@ public final class CoreCheck {
             var plannedOnly=readSettings(properties,file,load);
             require(plannedOnly.previewMode()==0 && plannedOnly.showPlannedLods() && plannedOnly.genPreview(),"Planned tiles must work with boundary outlines off");
             require(independent.vramGiB()==1 && independent.adaptiveLods() && independent.performance()==3,"Adaptive must work independently at a 1 GiB limit while preserving Max performance");
-            int[] expectedWorkers={6,10,16,20};
+            int[] expectedWorkers={5,10,15,20};
             for(int effort=0;effort<4;effort++) {
-                require(dev.faraway.k7q4m9.client.LodSettings.workersForEffort(20,effort)==expectedWorkers[effort],"Generation effort percentages must use 30/50/80/100 percent of the limit");
+                require(dev.faraway.k7q4m9.client.LodSettings.workersForEffort(20,effort)==expectedWorkers[effort],"Generation effort percentages must use 25/50/75/100 percent of the limit");
                 require(dev.faraway.k7q4m9.client.LodSettings.workersForEffort(1,effort)==1,"Effort must always retain at least one worker");
                 properties.setProperty("generationEffort",Integer.toString(effort));
                 require(readSettings(properties,file,load).performance()==effort,"All four new effort values must survive persistence without legacy remapping");
@@ -723,8 +768,12 @@ public final class CoreCheck {
                 }
             }
             properties.remove("meshFormat");properties.remove("packedQuadMesh");properties.remove("binaryGreedyMeshing");
-            properties.setProperty("samplePixels","32");require(readSettings(properties,file,load).samplePixels()==4,"Old sample spacing values must clamp to the new maximum");
-            for(int spacing=1;spacing<=4;spacing++) {properties.setProperty("samplePixels",Integer.toString(spacing));require(readSettings(properties,file,load).samplePixels()==spacing,"All four sample spacing values must load exactly");}
+            properties.setProperty("samplePixels","32");
+            require(readSettings(properties,file,load).samplePixels()==5.511,"Old oversized spacing must clamp to the new maximum");
+            for(double spacing:new double[]{1,2,3,4,5,5.511,4.5,3.674,2.449}) {
+                properties.setProperty("samplePixels",Double.toString(spacing));
+                require(readSettings(properties,file,load).samplePixels()==spacing,"Preset and legacy sample spacing values must load exactly");
+            }
             properties.setProperty("planeOnly","true");
             var oldPlane=readSettings(properties,file,load);
             require(oldPlane.generatePlaneTiles() && !oldPlane.generateVoxelTiles(),"Legacy Plane Only must migrate to independent generation toggles");
@@ -777,23 +826,47 @@ public final class CoreCheck {
             dev.faraway.k7q4m9.client.LodSettings.setRenderDistance(128);
             var changed=dev.faraway.k7q4m9.client.LodSettings.get();
             require(changed.adaptiveLods() && changed.vramGiB()==1 && changed.showPlannedLods() && changed.previewMode()==3 && dev.faraway.k7q4m9.client.LodSettings.activeWorkers()==changed.workers(),"Distance changes must preserve Adaptive and VRAM; Max must use the worker limit");
+            properties.setProperty("renderDistance","321");
+            properties.setProperty("renderDistanceOverride","100");
+            var override=readSettings(properties,file,load);
+            require(override.renderDistance()==321 && override.effectiveRenderDistance()==100,"Override must keep the Advanced render distance separate");
+            dev.faraway.k7q4m9.client.LodSettings.save(override);
+            var savedOverride=new java.util.Properties();
+            try(var input=java.nio.file.Files.newInputStream(file)){savedOverride.load(input);}
+            require("321".equals(savedOverride.getProperty("renderDistance")) && "100".equals(savedOverride.getProperty("renderDistanceOverride")),"Both render distance values must survive save");
+            savedOverride.remove("renderDistanceOverride");
+            require(readSettings(savedOverride,file,load).effectiveRenderDistance()==321,"Clearing the override must restore the Advanced render distance");
             development[0]=false;
             require(!dev.faraway.k7q4m9.client.LodSettings.devToolsAvailable(),"Production must not expose DevTools");
             var production=new java.util.Properties();
-            production.setProperty("samplePixels","1");production.setProperty("renderDistance","256");
+            production.setProperty("samplePixels","2.449");production.setProperty("renderDistance","256");production.setProperty("renderDistanceOverride","100");
+            production.setProperty("renderDistanceFog","OFF");production.setProperty("atmosphericFog","VANILLA");production.setProperty("atmosphericFogLimit","40");production.setProperty("distanceFogStart","97");
+            production.setProperty("atmosphericFogDistance","192");
+            production.setProperty("transparentLodWater","false");
             production.setProperty("generationEffort","0");production.setProperty("generationPriority","REVERSE");
+            production.setProperty("prioritizeP0Coverage","false");production.setProperty("p0MinLodGap","5");
             production.setProperty("heapGiB","1");production.setProperty("vramGiB","1");
+            production.setProperty("limitRam","false");production.setProperty("limitVram","false");
             production.setProperty("diskCache.codec","LZ4");production.setProperty("diskCache.level","3");
             production.setProperty("diskCache.capacity","EXTENDED");production.setProperty("workers","invalid-hidden-value");
             production.setProperty("progressiveTransitions","false");production.setProperty("commandCompaction","false");
             production.setProperty("drawCalls","false");production.setProperty("p0RefineTolerance","bad");
             production.setProperty("diskCache.readWorkers","4");production.setProperty("diskCache.detailsHud","true");
             var release=readSettings(production,file,load);
-            require(release.samplePixels()==1&&release.renderDistance()==256&&release.performance()==0&&release.heapGiB()==1&&release.vramGiB()==1,
+            require(release.samplePixels()==2.449&&release.renderDistance()==256&&release.performance()==0&&release.heapGiB()==1&&release.vramGiB()==1,
                 "Production must preserve Basic/Advanced settings despite invalid hidden preferences");
-            require(release.generation().priority()==dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.REVERSE,
+            require(!release.limitRam() && !release.limitVram()
+                && release.heapBudgetGiB()==dev.faraway.k7q4m9.client.LodSettings.maxHeapGiB()
+                && release.vramBudgetBytes()==Long.MAX_VALUE,"Disabled manual memory limits must survive production settings");
+            require(release.generation().priority()==dev.faraway.k7q4m9.client.LodSettings.GenerationPriority.DISTANCE_FIRST,
                 "Production must preserve the Advanced generation priority");
-            var publicFields=java.util.Set.of("samplePixels","renderDistance","heapGiB","vramGiB","enabled","biomeBlendMaxLod","lodDistanceFog","performance","opaqueLeaves","adaptiveMaxLod","renderTiles","adaptiveLods","anisotropicFiltering","randomizedTextures","masterEnabled","planTiles","generation");
+            require(!release.generation().prioritizeP0Coverage() && release.generation().p0MinLodGap()==5,
+                "Production must preserve both public P0 coverage controls");
+            require(release.renderDistanceFog()==dev.faraway.k7q4m9.client.LodSettings.FogMode.OFF
+                && release.atmosphericFog()==dev.faraway.k7q4m9.client.LodSettings.FogMode.VANILLA && release.atmosphericFogLimit()==40 && release.distanceFogStart()==97 && release.atmosphericFogDistance()==192,
+                "Production must preserve the public fog settings");
+            require(!release.transparentLodWater(),"Production must preserve an explicit Opaque choice");
+            var publicFields=java.util.Set.of("samplePixels","renderDistance","heapGiB","vramGiB","limitRam","limitVram","enabled","biomeBlendMaxLod","renderDistanceFog","distanceFogStart","atmosphericFog","atmosphericFogLimit","atmosphericFogDistance","transparentLodWater","performance","opaqueLeaves","adaptiveMaxLod","renderTiles","adaptiveLods","anisotropicFiltering","randomizedTextures","masterEnabled","planTiles","generation");
             for(var field:release.getClass().getRecordComponents())if(!publicFields.contains(field.getName()))
                 require(field.getAccessor().invoke(release).equals(field.getAccessor().invoke(defaults)),"Hidden production default mismatch: "+field.getName());
             var cache=dev.faraway.k7q4m9.client.LodSettings.diskCache();

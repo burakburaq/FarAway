@@ -45,8 +45,16 @@ public final class AdaptiveBuffer implements AutoCloseable {
         if(closed)throw new IllegalStateException("Closed adaptive buffer");
         if(pending!=null)return Ready.COPYING;
         if(required<=capacity)return Ready.YES;
-        int n=round(required,step,max);if(n==0)return Ready.LIMIT;
-        var lease=owner.budget.tryReserve((long)n*stride);if(lease==null)return Ready.LIMIT;
+        int minimum=round(required,step,max);if(minimum==0)return Ready.LIMIT;
+        // Every preserved growth copies the live prefix. Grow large arrays geometrically
+        // while leaving most free VRAM available for sibling arrays and their migrations.
+        long free=Math.max(0,owner.budget.limit()-owner.budget.used());
+        long extraRecords=Math.min(64L<<20,free/16)/stride;
+        long target=Math.min(max,Math.min(capacity+capacity/2L,minimum+extraRecords));
+        int n=Math.max(minimum,(int)(target/step*step));
+        var lease=owner.budget.tryReserve((long)n*stride);
+        if(lease==null && n!=minimum){n=minimum;lease=owner.budget.tryReserve((long)n*stride);}
+        if(lease==null)return Ready.LIMIT;
         GpuBuffer next;
         try{next=create(n);}catch(RuntimeException|Error failure){lease.close();throw failure;}
         pending=next;pendingMemory=lease;pendingCapacity=n;copyBytes=preserve?(long)used*stride:0;copied=0;

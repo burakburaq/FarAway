@@ -7,9 +7,9 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 
 /** Worker-owned encoder. Geometry is always eight bytes; coordinate frames and appearances are shared. */
 public final class QuadEncoder implements TileMesh.Writer {
-    public static final int BLOCK=0,WATER=1,PLANE=2;
+    public static final int BLOCK=0,WATER=1,PLANE=2,TRANSPARENT_WATER=3;
     public record Frame(float x,float y,float z,float step,float verticalStep,int kind) {}
-    public record Appearance(int a,int b,int c,int d,int shade) {}
+    public record Appearance(int a,int b,int c,int d,int shade,int material) {}
     private record Plane(int face,float d) implements Comparable<Plane> {
         public int compareTo(Plane other){int n=Integer.compare(face,other.face);return n!=0?n:Float.compare(d,other.d);}
     }
@@ -37,16 +37,21 @@ public final class QuadEncoder implements TileMesh.Writer {
     private final int spacing;
     private final Map<Frame,Part> current=new HashMap<>();
     private final ArrayList<Part> parts=new ArrayList<>();
-    private int shade,kind;
+    private int shade,kind,material;
     private Float yBase;
     public QuadEncoder(TileKey key){spacing=key.spacing();}
-    @Override public int color(int rgb,int material,int face){shade=1;return TileMesh.rgba(rgb,material,1);}
-    @Override public int dimensionColor(int material,int face,boolean emissive){shade=emissive?0:2;return TileMesh.rgba(0xffffff,material,1);}
-    public void copyQuad(int face,float x,float y,float z,float dx,float dy,float dz,Appearance appearance){shade=appearance.shade();quad(face,x,y,z,dx,dy,dz,appearance.a(),appearance.b(),appearance.c(),appearance.d());}
-    public void water(float x,float y,float z,float width,float depth,int rgb){kind=WATER;quad(3,x,y,z,width,0,depth,TileMesh.rgba(rgb,(TextureMaterial.planeWater()&255)+1,1));}
+    @Override public int color(int rgb,int material,int face){shade=1;this.material=material;return TileMesh.rgba(rgb,255,1);}
+    @Override public int dimensionColor(int material,int face,boolean emissive){shade=emissive?0:2;this.material=material;return TileMesh.rgba(0xffffff,255,1);}
+    public void copyQuad(int face,float x,float y,float z,float dx,float dy,float dz,Appearance appearance){shade=appearance.shade();material=appearance.material();quad(face,x,y,z,dx,dy,dz,appearance.a(),appearance.b(),appearance.c(),appearance.d());}
+    public void water(float x,float y,float z,float width,float depth,int rgb){water(x,y,z,width,depth,rgb,false);}
+    void water(float x,float y,float z,float width,float depth,int rgb,boolean transparent){
+        kind=transparent?TRANSPARENT_WATER:WATER;
+        material=TextureMaterial.planeWaterMaterial()+1;
+        quad(3,x,y,z,width,0,depth,TileMesh.rgba(rgb,255,1));
+    }
     public void plane(float y,float size){kind=PLANE;quad(3,0,y,0,size,0,size,TileMesh.rgba(0xffffff,255,1));}
     @Override public void quad(int face,float x,float y,float z,float dx,float dy,float dz,int a,int b,int c,int d){
-        int mode=shade,type=kind;shade=0;kind=0;
+        int mode=shade,type=kind,materialCode=material;shade=0;kind=0;material=0;
         if(face<0||face>5)throw new IllegalArgumentException("Invalid face");
         int n=face/2,u=n==0?2:0,v=n==1?2:1;
         float lengthU=u==0?dx:dz,lengthV=v==1?dy:dz;
@@ -59,7 +64,7 @@ public final class QuadEncoder implements TileMesh.Writer {
         if(n==0)x=normalStart;else if(n==1)y=normalStart;else z=normalStart;
         if(yBase==null)yBase=(float)Math.floor(y);
         int width=exact(lengthU/step),height=exact(lengthV/(v==1?ys:step));
-        var appearance=new Appearance(a,b,c,d,mode);
+        var appearance=new Appearance(a,b,c,d,mode,materialCode);
         for(int iv=0;iv<height;){
             float py=y+(v==1?iv*ys:0),pz=z+(v==2?iv*step:0);
             long yCell=(long)Math.floor((py-yBase)/ys),zCell=(long)Math.floor(pz/step);

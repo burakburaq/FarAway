@@ -55,12 +55,12 @@ public final class HeightmapMeshBuilder {
                 for(int v=0;v<height;v++) for(int u=0;u<width;u++) {
                     int x=face<2?slice:u,y=face<2 || face>=4?v:slice,z=face<2?u:face>=4?slice:v;
                     int kind=tile.kind(x,y,z); long key=0;
-                    if(kind==1 && !tile.wet(x,z)) {
+                    if(kind==1) {
                         var d=DIR[face]; int neighbor=tile.kind(x+d[0],y+d[1],z+d[2]);
                         int surfaceTop=tile.terrainSurface(x,z);
                         int neighborTop=d[1]==0?tile.terrainSurface(x+d[0],z+d[2]):surfaceTop;
                         int clipBottom=d[1]==0?neighborTop:tile.bottom();
-                        if(d[1]==0 && tile.wet(x+d[0],z+d[2])) clipBottom=Math.max(clipBottom,tile.waterSurface(x+d[0],z+d[2]));
+                        if(!tile.transparentWater() && d[1]==0 && tile.wet(x+d[0],z+d[2])) clipBottom=Math.max(clipBottom,tile.waterSurface(x+d[0],z+d[2]));
                         boolean heightStep=d[1]==0 && neighbor==kind && surfaceTop>neighborTop
                             && tile.bottom()+(y+1)*tile.stepY()>neighborTop && tile.bottom()+y*tile.stepY()<surfaceTop;
                         if(face!=2 && (heightStep || (neighbor!=kind && neighbor!=1)) && Math.min(surfaceTop,tile.bottom()+(y+1)*tile.stepY())>clipBottom) {
@@ -68,7 +68,7 @@ public final class HeightmapMeshBuilder {
                             if(top<=tile.bottom()+y*tile.stepY()) top=tile.bottom()+(y+1)*tile.stepY();
                             // Include the water clip floor in the greedy key; unequal shoreline
                             // clipping must never merge into a submerged rectangle.
-                            key=((long)(tile.material(x,z)+1)<<56)|((long)(clipBottom+32768)<<40)|((long)(top+32768)<<24);
+                            key=((long)(tile.material(x,z,face)+1)<<32)|((long)(clipBottom+32768)<<16)|(top+32768);
                         }
                     }
                     mask[v*width+u]=key;
@@ -78,7 +78,7 @@ public final class HeightmapMeshBuilder {
                     int f=direction,plane=position;
                     int x=f<2?plane:u,y=f<2 || f>=4?v:plane,z=f<2?u:f>=4?plane:v;
                     int dx=f<2?1:w,dy=f<2 || f>=4?h:1,dz=f<2?w:f>=4?1:h;
-                    int material=(int)(key>>>56)-1,color=tile.surfaceColor(x,z),waterTop=(int)((key>>>24)&65535)-32768,clipBottom=(int)((key>>>40)&65535)-32768;
+                    int material=(int)(key>>>32)-1,color=tile.surfaceColor(x,z),waterTop=(int)(key&65535)-32768,clipBottom=(int)((key>>>16)&65535)-32768;
                     float shade=f==3?1:f==2?.5f:f<2?.72f:.86f;
                     if(material!=0) color=0xffffff;
                     int lowerY=Math.max(clipBottom,Math.min(tile.bottom()+y*tile.stepY(),waterTop));
@@ -112,13 +112,25 @@ public final class HeightmapMeshBuilder {
         // layer must survive even when no coarse voxel sample lands inside the water.
         // These caps replace grid-water top faces; identical heights meet exactly at LOD edges.
         long[] surface=new long[cells*cells];
-        for(int z=0;z<cells;z++) for(int x=0;x<cells;x++) surface[z*cells+x]=waterKey(tile,x,z);
+        int highestWater=tile.bottom();
+        for(int z=0;z<cells;z++) for(int x=0;x<cells;x++) {
+            surface[z*cells+x]=waterKey(tile,x,z);
+            if(tile.wet(x,z))highestWater=Math.max(highestWater,tile.waterSurface(x,z));
+        }
         GreedyMesher.merge(surface,cells,cells,cancelled,(x,z,w,h,key) -> {
             int top=tile.waterSurface(x,z);
-            if(writer instanceof QuadEncoder q)q.water(x*(float)spacing,top,z*(float)spacing,w*(float)spacing,h*(float)spacing,tile.waterColor(x,z));
+            if(writer instanceof QuadEncoder q)q.water(x*(float)spacing,top,z*(float)spacing,w*(float)spacing,h*(float)spacing,tile.waterColor(x,z),tile.transparentWater());
             else surfaceQuad(water,vertex,tile,x,z,w,h,spacing,top);
         });
-        return writer.finish(tile.key(),new byte[0],water.toByteArray(),tile.oceanOnly()?tile.waterSurface(0,0):tile.bottom(),tile.oceanOnly()?tile.waterSurface(0,0):tile.bottom()+tile.layers()*tile.stepY()).withVoxelSurface(surfaceProfile).withPerimeter(perimeter).withWaterColors(cells,tile::waterColor).withSurfaceAppearance(SurfaceAppearance.fromColumns(tile));
+        int maxY=tile.oceanOnly()?tile.waterSurface(0,0):tile.bottom()+tile.layers()*tile.stepY();
+        if(tile.transparentWater())maxY=Math.max(maxY,highestWater);
+        return writer.finish(tile.key(),new byte[0],water.toByteArray(),tile.oceanOnly()?tile.waterSurface(0,0):tile.bottom(),maxY)
+            .withVoxelSurface(surfaceProfile).withPerimeter(perimeter)
+            .withWaterColors(cells,(x,z)->{
+                int color=tile.waterColor(x,z)&0xffffff;
+                if(!tile.transparentWater() || !tile.wet(x,z))return color;
+                return color|(Math.clamp(tile.waterSurface(x,z)-tile.terrainSurface(x,z),1,255)<<24);
+            },tile.transparentWater()?(x,z)->tile.wet(x,z)?tile.waterSurface(x,z):Integer.MIN_VALUE:null).withSurfaceAppearance(SurfaceAppearance.fromColumns(tile));
     }
     private static int surfaceY(Columns tile,int x,int z) {
         return tile.wet(x,z)?tile.waterSurface(x,z):tile.terrainSurface(x,z);

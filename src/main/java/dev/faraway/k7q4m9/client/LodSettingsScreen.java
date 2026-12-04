@@ -18,7 +18,7 @@ import net.minecraft.network.chat.Component;
 public final class LodSettingsScreen extends Screen {
     private final SettingSlider[] sliders=new SettingSlider[20];
     private String error="";
-    private static final double[] DISTANCE_OPTIONS={32,64,96,128,256,512,1024,2048,8192,32768,1048576,5303300};
+    private static final double[] DISTANCE_OPTIONS={32,48,64,96,128,256,512,1024,2048,8192,32768,1048576,5303300};
     private EditBox customDistanceField,planRateField,sampleSpacingField;
     private final EditBox[] schedulerFields=new EditBox[5];
     private final EditBox[] toleranceFields=new EditBox[4];
@@ -26,15 +26,14 @@ public final class LodSettingsScreen extends Screen {
     private static final String[] TOLERANCE_KEYS={"p0_refine_tolerance","p0_coarsen_tolerance","p1_refine_tolerance","p1_coarsen_tolerance"};
     private static final String[] SCHEDULER_LABELS={"Plan Position Threshold (blocks)","Plan Rotation Threshold (deg)","Plan FOV Threshold (%)","Upload Time (ms)","Upload Size (MiB)"};
     private static final String[] SCHEDULER_KEYS={"plan_position","plan_rotation","plan_fov","upload_time","upload_size"};
-    private int sampleSpacing;
+    private double sampleSpacing;
     private boolean asyncPlanning;
     private Button asyncButton,adaptiveButton;
     private boolean adaptiveLods;
     private EditBox planeThresholdField,diagnosticsRateField,netherRenderCapField;
-    private boolean syncingDistance;
-    private boolean opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,frustumCullingEdges,frustumCulling;
+    private boolean opaqueLeaves,transparentLodWater,hiZOcclusion,hiZPaint,gpuBackfaceCulling,frustumCullingEdges,frustumCulling;
     private Button hiZButton,hiZPaintButton,backfaceButton,frustumEdgesButton,frustumCullingButton;
-    private Button opaqueLeavesButton,anisotropicButton,randomizedTexturesButton;
+    private Button opaqueLeavesButton,lodWaterButton,anisotropicButton,randomizedTexturesButton;
     private boolean randomizedTextures;
     private int anisotropicFiltering;
     private LodSettings.MipmapMode mipmapMode;
@@ -47,17 +46,22 @@ public final class LodSettingsScreen extends Screen {
     private boolean selectedSurface;
     private Button selectedSurfaceButton;
     private SettingSlider genPoolLimit,genPoolMemory,vanillaRenderDistance,vanillaSimulationDistance;
-    private boolean disableFog,clipDistance,enabled,wireframe,lodFog,colorByLod;
+    private boolean disableCloud,clipDistance,enabled,wireframe,colorByLod;
+    private LodSettings.FogMode renderDistanceFog,atmosphericFog;
+    private SettingSlider atmosphericFogLimit,distanceFogStart;
+    private EditBox atmosphericFogDistance;
     private boolean masterEnabled,planTiles;
     private Button masterButton,planTilesButton;
-    private Button fogButton,clipButton,enabledButton,wireframeButton,lodFogButton,colorByLodButton;
+    private Button atmosphericFogButton,cloudButton,clipButton,enabledButton,wireframeButton,renderDistanceFogButton,colorByLodButton;
     private boolean renderTiles,drawCalls;
     private Button renderTilesButton,drawCallsButton;
     private boolean performanceHud,tileDetailHud,advancedHud,hiZDetailsHud;
     private LodSettings.TriangleHudMode triangleHudMode;
     private Button advancedHudButton;
-    private Button performanceHudButton,performanceButton,qualityButton;
-    private Button generationPriorityButton;
+    private Button performanceHudButton,performanceButton,detailLevelButton;
+    private Button generationPriorityButton,p0CoverageButton;
+    private SettingSlider p0MinLodGap;
+    private boolean prioritizeP0Coverage;
     private LodSettings.GenerationPriority generationPriority;
     private Button triangleHudButton,tileDetailHudButton,hiZDetailsHudButton,diskCacheDetailsHudButton;
     private boolean diskCacheDetailsHud;
@@ -107,22 +111,43 @@ public final class LodSettingsScreen extends Screen {
     private Button noiseEnabledButton;
     private Button scatterModeButton;
     private enum Tab { BASIC, ADVANCED, DEVTOOLS }
+
+    private enum DetailLevel {
+        FASTEST("Fastest",LodSettings.MAX_SAMPLE_PIXELS,ChatFormatting.GOLD),
+        FASTER("Faster",4.5,ChatFormatting.DARK_GREEN),
+        FAST("Fast",3.674,ChatFormatting.DARK_GREEN),
+        DEFAULT("Default",3,ChatFormatting.DARK_GREEN),
+        QUALITY("Quality",2.449,ChatFormatting.RED);
+
+        private final String label;
+        private final double pixels;
+        private final ChatFormatting color;
+
+        DetailLevel(String label,double pixels,ChatFormatting color) {
+            this.label=label;
+            this.pixels=pixels;
+            this.color=color;
+        }
+    }
     private static Tab rememberedTab=Tab.BASIC;
     private Tab selected=LodSettings.devToolsAvailable()?rememberedTab:rememberedTab==Tab.DEVTOOLS?Tab.BASIC:rememberedTab;
 
     private Button basicTab,advancedTab,debugTab;
+    private Button limitRamButton,limitVramButton;
+    private boolean limitRam,limitVram;
     private final Screen parent;
     public LodSettingsScreen() { this(null); }
     public LodSettingsScreen(Screen parent) { super(Component.literal("FarAway Settings")); this.parent=parent; }
     @Override public void onClose() { if(parent!=null) minecraft.gui.setScreen(parent); else super.onClose(); }
     @Override protected void init() {
         var values=LodSettings.get();
-        qualityButton=null;
+        detailLevelButton=null;
         masterEnabled=values.masterEnabled();planTiles=values.planTiles();
-        double heapMax=LodSettings.maxHeapGiB(),heapSliderMax=heapMax<1?heapMax:Math.floor(heapMax);
-        double[] initial={values.samplePixels(),values.workers(),values.renderDistance(),values.heapGiB(),Math.min(4,values.vramGiB()),values.biomeBlendMaxLod(),values.minLodVisible(),values.maxLodVisible(),values.previewMode(),values.planeThreshold(),values.scatterStrength(),values.scatterScale(),values.scatterSeedOffset(),values.noiseBottom(),values.noiseTop(),values.lodLowerTolerance(),values.lodUpperTolerance(),values.adaptiveMaxLod(),values.generation().scheduler().backgroundRefine(),values.generation().scheduler().backgroundCoarsen()};
-        double[] min={1,1,1,1,1,-1,0,0,0,1,0,1,-50,-100,-100,0,0,0,0,0}, max={4,Math.max(1,Runtime.getRuntime().availableProcessors()),6_000_000,Math.max(1,heapSliderMax)+1,4,18,18,18,3,100,100,20,50,100,100,90,100,18,100,90};
-        String[] names={"Sample Spacing (px)","Worker Limit","Render Distance","RAM","VRAM","Biome Blend Distance","Nearest LOD","Farthest LOD","Preview","Plane Threshold","Scatter Strength","Scatter Scale","Scatter Offset","Noise Bottom","Noise Top","P0 Coarsen Tolerance (%)","P0 Refine Tolerance (%)","Adaptive Max LOD","P1 Refine Tolerance (%)","P1 Coarsen Tolerance (%)"};
+        double heapSliderMax=Math.max(4,Math.max(Math.floor(LodSettings.maxHeapGiB()),Math.ceil(values.heapGiB())));
+        limitRam=values.limitRam();limitVram=values.limitVram();
+        double[] initial={values.samplePixels(),values.workers(),values.renderDistance(),values.heapGiB(),values.vramGiB(),values.biomeBlendMaxLod(),values.minLodVisible(),values.maxLodVisible(),values.previewMode(),values.planeThreshold(),values.scatterStrength(),values.scatterScale(),values.scatterSeedOffset(),values.noiseBottom(),values.noiseTop(),values.lodLowerTolerance(),values.lodUpperTolerance(),values.adaptiveMaxLod(),values.generation().scheduler().backgroundRefine(),values.generation().scheduler().backgroundCoarsen()};
+        double[] min={1,1,1,1,1,-1,0,0,0,1,0,1,-50,-100,-100,0,0,0,0,0}, max={4,Math.max(1,Runtime.getRuntime().availableProcessors()),6_000_000,heapSliderMax,Math.max(4,Math.ceil(values.vramGiB())),18,18,18,3,100,100,20,50,100,100,90,100,18,100,90};
+        String[] names={"Sample Spacing (px)","Worker Limit","Render Distance","RAM Limit","VRAM Limit","Biome Blend Distance","Nearest LOD","Farthest LOD","Preview","Plane Threshold","Scatter Strength","Scatter Scale","Scatter Offset","Noise Bottom","Noise Top","P0 Coarsen Tolerance (%)","P0 Refine Tolerance (%)","Adaptive Max LOD","P1 Refine Tolerance (%)","P1 Coarsen Tolerance (%)"};
         int left=controlsLeft(),top=TABS_Y;
         customDistanceField=null; planeThresholdField=null;
         java.util.Arrays.fill(sliders,null);
@@ -142,12 +167,26 @@ public final class LodSettingsScreen extends Screen {
             if(i==5) sliders[i].setTooltip(net.minecraft.client.gui.components.Tooltip.create(Component.literal("Maximum LOD level with biome blending. Off disables blending.")));
             addRenderableWidget(sliders[i]);
         }
-        sampleSpacing=(int)values.samplePixels();
-        sampleSpacingField=new EditBox(font,left+270,top+44,40,20,Component.literal("Sample Spacing (px)"));
-        sampleSpacingField.setMaxLength(1);sampleSpacingField.setValue(Integer.toString(sampleSpacing));
+        limitRamButton=addRenderableWidget(new FlatButton(left,top,150,limitRamLabel(),b -> {
+            limitRam=!limitRam;b.setMessage(limitRamLabel());updateWidgetStates();
+        }));
+        limitVramButton=addRenderableWidget(new FlatButton(left+160,top,150,limitVramLabel(),b -> {
+            limitVram=!limitVram;b.setMessage(limitVramLabel());updateWidgetStates();
+        }));
+        sampleSpacing=values.samplePixels();
+        sampleSpacingField=new EditBox(font,left+264,top+44,46,20,Component.literal("Sample Spacing (px)"));
+        sampleSpacingField.setMaxLength(20);
+        sampleSpacingField.setValue(sampleSpacingText(sampleSpacing));
         sampleSpacingField.setResponder(text -> {
-            if(!text.matches("[1-4]?")) {sampleSpacingField.setValue(Integer.toString(sampleSpacing));return;}
-            if(!text.isEmpty()) {sampleSpacing=Integer.parseInt(text);if(qualityButton!=null)updateGraphicsButton();}
+            if(!text.matches("[0-9]*(\\.[0-9]*)?")) {
+                setSampleSpacing(sampleSpacing);
+                return;
+            }
+            if(text.isEmpty() || text.equals("."))return;
+            double pixels=Double.parseDouble(text);
+            if(pixels<1 || pixels>LodSettings.MAX_SAMPLE_PIXELS)return;
+            sampleSpacing=pixels;
+            if(detailLevelButton!=null)updateDetailLevelButton();
         });
         addRenderableWidget(sampleSpacingField);
 
@@ -189,30 +228,18 @@ public final class LodSettingsScreen extends Screen {
         noiseEnabledButton=addRenderableWidget(new FlatButton(left,top+44,153,noiseEnabledLabel(),b -> setNoiseEnabled(!noiseEnabled)));
         scatterMode=values.scatterMode();
         scatterModeButton=addRenderableWidget(new FlatButton(left+157,top+44,153,scatterModeLabel(),b -> { scatterMode=1-scatterMode; b.setMessage(scatterModeLabel()); }));
-        customDistanceField=new EditBox(font,left+250,top+44,60,20,Component.literal("Render Distance"));
+        customDistanceField=new EditBox(font,left+114,top+44,46,20,Component.literal("Override Render Distance"));
         customDistanceField.setMaxLength(7);
-        customDistanceField.setValue(Integer.toString(Math.max(32,Math.min(5_303_300,values.renderDistance()))));
-        sliders[2].updateMessage();
-        String[] lastDistance={customDistanceField.getValue()};
-        customDistanceField.setResponder(value -> {
-            if(!value.matches("[0-9]*")) { customDistanceField.setValue(lastDistance[0]); return; }
-            lastDistance[0]=value;
-            if(syncingDistance) return;
-            try {
-                int distance=Integer.parseInt(value);
-                if(distance>=32 && distance<=5_303_300) {
-                    syncingDistance=true; sliders[2].setNumber(distance); syncingDistance=false;
-                    sliders[2].updateMessage();
-                }
-            } catch(NumberFormatException ignored) { }
-        });
+        customDistanceField.setValue(values.renderDistanceOverride()==0?"":Integer.toString(values.renderDistanceOverride()));
+        digitsOnly(customDistanceField);
         addRenderableWidget(customDistanceField);
         netherRenderCapField=new EditBox(font,left+250,top+44,60,20,Component.literal("Nether Render Distance Cap"));
         netherRenderCapField.setMaxLength(7);
         netherRenderCapField.setValue(Integer.toString(values.generation().netherRenderCap()));
         digitsOnly(netherRenderCapField);
         addRenderableWidget(netherRenderCapField);
-        disableFog=values.disableDistanceFog(); clipDistance=values.clipDistance(); enabled=values.enabled(); wireframe=values.wireframe(); lodFog=values.lodDistanceFog(); colorByLod=values.colorByLod();
+        renderDistanceFog=values.renderDistanceFog(); atmosphericFog=values.atmosphericFog();
+        disableCloud=values.disableVanillaCloud(); clipDistance=values.clipDistance(); enabled=values.enabled(); wireframe=values.wireframe(); colorByLod=values.colorByLod();
         enabledButton=addRenderableWidget(new FlatButton(left,top+44,150,enabledLabel(), b -> { enabled=!enabled; b.setMessage(enabledLabel()); }));
         clipButton=addRenderableWidget(new FlatButton(left+160,top+116,150,clipLabel(), b -> { clipDistance=!clipDistance; b.setMessage(clipLabel()); }));
         performance=values.performance(); performanceHud=values.performanceHud();
@@ -221,10 +248,23 @@ public final class LodSettingsScreen extends Screen {
         generationPriority=values.generation().priority();
         generationPriorityButton=addRenderableWidget(new FlatButton(left,top,CONTROLS_WIDTH,generationPriorityLabel(),b -> {
             generationPriority=generationPriority.next();
-            b.setMessage(generationPriorityLabel());
+            updateGenerationPriorityButton();
+            updateWidgetStates();
         }));
-        qualityButton=addRenderableWidget(new FlatButton(left,top+68,310,qualityLabel(),b -> {setSampleSpacing(sampleSpacing==1?4:sampleSpacing-1);}));
-        updateGraphicsButton();updateEffortButton();
+        updateGenerationPriorityButton();
+        prioritizeP0Coverage=values.generation().prioritizeP0Coverage();
+        p0CoverageButton=addRenderableWidget(new FlatButton(left,top,150,p0CoverageLabel(),b -> {
+            prioritizeP0Coverage=!prioritizeP0Coverage;
+            b.setMessage(p0CoverageLabel());
+            updateWidgetStates();
+        }));
+        p0MinLodGap=addRenderableWidget(new SettingSlider(left+160,top,150,"P0 Min LOD Gap",1,18,values.generation().p0MinLodGap(),26));
+        detailLevelButton=addRenderableWidget(new FlatButton(left,top+68,310,detailLevelLabel(detailLevel()),b -> {
+            var current=detailLevel();
+            var levels=DetailLevel.values();
+            setSampleSpacing(levels[current==null?0:(current.ordinal()+1)%levels.length].pixels);
+        }));
+        updateDetailLevelButton();updateEffortButton();
 
         renderTiles=values.renderTiles();drawCalls=values.drawCalls();
         renderTilesButton=addRenderableWidget(new FlatButton(left,top+140,150,renderTilesLabel(),b -> {renderTiles=!renderTiles;b.setMessage(renderTilesLabel());}));
@@ -250,8 +290,21 @@ public final class LodSettingsScreen extends Screen {
             diskCacheDetailsHud=!diskCacheDetailsHud;b.setMessage(diskCacheDetailsHudLabel());
         }));
 
-        fogButton=addRenderableWidget(new FlatButton(left+160,top+140,150,fogLabel(), b -> { disableFog=!disableFog; b.setMessage(fogLabel()); }));
-        lodFogButton=addRenderableWidget(new FlatButton(left,top+116,150,lodFogLabel(), b -> { lodFog=!lodFog; b.setMessage(lodFogLabel()); }));
+        atmosphericFogButton=addRenderableWidget(new FlatButton(left+160,top,150,atmosphericFogLabel(),b -> {
+            atmosphericFog=atmosphericFog.next(); b.setMessage(atmosphericFogLabel());updateWidgetStates();
+        }));
+        atmosphericFogLimit=addRenderableWidget(new SettingSlider(left+160,top,150,"Atmospheric Limit",0,100,values.atmosphericFogLimit(),24));
+        atmosphericFogDistance=new EditBox(font,left+160,top,150,20,Component.literal("Atmospheric Fog Distance in chunks"));
+        atmosphericFogDistance.setMaxLength(7);
+        atmosphericFogDistance.setValue(Integer.toString(values.atmosphericFogDistance()));
+        atmosphericFogDistance.setHint(Component.literal(Integer.toString(LodSettings.DEFAULT_ATMOSPHERIC_FOG_DISTANCE)));
+        digitsOnly(atmosphericFogDistance);
+        addRenderableWidget(atmosphericFogDistance);
+        cloudButton=addRenderableWidget(new FlatButton(left,top+140,150,cloudLabel(),b -> { disableCloud=!disableCloud; b.setMessage(cloudLabel()); }));
+        renderDistanceFogButton=addRenderableWidget(new FlatButton(left,top,150,renderDistanceFogLabel(),b -> {
+            renderDistanceFog=renderDistanceFog.next(); b.setMessage(renderDistanceFogLabel());updateWidgetStates();
+        }));
+        distanceFogStart=addRenderableWidget(new SettingSlider(left,top,150,"Distance Fog Start",0,99,values.distanceFogStart(),25));
 
         colorByLodButton=addRenderableWidget(new FlatButton(left+105,top+92,100,colorByLodLabel(), b -> { colorByLod=!colorByLod; b.setMessage(colorByLodLabel()); }));
         wireframeButton=addRenderableWidget(new FlatButton(left+210,top+92,100,wireframeLabel(), b -> { wireframe=!wireframe; b.setMessage(wireframeLabel()); }));
@@ -263,6 +316,11 @@ public final class LodSettingsScreen extends Screen {
 
 
         opaqueLeaves=values.opaqueLeaves();
+        transparentLodWater=values.transparentLodWater();
+        lodWaterButton=addRenderableWidget(new FlatButton(left+160,top,150,lodWaterLabel(),b -> {
+            transparentLodWater=!transparentLodWater;
+            b.setMessage(lodWaterLabel());
+        }));
         opaqueLeavesButton=addRenderableWidget(new FlatButton(left+160,top+68,150,opaqueLeavesLabel(),b -> {opaqueLeaves=!opaqueLeaves;b.setMessage(opaqueLeavesLabel());}));
 
         mipmapMode=values.mipmapMode();
@@ -370,7 +428,7 @@ public final class LodSettingsScreen extends Screen {
 
 
         addRenderableWidget(withTooltip(
-            new FlatButton(left,footerY(),100,Component.literal("Reset Page"),button -> resetPage()),"action.reset_page"));
+            new FlatButton(left,footerY(),100,Component.literal("Reset Settings"),button -> resetSettings()),"action.reset_settings"));
         applyButton=addRenderableWidget(withTooltip(
             new FlatButton(left+105,footerY(),100,Component.literal("Apply"),button -> save()),"action.apply"));
         addRenderableWidget(withTooltip(
@@ -395,30 +453,39 @@ public final class LodSettingsScreen extends Screen {
     private void configureBasicLayout(int left) {
         basicRows.clear();
         pageControl(basicRows,masterButton,left,0,CONTROLS_WIDTH,"enable_faraway");
-        pageControl(basicRows,planTilesButton,left,1,100,"plan_tiles");
-        pageControl(basicRows,enabledButton,left+105,1,100,"generate_tiles");
-        pageControl(basicRows,renderTilesButton,left+210,1,100,"render_tiles");
-        pageControl(basicRows,qualityButton,left,2,150);
+        pageControl(basicRows,enabledButton,left,1,150,"generate_tiles");
+        pageControl(basicRows,renderTilesButton,left+160,1,150,"render_tiles");
+        pageControl(basicRows,detailLevelButton,left,2,150);
         pageControl(basicRows,performanceButton,left+160,2,150);
+        pageControl(basicRows,sliders[2],left,3,CONTROLS_WIDTH,"render_distance");
     }
     private void configureAdvancedLayout(int left) {
         advancedRows.clear();
-        pageControl(advancedRows,sliders[3],left,1,150,"ram");
-        pageControl(advancedRows,sliders[4],left+160,1,150,"vram");
-        pageControl(advancedRows,sliders[2],left,4,150,"render_distance");
-        pageControl(advancedRows,sliders[5],left+160,4,150,"biome_blend_distance");
-        pageControl(advancedRows,adaptiveButton,left,5,150,"adaptive_lod");
-        pageControl(advancedRows,sliders[17],left+160,5,150,"adaptive_max_lod");
-        pageControl(advancedRows,generationPriorityButton,left,6,CONTROLS_WIDTH,"generation_priority");
-        pageControl(advancedRows,lodFogButton,left,9,150,"lod_fog");
-        pageControl(advancedRows,opaqueLeavesButton,left+160,9,150,"opaque_leaves");
-        pageControl(advancedRows,anisotropicButton,left,10,150,"anisotropic_filtering");
-        pageControl(advancedRows,randomizedTexturesButton,left+160,10,150,"randomized_textures");
-        pageControl(advancedRows,diskCacheButton,left,13,150,"persistent_cache");
-        pageControl(advancedRows,diskCapacityButton,left+160,13,150,"disk_capacity");
-        pageControl(advancedRows,cacheCodecButton,left,14,150,"cache_compression");
-        pageControl(advancedRows,cacheLevel,left+160,14,150,"compression_level");
-        pageControl(advancedRows,customDiskCapacity,left+160,15,150);
+        pageControl(advancedRows,limitRamButton,left,1,150,"limit_ram");
+        pageControl(advancedRows,limitVramButton,left+160,1,150,"limit_vram");
+        pageControl(advancedRows,sliders[3],left,2,150,"ram");
+        pageControl(advancedRows,sliders[4],left+160,2,150,"vram");
+        pageControl(advancedRows,sliders[5],left,5,CONTROLS_WIDTH,"biome_blend_distance");
+        pageControl(advancedRows,adaptiveButton,left,6,150,"adaptive_lod");
+        pageControl(advancedRows,sliders[17],left+160,6,150,"adaptive_max_lod");
+        pageControl(advancedRows,generationPriorityButton,left,7,CONTROLS_WIDTH);
+        pageControl(advancedRows,p0CoverageButton,left,8,150,"p0_coverage");
+        pageControl(advancedRows,p0MinLodGap,left+160,8,150,"p0_min_lod_gap");
+        pageControl(advancedRows,planTilesButton,left,9,CONTROLS_WIDTH,"plan_tiles");
+        pageControl(advancedRows,renderDistanceFogButton,left,12,150,"render_distance_fog");
+        pageControl(advancedRows,atmosphericFogButton,left+160,12,150,"atmospheric_fog");
+        pageControl(advancedRows,distanceFogStart,left,13,150,"distance_fog_start");
+        pageControl(advancedRows,atmosphericFogLimit,left+160,13,150,"atmospheric_fog_limit");
+        pageControl(advancedRows,atmosphericFogDistance,left+160,14,150,"atmospheric_fog_distance");
+        pageControl(advancedRows,anisotropicButton,left,15,150,"anisotropic_filtering");
+        pageControl(advancedRows,randomizedTexturesButton,left+160,15,150,"randomized_textures");
+        pageControl(advancedRows,opaqueLeavesButton,left,16,150,"opaque_leaves");
+        pageControl(advancedRows,lodWaterButton,left+160,16,150,"lod_water");
+        pageControl(advancedRows,diskCacheButton,left,19,150,"persistent_cache");
+        pageControl(advancedRows,diskCapacityButton,left+160,19,150);
+        pageControl(advancedRows,cacheCodecButton,left,20,150,"cache_compression");
+        pageControl(advancedRows,cacheLevel,left+160,20,150,"compression_level");
+        pageControl(advancedRows,customDiskCapacity,left+160,21,150);
     }
 
     private void initializeDiskCacheControls(int left,int top) {
@@ -431,7 +498,7 @@ public final class LodSettingsScreen extends Screen {
         }));
         diskCapacityButton=addRenderableWidget(new FlatButton(left,top,150,diskCapacityLabel(),b -> {
             var choices=Capacity.values();
-            diskCapacity=choices[(diskCapacity.ordinal()+1)%choices.length];b.setMessage(diskCapacityLabel());
+            setDiskCapacity(choices[(diskCapacity.ordinal()+1)%choices.length]);
         }));
         cacheCodecButton=addRenderableWidget(new FlatButton(left,top,150,cacheCodecLabel(),b -> {
             var choices=Codec.values();
@@ -441,7 +508,10 @@ public final class LodSettingsScreen extends Screen {
         cacheLevel=addRenderableWidget(new CacheLevelSlider(left,top));
         customDiskCapacity=new EditBox(font,left,top,150,20,Component.literal("Custom Capacity (MiB)"));
         customDiskCapacity.setMaxLength(12);customDiskCapacity.setValue(Long.toString(current.customMiB()));
-        digitsOnly(customDiskCapacity);addRenderableWidget(customDiskCapacity);
+        digitsOnly(customDiskCapacity,this::updateDiskCapacityTooltip);
+
+        addRenderableWidget(customDiskCapacity);
+        updateDiskCapacityTooltip();
 
         for(int i=0;i<evictionFields.length;i++) {
             var field=new EditBox(font,left,top,150,20,Component.literal(EVICTION_LABELS[i]));
@@ -476,6 +546,24 @@ public final class LodSettingsScreen extends Screen {
         return new int[]{workers.read(),workers.write(),workers.decode(),workers.readQueueMiB(),workers.writeQueueMiB()};
     }
 
+    private void setDiskCapacity(Capacity capacity) {
+        diskCapacity=capacity;
+        diskCapacityButton.setMessage(diskCapacityLabel());
+        updateDiskCapacityTooltip();
+        layoutPage();
+    }
+
+    private void updateDiskCapacityTooltip() {
+        Component limit=switch(diskCapacity) {
+            case UNLIMITED -> Component.translatable("tooltip.faraway.settings.disk_capacity.unlimited");
+            case CUSTOM -> customDiskCapacity.getValue().isEmpty()
+                ?Component.translatable("tooltip.faraway.settings.disk_capacity.custom")
+                :Component.literal(customDiskCapacity.getValue()+" MiB");
+            default -> Component.literal(diskCapacity.mib()<1024?diskCapacity.mib()+" MB":diskCapacity.mib()/1024+" GB");
+        };
+        diskCapacityButton.setTooltip(Tooltip.create(Component.translatable("tooltip.faraway.settings.disk_capacity",limit)));
+    }
+
     private Component diskCapacityLabel() { return Component.literal("Disk Capacity: "+diskCapacity.label); }
     private Component cacheCodecLabel() {
         return Component.literal("Cache Compression: "+(cacheProfile.codec()==Codec.NONE?"None":cacheProfile.codec().name()));
@@ -488,7 +576,7 @@ public final class LodSettingsScreen extends Screen {
         long custom=LodSettings.diskCache().customMiB();
         if(diskCapacity==Capacity.CUSTOM || !customDiskCapacity.getValue().isEmpty())
             custom=Long.parseLong(customDiskCapacity.getValue());
-        if(custom==0 && diskCapacity!=Capacity.CUSTOM)custom=LodSettings.diskCache().customMiB();
+        if(custom<=0 && diskCapacity!=Capacity.CUSTOM)custom=LodSettings.diskCache().customMiB();
         var e=evictionFields;
         return new DiskCacheSettings(diskCacheEnabled,cacheProfile,diskCapacity,custom,new DiskCacheSettings.Eviction(
             Double.parseDouble(e[0].getValue()),Double.parseDouble(e[1].getValue()),Double.parseDouble(e[2].getValue()),
@@ -530,7 +618,7 @@ public final class LodSettingsScreen extends Screen {
         debugControl(clipButton,left+160,3,150,"clip_chunks");
         debugControl(sliders[6],left,4,150,"nearest_lod");
         debugControl(sliders[7],left+160,4,150,"farthest_lod");
-        debugControl(customDistanceField,left+100,5,50);debugControl(sampleSpacingField,left+270,5,40);
+        debugControl(customDistanceField,left+126,5,46,"override_render_distance");debugControl(sampleSpacingField,left+264,5,46);
         debugControl(screenSpaceButton,left,6,150,"lod_planner");
         debugControl(drawCallsButton,left+160,6,150,"draw_calls");
         debugControl(netherRenderCapField,left+250,7,60);
@@ -550,8 +638,8 @@ public final class LodSettingsScreen extends Screen {
         debugControl(hiZDetailsHudButton,left,15,150,"hiz_details_hud");
         debugControl(diskCacheDetailsHudButton,left+160,15,150,"disk_cache_details_hud");
 
-        debugControl(sliders[1],left,18,310,"worker_limit");
-        debugControl(fogButton,left,19,150,"disable_vanilla_fog");
+        debugControl(sliders[1],left,18,150,"worker_limit");
+        debugControl(cloudButton,left+160,18,150,"disable_vanilla_cloud");
         debugControl(mipmapButton,left+160,19,150,"force_mipmap");
         debugControl(lockedOptionsButton,left,20,150,"locked_options");
         debugControl(hideLockedOptionsButton,left+160,20,150,"hide_locked_options");
@@ -613,7 +701,7 @@ public final class LodSettingsScreen extends Screen {
     private java.util.Map<AbstractWidget,Integer> pageRows(Tab tab) {
         return switch(tab){case BASIC -> basicRows;case ADVANCED -> advancedRows;case DEVTOOLS -> debugRows;};
     }
-    private int logicalPageRows(Tab tab) {return switch(tab){case BASIC -> 3;case ADVANCED -> 17;case DEVTOOLS -> DEBUG_ROW_COUNT;};}
+    private int logicalPageRows(Tab tab) {return switch(tab){case BASIC -> 4;case ADVANCED -> 23;case DEVTOOLS -> DEBUG_ROW_COUNT;};}
     private int pageRowCount(Tab tab) {return pageRowsByPosition.get(tab).length;}
     private int panelLeft() { return (width-PANEL_WIDTH)/2; }
     private int controlsLeft() { return panelLeft()+(PANEL_WIDTH-CONTROLS_WIDTH)/2; }
@@ -622,10 +710,10 @@ public final class LodSettingsScreen extends Screen {
 
     private void configureSections(int left) {
         sectionButtons.clear();
-        addSection(Tab.ADVANCED,left,0,"Resources","section.resources");
-        addSection(Tab.ADVANCED,left,3,"LOD","section.lod");
-        addSection(Tab.ADVANCED,left,8,"Rendering","section.rendering");
-        addSection(Tab.ADVANCED,left,12,"Disk Cache","section.disk_cache");
+        addSection(Tab.ADVANCED,left,0,"Resource Limit","section.resources");
+        addSection(Tab.ADVANCED,left,4,"LOD","section.lod");
+        addSection(Tab.ADVANCED,left,11,"Rendering","section.rendering");
+        addSection(Tab.ADVANCED,left,18,"Disk Cache","section.disk_cache");
         if(!LodSettings.devToolsAvailable())return;
         addSection(Tab.DEVTOOLS,left,0,"Tile Rendering","section.tile_rendering");
         addSection(Tab.DEVTOOLS,left,8,"Utility","section.utility");
@@ -669,7 +757,8 @@ public final class LodSettingsScreen extends Screen {
                 boolean heading=sectionButtons.containsKey(section);
                 if(heading)collapsed=!expandedSections.contains(section);
                 boolean hiddenDebugRow=tab==Tab.DEVTOOLS && (!tileGenPool && row==46);
-                if(!heading && (collapsed || hiddenDebugRow || hideNoise && row>NOISE_ROW && row<=LAST_NOISE_DETAIL_ROW)) {
+                boolean hiddenCustomCapacity=tab==Tab.ADVANCED && row==21 && diskCapacity!=Capacity.CUSTOM;
+                if(!heading && (collapsed || hiddenCustomCapacity || hiddenDebugRow || hideNoise && row>NOISE_ROW && row<=LAST_NOISE_DETAIL_ROW)) {
                     positions[row]=-1;
                     continue;
                 }
@@ -705,13 +794,14 @@ public final class LodSettingsScreen extends Screen {
         if(rowVisible(row))graphics.text(font,text,controlsLeft()+column*160,rowY(row)+6,0xffffffff,true);
     }
     private void renderAdvancedLabels(GuiGraphicsExtractor graphics) {
-        pageText(graphics,"Custom Capacity (MiB)",0,15);
+        pageText(graphics,"Atmospheric Fog Distance",0,14);
+        pageText(graphics,"Custom Capacity (MiB)",0,21);
     }
     private void renderDevToolsLabels(GuiGraphicsExtractor graphics) {
         for(int i=0;i<CACHE_WORKER_LABELS.length;i++)pageText(graphics,CACHE_WORKER_LABELS[i],0,56+i);
         for(int i=0;i<EVICTION_LABELS.length;i++)pageText(graphics,EVICTION_LABELS[i],0,51+i);
-        pageText(graphics,"Render Distance",0,5);
-        pageText(graphics,"Sample Spacing (px)",1,5);
+        pageText(graphics,"Override Render Distance",0,5);
+        if(rowVisible(5))graphics.text(font,"Sample Spacing (px)",controlsLeft()+168,rowY(5)+6,0xffffffff,true);
         pageText(graphics,"Nether Render Distance Cap",0,7);
         pageText(graphics,"Diagnostics Hz",1,40);
         pageText(graphics,"LOD Plan Rate (Hz)",1,29);
@@ -742,10 +832,12 @@ public final class LodSettingsScreen extends Screen {
         for(int i=0;i<sliders.length;i++) {
             var slider=sliders[i];
             double value=defaults[i];
-            if(slider!=null)bindDefault(() -> slider.setNumber(value),slider);
+            if(slider!=null)bindDefault(() -> {
+                if(slider!=sliders[2] || customDistanceField.getValue().isEmpty())slider.setNumber(value);
+            },slider);
         }
-        bindDefault(() -> setSampleSpacing((int)d.samplePixels()),sampleSpacingField,qualityButton);
-        bindDefault(() -> customDistanceField.setValue(Integer.toString(d.renderDistance())),customDistanceField,sliders[2]);
+        bindDefault(() -> setSampleSpacing(d.samplePixels()),sampleSpacingField,detailLevelButton);
+        bindDefault(() -> customDistanceField.setValue(""),customDistanceField);
         var scheduler=d.generation().scheduler();
         int[] tolerances={d.lodUpperTolerance(),d.lodLowerTolerance(),scheduler.backgroundRefine(),scheduler.backgroundCoarsen()};
         for(int i=0;i<toleranceFields.length;i++){var field=toleranceFields[i];String value=Integer.toString(tolerances[i]);bindDefault(()->field.setValue(value),field);}
@@ -763,9 +855,13 @@ public final class LodSettingsScreen extends Screen {
         bindDefault(() -> genPoolLimit.setNumber(d.generation().poolMultiplier()),genPoolLimit);
         bindDefault(() -> genPoolMemory.setNumber(d.generation().poolMiB()),genPoolMemory);
         bindDefault(() -> { performance=d.performance();updateEffortButton(); },performanceButton);
-        bindDefault(generationPriorityButton,this::generationPriorityLabel,() -> generationPriority=d.generation().priority());
+        bindDefault(() -> {generationPriority=d.generation().priority();updateGenerationPriorityButton();},generationPriorityButton);
+        bindDefault(p0CoverageButton,this::p0CoverageLabel,() -> prioritizeP0Coverage=d.generation().prioritizeP0Coverage());
+        bindDefault(() -> p0MinLodGap.setNumber(d.generation().p0MinLodGap()),p0MinLodGap);
+        bindDefault(limitRamButton,this::limitRamLabel,() -> limitRam=d.limitRam());
+        bindDefault(limitVramButton,this::limitVramLabel,() -> limitVram=d.limitVram());
         bindDefault(() -> { diskCacheEnabled=cache.enabled();diskCacheButton.setMessage(coloredToggleLabel("Persistent Cache",diskCacheEnabled)); },diskCacheButton);
-        bindDefault(diskCapacityButton,this::diskCapacityLabel,() -> diskCapacity=cache.capacity());
+        bindDefault(() -> setDiskCapacity(cache.capacity()),diskCapacityButton);
         bindDefault(() -> { cacheProfile=cache.profile();cacheCodecButton.setMessage(cacheCodecLabel());cacheLevel.sync(); },cacheCodecButton);
         bindDefault(() -> { cacheProfile=Profile.defaults(cacheProfile.codec());cacheLevel.sync(); },cacheLevel);
         bindDefault(() -> customDiskCapacity.setValue(Long.toString(cache.customMiB())),customDiskCapacity);
@@ -802,7 +898,7 @@ public final class LodSettingsScreen extends Screen {
         bindDefault(hiZDetailsHudButton,this::hiZDetailsHudLabel,() -> hiZDetailsHud=d.hiZDetailsHud());
         bindDefault(diskCacheDetailsHudButton,this::diskCacheDetailsHudLabel,() -> diskCacheDetailsHud=cache.detailsHud());
         bindDefault(colorByLodButton,this::colorByLodLabel,() -> colorByLod=d.colorByLod());
-        bindDefault(lodFogButton,this::lodFogLabel,() -> lodFog=d.lodDistanceFog());
+        bindDefault(renderDistanceFogButton,this::renderDistanceFogLabel,() -> renderDistanceFog=d.renderDistanceFog());
         bindDefault(wireframeButton,this::wireframeLabel,() -> wireframe=d.wireframe());
         bindDefault(frustumEdgesButton,this::frustumEdgesLabel,() -> frustumCullingEdges=d.frustumCullingEdges());
         bindDefault(backfaceButton,this::backfaceLabel,() -> gpuBackfaceCulling=d.gpuBackfaceCulling());
@@ -819,7 +915,12 @@ public final class LodSettingsScreen extends Screen {
         bindDefault(mipmapButton,this::mipmapLabel,() -> mipmapMode=d.mipmapMode());
         bindDefault(anisotropicButton,this::anisotropicLabel,() -> anisotropicFiltering=d.anisotropicFiltering());
         bindDefault(opaqueLeavesButton,this::opaqueLeavesLabel,() -> opaqueLeaves=d.opaqueLeaves());
-        bindDefault(fogButton,this::fogLabel,() -> disableFog=d.disableDistanceFog());
+        bindDefault(lodWaterButton,this::lodWaterLabel,() -> transparentLodWater=d.transparentLodWater());
+        bindDefault(atmosphericFogButton,this::atmosphericFogLabel,() -> atmosphericFog=d.atmosphericFog());
+        bindDefault(() -> atmosphericFogLimit.setNumber(d.atmosphericFogLimit()),atmosphericFogLimit);
+        bindDefault(() -> atmosphericFogDistance.setValue(Integer.toString(d.atmosphericFogDistance())),atmosphericFogDistance);
+        bindDefault(() -> distanceFogStart.setNumber(d.distanceFogStart()),distanceFogStart);
+        bindDefault(cloudButton,this::cloudLabel,() -> disableCloud=d.disableVanillaCloud());
         bindDefault(gpuSurfaceButton,this::gpuSurfaceLabel,() -> generationBackend=d.generation().backend());
         bindDefault(renderTilesButton,this::renderTilesLabel,() -> renderTiles=d.renderTiles());
         bindDefault(drawCallsButton,this::drawCallsLabel,() -> drawCalls=d.drawCalls());
@@ -835,21 +936,19 @@ public final class LodSettingsScreen extends Screen {
     private void bindDefault(Button button,java.util.function.Supplier<Component> label,Runnable reset) {
         bindDefault(() -> { reset.run();button.setMessage(label.get()); },button);
     }
-    private void resetPage() {
-        var resets=new java.util.LinkedHashSet<Runnable>();
-        for(var widget:pageRows(selected).keySet()) {
-            var reset=settingDefaults.get(widget);
-            if(reset!=null)resets.add(reset);
-        }
-        resets.forEach(Runnable::run);
+    private void resetSettings() {
+        // Unlock the Advanced slider before applying its default.
+        customDistanceField.setValue("");
+        new java.util.LinkedHashSet<>(settingDefaults.values()).forEach(Runnable::run);
         error="";
+        layoutPage();
         updateWidgetStates();
     }
     @Override public boolean mouseClicked(net.minecraft.client.input.MouseButtonEvent event,boolean doubleClick) {
         if(event.button()==com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT && event.hasShiftDown()) {
             for(var binding:settingDefaults.entrySet()) {
                 var widget=binding.getKey();
-                if(!widget.visible || event.x()<widget.getX() || event.x()>=widget.getX()+widget.getWidth()
+                if(!widget.visible || widget==sliders[2] && !customDistanceField.getValue().isEmpty() || event.x()<widget.getX() || event.x()>=widget.getX()+widget.getWidth()
                     || event.y()<widget.getY() || event.y()>=widget.getY()+widget.getHeight())continue;
                 binding.getValue().run();
                 error="";
@@ -859,15 +958,18 @@ public final class LodSettingsScreen extends Screen {
         }
         return super.mouseClicked(event,doubleClick);
     }
-    private Component qualityLabel() {
-        int spacing=sampleSpacing;
-        var color=spacing==1?ChatFormatting.RED:spacing==2?ChatFormatting.YELLOW:ChatFormatting.DARK_GREEN;
-        var label=Component.literal("Graphics: ").append(Component.literal(new String[]{"Max","Quality","Fast","Fastest"}[spacing-1]).withStyle(color));
-        return label;
+    private DetailLevel detailLevel() {
+        for(var level:DetailLevel.values())if(level.pixels==sampleSpacing)return level;
+        return null;
     }
-    private void updateGraphicsButton() {
-        qualityButton.setMessage(qualityLabel());
-        withTooltip(qualityButton,"graphics."+sampleSpacing);
+    private Component detailLevelLabel(DetailLevel level) {
+        if(level==null)return coloredValueLabel("Detail Level","Custom",ChatFormatting.GRAY);
+        return coloredValueLabel("Detail Level",level.label,level.color);
+    }
+    private void updateDetailLevelButton() {
+        var level=detailLevel();
+        detailLevelButton.setMessage(detailLevelLabel(level));
+        withTooltip(detailLevelButton,level==null?"detail_level.custom":"detail_level."+level.name().toLowerCase(java.util.Locale.ROOT));
     }
     private void updateEffortButton() {
         performanceButton.setMessage(performanceLabel());
@@ -875,7 +977,7 @@ public final class LodSettingsScreen extends Screen {
     }
     private Component performanceLabel() {
         var colors=new net.minecraft.ChatFormatting[]{net.minecraft.ChatFormatting.DARK_GREEN,net.minecraft.ChatFormatting.DARK_GREEN,net.minecraft.ChatFormatting.GOLD,net.minecraft.ChatFormatting.RED};
-        return Component.literal("Generation Effort: ").append(Component.literal(new String[]{"Relax","Balanced","Agressive","Max"}[performance]).withStyle(colors[performance]));
+        return Component.literal("Generation Effort: ").append(Component.literal(new String[]{"Low","Medium","High","Max"}[performance]).withStyle(colors[performance]));
     }
     private Component adaptiveLabel() {return coloredToggleLabel("Adaptive LOD",adaptiveLods);}
     private Component advancedHudLabel() { return coloredToggleLabel("Render Time Info",advancedHud); }
@@ -897,9 +999,11 @@ public final class LodSettingsScreen extends Screen {
     private Component generateVoxelsLabel() {return coloredToggleLabel("Generate Voxel Tiles",generateVoxels);}
     private Component structuresLabel() {return coloredToggleLabel("Generate Structures",generateStructures);}
     private Component treesLabel() {return coloredToggleLabel("Generate Trees",generateTrees);}
-    private void setSampleSpacing(int pixels) {
-        sampleSpacing=pixels;sampleSpacingField.setValue(Integer.toString(pixels));
-        if(qualityButton!=null)updateGraphicsButton();
+    private static String sampleSpacingText(double pixels) {
+        return pixels==(int)pixels?Integer.toString((int)pixels):Double.toString(pixels);
+    }
+    private void setSampleSpacing(double pixels) {
+        sampleSpacingField.setValue(sampleSpacingText(pixels));
     }
     private Component commandCompactionLabel(){return coloredToggleLabel("Command Compaction",commandCompaction);}
     private Component progressiveLabel(){return coloredToggleLabel("Progressive LOD Transitions",progressiveTransitions);}
@@ -930,6 +1034,16 @@ public final class LodSettingsScreen extends Screen {
         commandCompactionButton.active=dev.faraway.k7q4m9.render.CommandCompactor.supported();
         vertexFetchButton.active=dev.faraway.k7q4m9.render.PackedArena.supported();planeThresholdField.active=generatePlanes && (generateHeightmaps || generateVoxels);
         if(!planeThresholdField.active && getFocused()==planeThresholdField)setFocused(null);
+        sliders[2].active=customDistanceField.getValue().isEmpty();
+        sliders[3].active=limitRam;
+        sliders[4].active=limitVram;
+        atmosphericFogLimit.active=atmosphericFog==LodSettings.FogMode.FARAWAY;
+        atmosphericFogDistance.active=masterEnabled && atmosphericFogLimit.active;
+        atmosphericFogDistance.setEditable(atmosphericFogDistance.active);
+        if(!atmosphericFogDistance.active && getFocused()==atmosphericFogDistance)setFocused(null);
+        distanceFogStart.active=renderDistanceFog==LodSettings.FogMode.FARAWAY;
+        p0CoverageButton.active=generationPriority==LodSettings.GenerationPriority.VIEW_FIRST;
+        p0MinLodGap.active=p0CoverageButton.active && prioritizeP0Coverage;
         sliders[17].active=adaptiveLods;
         genPoolLimit.active=tileGenPool;
         genPoolMemory.active=tileGenPool;
@@ -988,15 +1102,32 @@ public final class LodSettingsScreen extends Screen {
         return anisotropicFiltering==1?coloredValueLabel("Anisotropic Filtering","Off",ChatFormatting.RED)
             :Component.literal("Anisotropic Filtering: "+anisotropicFiltering+"x");
     }
+    private Component lodWaterLabel(){return Component.literal("LOD Water: "+(transparentLodWater?"Transparent":"Opaque"));}
     private Component opaqueLeavesLabel() {return coloredToggleLabel("Opaque Leaves",opaqueLeaves);}
-    private Component fogLabel() { return coloredToggleLabel("Disable vanilla fog",disableFog); }
-    private Component lodFogLabel() { return coloredToggleLabel("LOD Fog",lodFog); }
+    private Component atmosphericFogLabel() { return fogLabel("Atmospheric Fog",atmosphericFog); }
+    private Component cloudLabel() { return coloredToggleLabel("Disable Vanilla Cloud",disableCloud); }
+    private Component renderDistanceFogLabel() { return fogLabel("Distance Fog",renderDistanceFog); }
+    private static Component fogLabel(String name,LodSettings.FogMode mode) {
+        return coloredValueLabel(name,mode.label,switch(mode) {
+            case VANILLA -> ChatFormatting.YELLOW;
+            case FARAWAY -> ChatFormatting.GREEN;
+            case OFF -> ChatFormatting.RED;
+        });
+    }
     private Component colorByLodLabel() { return debugToggleLabel("Paint Lod Levels",colorByLod); }
-    private Component renderTilesLabel() { return coloredToggleLabel("Render Tiles",renderTiles); }
+    private Component renderTilesLabel() { return coloredToggleLabel("Render LODs",renderTiles); }
     private Component drawCallsLabel() { return coloredToggleLabel("Draw Calls",drawCalls); }
     private Component masterLabel() {return coloredToggleLabel("Enable FarAway",masterEnabled);}
-    private Component planTilesLabel() {return coloredToggleLabel("Plan Tiles",planTiles);}
-    private Component enabledLabel() { return coloredToggleLabel("Generate Tiles",enabled); }
+    private Component planTilesLabel() {return coloredToggleLabel("Plan LODs",planTiles);}
+    private Component enabledLabel() { return coloredToggleLabel("Generate LODs",enabled); }
+    private Component limitRamLabel() { return coloredToggleLabel("Limit RAM",limitRam); }
+    private Component limitVramLabel() { return coloredToggleLabel("Limit VRAM",limitVram); }
+    private Component p0CoverageLabel() {return coloredToggleLabel("Prioritize P0 Coverage",prioritizeP0Coverage);}
+
+    private void updateGenerationPriorityButton() {
+        generationPriorityButton.setMessage(generationPriorityLabel());
+        withTooltip(generationPriorityButton,"generation_priority."+generationPriority.name().toLowerCase(java.util.Locale.ROOT));
+    }
     private Component generationPriorityLabel() { return Component.literal("Generation Priority: "+generationPriority.label()); }
     private Component clipLabel() { return coloredToggleLabel("Clip Chunks",clipDistance); }
     private int toleranceValue(int index) {
@@ -1005,13 +1136,17 @@ public final class LodSettingsScreen extends Screen {
         return value;
     }
     private LodSettings.Values draftValues() {
-        int pixels=Integer.parseInt(sampleSpacingField.getValue());
-        int distance=Integer.parseInt(customDistanceField.getValue());
-        if(distance<32 || distance>5_303_300) throw new IllegalArgumentException("Invalid custom distance");
+        double pixels=Double.parseDouble(sampleSpacingField.getValue());
+        int distance=(int)sliders[2].number();
+        String overrideText=customDistanceField.getValue();
+        int overrideDistance=overrideText.isEmpty()?0:Integer.parseInt(overrideText);
+        if(!overrideText.isEmpty() && overrideDistance<1)throw new IllegalArgumentException("Invalid render distance override");
+        String fogDistanceText=atmosphericFogDistance.getValue();
+        int fogDistance=fogDistanceText.isEmpty()?LodSettings.DEFAULT_ATMOSPHERIC_FOG_DISTANCE:Integer.parseInt(fogDistanceText);
         int planeThreshold=Integer.parseInt(planeThresholdField.getValue());
         double pollRate=Double.parseDouble(diagnosticsRateField.getValue());
         int strength=(int)sliders[10].number(),scale=(int)sliders[11].number(),offset=(int)sliders[12].number();
-        return new LodSettings.Values(pixels,(int)sliders[1].number(),disableFog,clipDistance,distance,sliders[3].number(),sliders[4].number(),enabled,true,wireframe,(int)sliders[5].number(),lodFog,previewMode,colorByLod,(int)sliders[6].number(),(int)sliders[7].number(),performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,strength,scale,offset,(int)sliders[13].number(),(int)sliders[14].number(),scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,pollRate,frustumCullingEdges,screenSpaceLod,toleranceValue(1),toleranceValue(0),asyncPlanning,Double.parseDouble(planRateField.getValue()),(int)sliders[17].number(),advancedHud,renderTiles,drawCalls,true,adaptiveLods,showPlannedLods,generatePlanes,generateVoxels,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,new LodSettings.GenerationOptions(scratchTerrain,tileGenPool,(int)genPoolLimit.number(),(int)genPoolMemory.number(),selectedSurface,generationPriority,Integer.parseInt(netherRenderCapField.getValue()),(int)vanillaRenderDistance.number(),(int)vanillaSimulationDistance.number(),binaryGreedy,vertexFetch,new LodSettings.SchedulerOptions(Double.parseDouble(schedulerFields[0].getValue()),Double.parseDouble(schedulerFields[1].getValue()),Double.parseDouble(schedulerFields[2].getValue()),Double.parseDouble(schedulerFields[3].getValue()),Integer.parseInt(schedulerFields[4].getValue()),toleranceValue(2),toleranceValue(3)),new LodSettings.DiagnosticsOptions(diagnosticsEnabled,pollRate),progressiveTransitions,commandCompaction,generationBackend),hiZDetailsHud,frustumCulling,generateHeightmaps,masterEnabled,planTiles);
+        return new LodSettings.Values(pixels,(int)sliders[1].number(),renderDistanceFog,clipDistance,distance,sliders[3].number(),sliders[4].number(),enabled,true,wireframe,(int)sliders[5].number(),atmosphericFog,previewMode,colorByLod,(int)sliders[6].number(),(int)sliders[7].number(),performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,strength,scale,offset,(int)sliders[13].number(),(int)sliders[14].number(),scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,pollRate,frustumCullingEdges,screenSpaceLod,toleranceValue(1),toleranceValue(0),asyncPlanning,Double.parseDouble(planRateField.getValue()),(int)sliders[17].number(),advancedHud,renderTiles,drawCalls,true,adaptiveLods,showPlannedLods,generatePlanes,generateVoxels,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,new LodSettings.GenerationOptions(scratchTerrain,tileGenPool,(int)genPoolLimit.number(),(int)genPoolMemory.number(),selectedSurface,generationPriority,Integer.parseInt(netherRenderCapField.getValue()),(int)vanillaRenderDistance.number(),(int)vanillaSimulationDistance.number(),binaryGreedy,vertexFetch,new LodSettings.SchedulerOptions(Double.parseDouble(schedulerFields[0].getValue()),Double.parseDouble(schedulerFields[1].getValue()),Double.parseDouble(schedulerFields[2].getValue()),Double.parseDouble(schedulerFields[3].getValue()),Integer.parseInt(schedulerFields[4].getValue()),toleranceValue(2),toleranceValue(3)),new LodSettings.DiagnosticsOptions(diagnosticsEnabled,pollRate),progressiveTransitions,commandCompaction,generationBackend,prioritizeP0Coverage,(int)p0MinLodGap.number()),hiZDetailsHud,frustumCulling,generateHeightmaps,masterEnabled,planTiles,disableCloud,overrideDistance,limitRam,limitVram,(int)atmosphericFogLimit.number(),(int)distanceFogStart.number(),fogDistance,transparentLodWater);
     }
     private void save() {
         try {
@@ -1062,8 +1197,11 @@ public final class LodSettingsScreen extends Screen {
     @Override public boolean isPauseScreen() { return false; }
     private static String format(double value) { return String.format(java.util.Locale.ROOT,"%.2f",value); }
     private static void digitsOnly(EditBox box) {
+        digitsOnly(box,() -> {});
+    }
+    private static void digitsOnly(EditBox box,Runnable changed) {
         String[] last={box.getValue()};
-        box.setResponder(text -> { if(!text.matches("[0-9]*")) box.setValue(last[0]); else last[0]=text; });
+        box.setResponder(text -> { if(!text.matches("[0-9]*")) box.setValue(last[0]); else {last[0]=text;changed.run();} });
     }
     private static void drawControlBackground(GuiGraphicsExtractor graphics,AbstractWidget widget) {
         int color=widget.isActive()?(widget.isHoveredOrFocused()?0xa0000000:0x80000000):0x40000000;
@@ -1106,13 +1244,21 @@ public final class LodSettingsScreen extends Screen {
         }
     }
 
+    private static double[] distanceOptions(double savedDistance) {
+        if(java.util.Arrays.binarySearch(DISTANCE_OPTIONS,savedDistance)>=0)return DISTANCE_OPTIONS;
+        double[] options=java.util.Arrays.copyOf(DISTANCE_OPTIONS,DISTANCE_OPTIONS.length+1);
+        options[options.length-1]=savedDistance;
+        java.util.Arrays.sort(options);
+        return options;
+    }
+
     private final class SettingSlider extends FlatSlider {
         private final String name; private final double min,max; private final int index; private final double[] options;
         SettingSlider(int x,int y,int width,String name,double min,double max,double initial,int index) {
             super(x,y,width);
             this.name=name; this.min=min; this.max=max; this.index=index;
             options=switch(index) {
-                case 2 -> DISTANCE_OPTIONS;
+                case 2 -> distanceOptions(initial);
                 case 22 -> LodSettings.GEN_POOL_MULTIPLIERS;
                 case 23 -> LodSettings.GEN_POOL_MIB;
                 default -> null;
@@ -1120,7 +1266,6 @@ public final class LodSettingsScreen extends Screen {
             setNumber(initial); updateMessage();
         }
         void setNumber(double number) {
-            if(index==3 && number==0) number=max;
             if(options!=null) {
                 int selected=0;
                 for(int i=1;i<options.length;i++) {
@@ -1142,18 +1287,16 @@ public final class LodSettingsScreen extends Screen {
             }
             return super.keyPressed(event);
         }
-        private double number() { if(index==3 && Math.rint(min+value*(max-min))==max) return 0; return options!=null?options[(int)Math.round(value*(options.length-1))]:max==min?min:Math.rint(min+value*(max-min)); }
+        private double number() { return options!=null?options[(int)Math.round(value*(options.length-1))]:max==min?min:Math.rint(min+value*(max-min)); }
         @Override protected void updateMessage() {
             double n=number();
-            String display=index==3 && n==0?"Smart":index==5 && n<0?"Off":index<=2 || index>=5?Integer.toString((int)n):n<1?Math.round(n*1024)+" MiB":Integer.toString((int)n)+" GiB";
-            if(index==2 && customDistanceField!=null && !customDistanceField.getValue().isEmpty()) display=customDistanceField.getValue();
+            String display=index==5 && n<0?"Off":index<=2 || index>=5?Integer.toString((int)n):n<1?Math.round(n*1024)+" MiB":Integer.toString((int)n)+" GiB";
             if(index==13 || index==14) display=format(n/100);
             if(index==22) display=(int)n+"×";
             if(index==23) display=n==0?"Auto":(int)n+" MiB";
+            if(index==24 || index==25) display=(int)n+"%";
             setMessage(index==5 && n<0?coloredValueLabel(name,display,ChatFormatting.RED):Component.literal(name+": "+display));
         }
-        @Override protected void applyValue() {
-            if(index==2 && customDistanceField!=null && !syncingDistance) customDistanceField.setValue(Integer.toString((int)number()));
-        }
+        @Override protected void applyValue() {}
     }
 }

@@ -38,6 +38,8 @@ loom {
                 vmArg '-Dfaraway.streamingSmoke=true'
             }
             if (project.hasProperty('farawayThroughput')) vmArg '-Dfaraway.throughput=true'
+            if (project.hasProperty('farawayExactSeedSurface')) vmArg '-Dfaraway.exactSeedSurface=true'
+            if (project.hasProperty('farawayVulkanSurface')) vmArg '-Dfaraway.vulkanSurface=true'
             if (project.hasProperty('farawayWorld')) {
                 programArgs '--quickPlaySingleplayer', project.property('farawayWorld').toString()
             }

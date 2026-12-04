@@ -31,8 +31,24 @@ final class SurfaceDataBuffer {
         if(result==AdaptiveBuffer.Ready.COPYING)throw new GeometryArena.Growing();
         if(result==AdaptiveBuffer.Ready.LIMIT)throw new GeometryArena.BudgetUnavailable();
         int at=ranges.allocate(words);var slot=new Slot(at,words);
-        try{var encoder=RenderSystem.getDevice().createCommandEncoder();encoder.writeToBuffer(storage.buffer.slice(at*4L,data.remaining()),data.duplicate());encoder.submit();return slot;}
-        catch(RuntimeException failure){slot.close();throw failure;}
+        ByteBuffer staging=null;
+        try {
+            var source=data.duplicate();
+            // RenderPearl forwards the address to OpenGL, so heap buffers need native staging.
+            if(!source.isDirect()) {
+                staging=MemoryUtil.memAlloc(source.remaining());
+                source=staging.put(source).flip();
+            }
+            var encoder=RenderSystem.getDevice().createCommandEncoder();
+            encoder.writeToBuffer(storage.buffer.slice(at*4L,source.remaining()),source);
+            encoder.submit();
+            return slot;
+        } catch(RuntimeException|Error failure) {
+            slot.close();
+            throw failure;
+        } finally {
+            if(staging!=null)MemoryUtil.memFree(staging);
+        }
     }
     void close(){storage.close();}
 }

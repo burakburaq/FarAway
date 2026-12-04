@@ -13,6 +13,7 @@ import java.util.List;
 
 /** Plans leaf tiles directly from projected sample spacing, without generating ancestors. */
 public final class DirectLodPlanner {
+    private static final int MAX_SAMPLES_PER_SIDE = 64;
     private ScreenSpaceLod projection;
     private java.util.function.Predicate<TileKey> coverage=key->true;
     public void setCoverage(java.util.function.Predicate<TileKey> value){coverage=value;}
@@ -95,7 +96,7 @@ public final class DirectLodPlanner {
             int lod=Math.min(18,Math.min(sizeLevel+1,allowedLod(region,method,samplePixels)));
             actual.add(new TileKey(region.x(),region.z(),1<<lod,region.sizeSpacing()));
         }
-        leaves=new LinkedHashSet<>(coalesceFarLods(actual));
+        leaves=new LinkedHashSet<>(coalesceSameLod(actual,MAX_SAMPLES_PER_SIDE));
         var ordered=new java.util.ArrayList<>(leaves);
         ordered.sort(Comparator.comparingDouble((TileKey key) -> distance.distance(key))
             .thenComparingInt(TileKey::spacing).thenComparingInt(TileKey::x).thenComparingInt(TileKey::z));
@@ -103,15 +104,10 @@ public final class DirectLodPlanner {
         if(!budgetLimited&&!history.isEmpty()&&upperTolerance>0)for(var tile:leaves){
             int held=Integer.numberOfTrailingZeros(tile.spacing()),raw=select(tile,method.allowed(tile,samplePixels));
             // Only an actual hysteresis hold qualifies; budget-deferred and normally coarse tiles do not.
-            if(raw<held&&allowedLod(tile,method,samplePixels)>=held&&held>0)
+            if(raw<held&&allowedLod(tile,method,samplePixels)>=held&&held>0 && (long)tile.blocks()*2/tile.spacing()<=MAX_SAMPLES_PER_SIDE)
                 refinements.put(tile,new TileKey(tile.x(),tile.z(),tile.spacing()/2,tile.sizeSpacing()));
         }
         return new Plan(leaves,deferred,ordered,budgetLimited,refinements);
-    }
-    public static Set<TileKey> coalesceFarLods(Set<TileKey> input) {
-        var near=new java.util.HashSet<TileKey>();var far=new java.util.HashSet<TileKey>();
-        for(var key:input)(key.spacing()<16?near:far).add(key);
-        near.addAll(coalesceSameLod(far,64));return Set.copyOf(near);
     }
     /** Merge complete sibling quads without changing their sample spacing or covered area. */
     public static Set<TileKey> coalesceSameLod(Set<TileKey> input,int maxSamplesPerSide) {

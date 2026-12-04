@@ -31,14 +31,112 @@ public final class HiZGpuCheck {
         try {
             backend.loadLibrary();RenderSystem.initRenderThread();
             var device=backend.createDevice(new com.mojang.renderpearl.api.device.GpuDebugOptions(3,true,true,false));RenderSystem.initRenderer(device);
-            checkPlaneUpload();
-            checkAdaptiveBuffer();
-            checkVanillaSeam();
-            checkFrustumOutline();
-            var report=Files.createTempFile("faraway-hiz-", ".txt");
-            try{run(report);System.out.println(Files.readString(report));}finally{Files.deleteIfExists(report);RenderSystem.shutdownRenderer();}
+            try {
+                if(Arrays.asList(args).contains("surface-upload")) {
+                    checkSurfaceUpload();
+                } else if(Arrays.asList(args).contains("materials")) {
+                    checkVanillaSeam();
+                    String sodiumJar=System.getenv("FARAWAY_TEST_SODIUM_JAR");
+                    checkStockFogCaps(sodiumJar==null?null:Path.of(sodiumJar));
+                    checkQuadPipelines(true);
+                    System.out.println("FarAway material GPU checks passed");
+                } else {
+                    checkPlaneUpload();
+                    checkSurfaceUpload();
+                    checkAdaptiveBuffer();
+                    checkVanillaSeam();
+                    checkFrustumOutline();
+                    var report=Files.createTempFile("faraway-hiz-", ".txt");
+                    try{run(report);System.out.println(Files.readString(report));}finally{Files.deleteIfExists(report);}
+                }
+            }finally{RenderSystem.shutdownRenderer();}
         }finally{backend.unloadLibrary();org.lwjgl.sdl.SDLInit.SDL_Quit();Files.deleteIfExists(config);}
     }
+    private static void checkStockFogCaps(Path sodiumJar) throws java.io.IOException {
+        String vanilla="assets/minecraft/shaders/include/fog.glsl";
+        try(var source=HiZGpuCheck.class.getClassLoader().getResourceAsStream(vanilla)) {
+            if(source==null)throw new AssertionError("Vanilla fog include missing");
+            checkStockFogCap("minecraft",new String(source.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));
+        }
+        if(sodiumJar!=null)try(var zip=new java.util.zip.ZipFile(sodiumJar.toFile());
+                               var source=zip.getInputStream(zip.getEntry("assets/sodium/shaders/include/fog.glsl"))) {
+            checkStockFogCap("sodium",new String(source.readAllBytes(),java.nio.charset.StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void checkStockFogCap(String namespace,String source) {
+        String patched=FogShaderSource.patch(net.minecraft.resources.Identifier.parse(namespace+":fog.glsl"),source);
+        if(patched.equals(source))throw new AssertionError("Fog include patch missed "+namespace);
+        int shader=glCreateShader(GL_COMPUTE_SHADER),program=glCreateProgram(),uniform=glGenBuffers(),output=glGenBuffers();
+        try {
+            glShaderSource(shader,"#version 430\n"+patched+"""
+                layout(local_size_x=1) in;
+                layout(std430,binding=0) buffer Results { float values[]; };
+                void main(){
+                    values[0]=total_fog_value(100,0,0,100,150,200);
+                    values[1]=total_fog_value(100,175,0,100,150,200);
+                    values[2]=total_fog_value(100,0,0,100,200,200);
+                    values[3]=total_fog_value(1024,0,0,4096,4500,5000);
+                    values[4]=total_fog_value(4096,0,0,4096,4500,5000);
+                }
+                """);
+            glCompileShader(shader);
+            if(glGetShaderi(shader,GL_COMPILE_STATUS)==0)throw new AssertionError(glGetShaderInfoLog(shader));
+            glAttachShader(program,shader);
+            glLinkProgram(program);
+            if(glGetProgrami(program,GL_LINK_STATUS)==0)throw new AssertionError(glGetProgramInfoLog(program));
+            glUseProgram(program);
+            glUniformBlockBinding(program,glGetUniformBlockIndex(program,"Fog"),0);
+            var data=BufferUtils.createByteBuffer(FogShaderSource.BUFFER_SIZE).putFloat(FogShaderSource.CAP_OFFSET,.3f);
+            glBindBuffer(GL_UNIFORM_BUFFER,uniform);
+            glBufferData(GL_UNIFORM_BUFFER,data,GL_STATIC_DRAW);
+            glBindBufferBase(GL_UNIFORM_BUFFER,0,uniform);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER,output);
+            glBufferData(GL_SHADER_STORAGE_BUFFER,5L*Float.BYTES,GL_STREAM_READ);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER,0,output);
+            glDispatchCompute(1,1,1);
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+            var results=BufferUtils.createFloatBuffer(5);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER,0,results);
+            if(Math.abs(results.get(0)-.3f)>.0001f || Math.abs(results.get(1)-.5f)>.0001f
+                || namespace.equals("minecraft") && Math.abs(results.get(2)-1f)>.0001f
+                || Math.abs(results.get(3)-.075f)>.0001f || Math.abs(results.get(4)-.3f)>.0001f)
+                throw new AssertionError("Unexpected fog cap for "+namespace);
+            System.out.println("FarAway fog cap GPU check passed for "+namespace);
+        }finally{
+            glUseProgram(0);
+            glDeleteBuffers(uniform);
+            glDeleteBuffers(output);
+            glDeleteProgram(program);
+            glDeleteShader(shader);
+        }
+    }
+
+    private static void checkSurfaceUpload() {
+        var budget=new ByteBudget(1024*1024);
+        var arena=new GeometryArena(budget);
+        var surfaces=arena.surfaces();
+        int word=0x76543210;
+        var mask=ByteBuffer.allocate(12).order(ByteOrder.nativeOrder());
+        mask.putInt(0).putInt(word).putInt(0).limit(8).position(4);
+        var result=MemoryUtil.memAlloc(4).order(ByteOrder.nativeOrder());
+        try(var slot=surfaces.upload(mask)) {
+            var buffer=(GlBuffer)surfaces.buffer();
+            org.lwjgl.opengl.GL45C.glGetNamedBufferSubData(buffer.handle(),slot.header*4L,result);
+            if(result.getInt(0)!=word || mask.position()!=4 || mask.limit()!=8)
+                throw new AssertionError("Surface upload must send the heap buffer's active range and preserve its cursor");
+        } finally {
+            MemoryUtil.memFree(result);
+            arena.releaseSurfaces();
+            arena.flushRetiredCommands();
+            RenderSystem.getDevice().createCommandEncoder().submit();
+            glFinish();
+            RenderSystem.executePendingTasks();
+        }
+        if(budget.used()!=0)throw new AssertionError("Surface upload leaked buffer reservations");
+        System.out.println("FarAway surface upload GPU check passed");
+    }
+
     private static void checkAdaptiveBuffer() {
         var budget=new ByteBudget(32L*1024*1024);var owner=new GeometryArena(budget);var stats=new dev.faraway.k7q4m9.diagnostics.RenderProfile.PageStats("growth check");
         var b=new AdaptiveBuffer(owner,"growth check",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER,4,65536,196608,stats);
@@ -78,7 +176,7 @@ public final class HiZGpuCheck {
     private static Object invoke(Object target,String name,Class<?>[] types,Object... args)throws Exception {
         var m=type.getDeclaredMethod(name,types);m.setAccessible(true);return m.invoke(target,args);
     }
-    private static void checkQuadPipelines()throws Exception {
+    private static void checkQuadPipelines(boolean materialsOnly)throws Exception {
         var renderer=Class.forName("dev.faraway.k7q4m9.render.PreviewRenderer");
         try(var source=new com.mojang.renderpearl.api.pipeline.ShaderSource() {
             final Map<net.minecraft.resources.Identifier,CachedIncludeSource> includes=new HashMap<>();
@@ -93,11 +191,28 @@ public final class HiZGpuCheck {
             public void close(){includes.values().forEach(CachedIncludeSource::close);}
         }) {
             System.out.println("Unified packed quad GPU backend supported="+PackedArena.supported());
+            if(materialsOnly && !PackedArena.supported())throw new AssertionError("Packed quads unavailable");
             if(PackedArena.supported())for(boolean pull:new boolean[]{false,true})for(boolean paint:new boolean[]{false,true}) {
                 var pending=RenderSystem.getDevice().compilePipeline(PackedArena.pipeline(pull,false,false,paint),source,Runnable::run).join();
-                try(var compiled=pending.finishCompile()){if(compiled==null)throw new AssertionError("8-byte quad pipeline failed, programmable="+pull);if(!paint)checkPackedArenaDraw(compiled,pull);}finally{GlStateManager._glUseProgram(0);}
+                try(var compiled=pending.finishCompile()){if(compiled==null)throw new AssertionError("8-byte quad pipeline failed, programmable="+pull);if(!paint){
+                    if(!materialsOnly)checkPackedArenaDraw(compiled,pull);
+                    else if(pull==(dev.faraway.k7q4m9.client.LodSettings.get().generation().vertexFetch()==dev.faraway.k7q4m9.client.LodSettings.VertexFetch.PROGRAMMABLE))
+                        {
+                            var waterResult=RenderSystem.getDevice().compilePipeline(PackedArena.waterPipeline(pull,false),source,Runnable::run).join();
+                            try(var water=waterResult.finishCompile()){
+                                if(water==null)throw new AssertionError("Transparent water pipeline failed");
+                                checkMaterials(compiled,water);
+                            }
+                        }
+                }}finally{GlStateManager._glUseProgram(0);}
             }
-            for(String name:new String[]{"VANILLA_SEAM","VANILLA_SEAM_CULL","FRUSTUM_EDGES_OVERLAY","FRUSTUM_ARROW","PLANNED_LODS"}) {
+            if(PackedArena.supported())for(boolean pull:new boolean[]{false,true}) {
+                var pending=RenderSystem.getDevice().compilePipeline(PackedArena.waterPipeline(pull,false),source,Runnable::run).join();
+                try(var compiled=pending.finishCompile()){if(compiled==null)throw new AssertionError("Transparent water pipeline failed");}
+            }
+            String[] pipelineNames=materialsOnly?new String[]{"VANILLA_SEAM","VANILLA_SEAM_CULL","WATER_SEAM"}:
+                new String[]{"VANILLA_SEAM","VANILLA_SEAM_CULL","WATER_SEAM","FRUSTUM_EDGES_OVERLAY","FRUSTUM_ARROW","PLANNED_LODS"};
+            for(String name:pipelineNames) {
                 var owner=name.startsWith("FRUSTUM_") || name.equals("PLANNED_LODS")?DebugOverlayRenderer.class:renderer;
                 var field=owner.getDeclaredField(name);field.setAccessible(true);
                 var pipeline=(com.mojang.renderpearl.api.pipeline.RenderPipeline)field.get(null);
@@ -136,8 +251,8 @@ public final class HiZGpuCheck {
             var camera=new CameraRenderState();camera.pos=new Vec3(meshes.getFirst().key().originX(),0,0);camera.viewRotationMatrix.identity();
             var projection=stack.malloc(64);new Matrix4f().zero().m00(1f/64).m21(1f/32).m30(-1).m31(-1).m32(.75f).m33(1).get(0,projection);
             var dynamic=stack.calloc(160);new Matrix4f().get(0,dynamic);new Matrix4f().setColumn(2,new org.joml.Vector4f(0,2,1,1)).get(64,dynamic);for(int i=0;i<4;i++)dynamic.putFloat(128+i*4,1);
-            var coverage=stack.calloc(VanillaCoverage.BYTES);var materials=stack.calloc(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES);
-            buffers.add(device.createBuffer(()->"Compact transform",GpuBuffer.USAGE_UNIFORM|GpuBuffer.USAGE_COPY_DST,dynamic));buffers.add(device.createBuffer(()->"Compact projection",GpuBuffer.USAGE_UNIFORM,projection));buffers.add(device.createBuffer(()->"Compact coverage",GpuBuffer.USAGE_UNIFORM,coverage));buffers.add(device.createBuffer(()->"Compact materials",GpuBuffer.USAGE_UNIFORM,materials));
+            var coverage=stack.calloc(VanillaCoverage.BYTES);var materials=stack.calloc(16);
+            buffers.add(device.createBuffer(()->"Compact transform",GpuBuffer.USAGE_UNIFORM|GpuBuffer.USAGE_COPY_DST,dynamic));buffers.add(device.createBuffer(()->"Compact projection",GpuBuffer.USAGE_UNIFORM,projection));buffers.add(device.createBuffer(()->"Compact coverage",GpuBuffer.USAGE_UNIFORM,coverage));buffers.add(device.createBuffer(()->"Compact materials",GpuBuffer.USAGE_UNIFORM_TEXEL_BUFFER,materials));
             var settings=dev.faraway.k7q4m9.client.LodSettings.class;var current=settings.getDeclaredField("current");current.setAccessible(true);var previous=current.get(null);
             var config=net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir().resolve("faraway-lod.properties");Files.writeString(config,"vertexFetch="+(pull?"PROGRAMMABLE":"INSTANCED")+"\ngpuBackfaceCulling=false\n");var load=settings.getDeclaredMethod("load");load.setAccessible(true);current.set(null,load.invoke(null));
             try {
@@ -157,7 +272,7 @@ public final class HiZGpuCheck {
                     var encoder=device.createCommandEncoder();
                     try(var pass=encoder.createRenderPass(()->"Persistent indexed multi-draw",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))) {
                         pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",buffers.get(0));pass.setUniform("Projection",buffers.get(1));pass.setUniform("FarAwayCoverage",buffers.get(2));pass.setUniform("FarAwayMaterials",buffers.get(3));pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",light.getColorTextureView(),sampler);pass.setUniform("Sampler2",light.getColorTextureView(),sampler);
-                        {compactSlots.get(0).visible=frame!=1;compactSlots.get(1).visible=true;if(compactSlots.getFirst().page.draw(pass,hiz,camera,false)!=1)throw new AssertionError("Packed page must use one API draw");}
+                        {compactSlots.get(0).visible=frame!=1;compactSlots.get(1).visible=true;if(compactSlots.getFirst().page.draw(pass,hiz,camera,false,false)!=1)throw new AssertionError("Packed page must use one API draw");}
                     }
                     encoder.submit();geometry.flushRetiredCommands();
                     if(frame==0){hiz.counters.finish(null);long deadline=System.nanoTime()+2_000_000_000L;while(hiz.counters.snapshot()==null&&System.nanoTime()<deadline){hiz.counters.begin(hiz,null,budget);Thread.sleep(2);}var result=hiz.counters.snapshot();if(result==null||result.preTriangles()!=6||result.postTriangles()!=6||result.preSamples()!=300)throw new AssertionError("GPU face weights were not counted: "+result);}
@@ -182,8 +297,8 @@ public final class HiZGpuCheck {
                         for(int z=0;z<16;z++)for(int x=0;x<16;x++){int i=z*16+x;rgba[i*4+2]=(byte)255;rgba[i*4+3]=(byte)(x<12?255:0);if(bits>0)ids[i*(bits/8)]=(byte)(x>=8?1:0);}
                         int[] tints=canopy?new int[16*16*2]:new int[0];
                         if(canopy)for(int z=0;z<16;z++)for(int x=0;x<16;x++){int i=z*16+x;tints[i*2]=0x804020;tints[i*2+1]=((x<8?255:128)<<24)|0x408020;}
-                        int canopyDescriptor=(1<<24)|(7<<16)|512;
-                        var material=new dev.faraway.k7q4m9.lod.tiles.PlaneTile.Materials(ids,canopy?(bits==0?new int[]{canopyDescriptor}:new int[]{canopyDescriptor,canopyDescriptor}):(bits==0?new int[]{256}:new int[]{256,768}),bits,tints);
+                        int canopyDescriptor=(1<<26)|(7<<18)|(2<<16);
+                        var material=new dev.faraway.k7q4m9.lod.tiles.PlaneTile.Materials(ids,canopy?(bits==0?new int[]{canopyDescriptor}:new int[]{canopyDescriptor,canopyDescriptor}):(bits==0?new int[]{1<<16}:new int[]{1<<16,3<<16}),bits,tints);
                         var planeMesh=dev.faraway.k7q4m9.lod.mesh.TileMesh.plane(new dev.faraway.k7q4m9.lod.tiles.PlaneTile(meshes.get(1).key(),4,16,rgba,material)).prepareUpload(()->false);meshes.add(planeMesh);
                         PackedArena.Slot planeSlot;for(;;)try{planeSlot=arena.upload(planeMesh);break;}catch(GeometryArena.Growing waiting){geometry.beginFrame();}compactSlots.add(planeSlot);
                         if(!canopy&&bits==0)checkClippedView(pipeline,arena,hiz,camera,planeSlot,target,light,sampler,buffers);
@@ -192,7 +307,7 @@ public final class HiZGpuCheck {
                         var encoder=device.createCommandEncoder();encoder.writeToBuffer(buffers.get(0).slice(),dynamic.duplicate().position(0));encoder.clearColorTexture(light.getColorTexture(),new org.joml.Vector4f(1));
                         try(var pass=encoder.createRenderPass(()->"Unified surface batch",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){
                             pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",buffers.get(0));pass.setUniform("Projection",buffers.get(1));pass.setUniform("FarAwayCoverage",buffers.get(2));pass.setUniform("FarAwayMaterials",buffers.get(3));pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",light.getColorTextureView(),sampler);pass.setUniform("Sampler2",light.getColorTextureView(),sampler);
-                            if(arena.pages.size()!=1||planeSlot.page.draw(pass,hiz,camera,false)!=1)throw new AssertionError("All surface types must share one API draw");
+                            if(arena.pages.size()!=1||planeSlot.page.draw(pass,hiz,camera,false,false)!=1)throw new AssertionError("All surface types must share one API draw");
                         }encoder.submit();var pixels=BufferUtils.createByteBuffer(32*32*4);int oldTexture=glGetInteger(GL_TEXTURE_BINDING_2D);
                         try{glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getColorTexture()).glId());glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);}finally{glBindTexture(GL_TEXTURE_2D,oldTexture);}
                         for(int[] sample:new int[][]{{3,0x00ff00},{12,0xff0000},{20,canopy?0x408020:0xffffff},{26,canopy?0x606020:bits==0?0xffffff:0x0000ff}}){int pos=(16*32+sample[0])*4,rgb=(Byte.toUnsignedInt(pixels.get(pos))<<16)|(Byte.toUnsignedInt(pixels.get(pos+1))<<8)|Byte.toUnsignedInt(pixels.get(pos+2));if(rgb!=sample[1]||Byte.toUnsignedInt(pixels.get(pos+3))!=255)throw new AssertionError("Unified material mismatch: canopy="+canopy+", pull="+pull+", bits="+bits+", x="+sample[0]+", rgb="+Integer.toHexString(rgb));}
@@ -224,7 +339,7 @@ public final class HiZGpuCheck {
                     var encoder=device.createCommandEncoder();
                     try(var pass=encoder.createRenderPass(()->"Recycled group check",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))) {
                         pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",buffers.get(0));pass.setUniform("Projection",buffers.get(1));pass.setUniform("FarAwayCoverage",buffers.get(2));pass.setUniform("FarAwayMaterials",buffers.get(3));pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",light.getColorTextureView(),sampler);pass.setUniform("Sampler2",light.getColorTextureView(),sampler);
-                        replacement.page.draw(pass,hiz,camera,false);
+                        replacement.page.draw(pass,hiz,camera,false,false);
                     }
                     encoder.submit();var value=stack.malloc(4);int oldCopy=glGetInteger(GL_COPY_READ_BUFFER_BINDING);
                     try{glBindBuffer(GL_COPY_READ_BUFFER,((GlBuffer)replacement.page.commands).handle());glGetBufferSubData(GL_COPY_READ_BUFFER,staleGroup*20L+4,value);if(value.getInt(0)!=0)throw new AssertionError("Freed group revived when its tile ID was reused");}finally{glBindBuffer(GL_COPY_READ_BUFFER,oldCopy);}
@@ -234,7 +349,7 @@ public final class HiZGpuCheck {
                 for(boolean cull:new boolean[]{true,false}){
                     Files.writeString(config,"vertexFetch="+(pull?"PROGRAMMABLE":"INSTANCED")+"\nopaqueLeaves=true\ngpuBackfaceCulling="+cull+"\n");current.set(null,load.invoke(null));geometry.beginFrame();arena.clearVisible();leafSlot.visible=true;
                     var encoder=device.createCommandEncoder();
-                    try(var pass=encoder.createRenderPass(()->"Unified leaf face culling",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",buffers.get(0));pass.setUniform("Projection",buffers.get(1));pass.setUniform("FarAwayCoverage",buffers.get(2));pass.setUniform("FarAwayMaterials",buffers.get(3));pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",light.getColorTextureView(),sampler);pass.setUniform("Sampler2",light.getColorTextureView(),sampler);leafSlot.page.draw(pass,hiz,camera,false);}encoder.submit();
+                    try(var pass=encoder.createRenderPass(()->"Unified leaf face culling",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",buffers.get(0));pass.setUniform("Projection",buffers.get(1));pass.setUniform("FarAwayCoverage",buffers.get(2));pass.setUniform("FarAwayMaterials",buffers.get(3));pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",light.getColorTextureView(),sampler);pass.setUniform("Sampler2",light.getColorTextureView(),sampler);leafSlot.page.draw(pass,hiz,camera,false,false);}encoder.submit();
                     var value=BufferUtils.createByteBuffer(4);int oldCopy=glGetInteger(GL_COPY_READ_BUFFER_BINDING);try{glBindBuffer(GL_COPY_READ_BUFFER,((GlBuffer)leafSlot.page.commands).handle());glGetBufferSubData(GL_COPY_READ_BUFFER,leafSlot.group*20L+4,value);if(value.getInt(0)!=(cull?0:1))throw new AssertionError("Opaque leaves must follow the shared GPU backface toggle");}finally{glBindBuffer(GL_COPY_READ_BUFFER,oldCopy);}
                 }
             }finally{current.set(null,previous);Files.deleteIfExists(config);}
@@ -253,7 +368,7 @@ public final class HiZGpuCheck {
                 var encoder=RenderSystem.getDevice().createCommandEncoder();
                 try(var pass=encoder.createRenderPass(()->"Progressive clipped mesh views",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){
                     pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",uniforms.get(0));pass.setUniform("Projection",uniforms.get(1));pass.setUniform("FarAwayCoverage",uniforms.get(2));pass.setUniform("FarAwayMaterials",uniforms.get(3));pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",light.getColorTextureView(),sampler);pass.setUniform("Sampler2",light.getColorTextureView(),sampler);
-                    if(source.page.draw(pass,hiz,camera,false)!=1)throw new AssertionError("Clipped views must share one API draw");
+                    if(source.page.draw(pass,hiz,camera,false,false)!=1)throw new AssertionError("Clipped views must share one API draw");
                 }encoder.submit();
                 var pixels=BufferUtils.createByteBuffer(32*32*4);int binding=glGetInteger(GL_TEXTURE_BINDING_2D);try{glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getColorTexture()).glId());glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);}finally{glBindTexture(GL_TEXTURE_2D,binding);}
                 if(reference==null)reference=pixels;else for(int y=0;y<32;y++)for(int x=0;x<32;x++){
@@ -267,6 +382,133 @@ public final class HiZGpuCheck {
     }
 
     /** Compare the same sampled surface through the actual heightmap builder and a flat plane. */
+    private static void checkMaterials(com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline pipeline,
+                                       com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline water){
+        boolean previous=dev.faraway.k7q4m9.lod.mesh.MeshUpload.compactSupported;
+        dev.faraway.k7q4m9.lod.mesh.MeshUpload.compactSupported=true;
+        var geometry=new GeometryArena(new ByteBudget(128L*1024*1024));
+        var hiz=new HiZ();
+        var light=new TextureTarget("Material test lighting",16,16,GpuFormat.RGBA8_UNORM,null);
+        var sampler=RenderSystem.getDevice().createSampler(com.mojang.renderpearl.api.textures.AddressMode.CLAMP_TO_EDGE,
+            com.mojang.renderpearl.api.textures.AddressMode.CLAMP_TO_EDGE,com.mojang.renderpearl.api.textures.FilterMode.NEAREST,
+            com.mojang.renderpearl.api.textures.FilterMode.NEAREST,1,OptionalDouble.empty());
+        var key=new TileKey(0,0,2,2);
+        var camera=new CameraRenderState();
+        camera.pos=new Vec3(key.originX(),160,key.originZ());
+        camera.viewRotationMatrix.identity();
+        try {
+            checkSurfaceAppearance(pipeline,geometry,hiz,camera,key,light,sampler);
+            checkTransparentWater(pipeline,water,geometry,hiz,camera,key,light,sampler);
+        }
+        finally{
+            sampler.close();
+            light.destroyBuffers();
+            hiz.close();
+            geometry.flushRetiredCommands();
+            GpuRetirement.flush();
+            dev.faraway.k7q4m9.lod.mesh.MeshUpload.compactSupported=previous;
+        }
+    }
+
+    private static void checkTransparentWater(com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline solid,
+            com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline water,GeometryArena geometry,HiZ hiz,
+            CameraRenderState camera,TileKey key,TextureTarget light,com.mojang.renderpearl.api.textures.GpuSampler sampler) {
+        var device=RenderSystem.getDevice();
+        int size=key.blocks(),stride=size/key.spacing()+2;
+        var samples=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample[stride*stride];
+        Arrays.fill(samples,new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample(
+            (short)159,(short)161,0,0xff0000,0x0000ff,true,true,0,0));
+        var samplerBounds=new dev.faraway.k7q4m9.world.SurfaceGridSampler(){
+            public int minY(){return 157;}
+            public int maxY(){return 180;}
+            public int seaLevel(){return 161;}
+            public SurfaceSample[] sampleRegion(int x,int z,int w,int h,int spacing,java.util.function.BooleanSupplier cancel){
+                throw new AssertionError("The test already has samples");
+            }
+        };
+        var columns=dev.faraway.k7q4m9.lod.tiles.HeightmapTile.Columns.fromSamples(key,samplerBounds,()->false,false,samples,true);
+        var mesh=new dev.faraway.k7q4m9.lod.mesh.HeightmapMeshBuilder().buildStepped(
+            columns,()->false,true,dev.faraway.k7q4m9.lod.mesh.TileMesh.Format.PACKED_QUADS);
+        float still=8f/9;
+        if(Math.abs(WaterSeamMesh.weightedCorner(still,still,still,still)-still)>.00001f
+            || Math.abs(WaterSeamMesh.weightedCorner(still,.4f,0,-1)-(still*10+.4f)/12)>.00001f
+            || WaterSeamMesh.weightedCorner(still,.4f,0,1)!=1)
+            throw new AssertionError("Water edge corners must match vanilla's fluid weights and full neighbors");
+        var target=new TextureTarget("Transparent water check",8,8,GpuFormat.RGBA8_UNORM,GpuFormat.D32_FLOAT);
+        var atlas=new TextureTarget("Transparent water texel",1,1,GpuFormat.RGBA8_UNORM,null);
+        var dynamic=BufferUtils.createByteBuffer(160);
+        new Matrix4f().get(0,dynamic);new Matrix4f().zero().get(64,dynamic);
+        for(int i=0;i<4;i++)dynamic.putFloat(128+i*4,1);
+        var projection=BufferUtils.createByteBuffer(64);
+        new Matrix4f().zero().m00(.25f).m21(.25f).m12(.1f).m30(-1).m31(-1).m32(.5f).m33(1).get(0,projection);
+        var maskData=BufferUtils.createByteBuffer(24);
+        maskData.putInt(0).putInt(0).putInt(1).putInt(1).putInt(1<<4).putInt(0).flip();
+        try(var mask=geometry.surfaces().upload(maskData);
+            var transform=device.createBuffer(()->"Water transform",GpuBuffer.USAGE_UNIFORM|GpuBuffer.USAGE_COPY_DST,dynamic);
+            var proj=device.createBuffer(()->"Water projection",GpuBuffer.USAGE_UNIFORM,projection);
+            var coverage=device.createBuffer(()->"Water coverage",GpuBuffer.USAGE_UNIFORM,BufferUtils.createByteBuffer(VanillaCoverage.BYTES));
+            var materialBuffer=new MaterialBuffer()) {
+            int material=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.planeWaterMaterial();
+            var table=ByteBuffer.allocate((1+2*(material+1))*16).order(ByteOrder.nativeOrder());
+            table.putInt(0,material+1).putFloat((1+2*material)*16+8,1).putFloat((1+2*material)*16+12,1);
+            materialBuffer.upload(table.array());
+            mesh.prepareUpload(()->false);
+            try(var slot=geometry.packed.upload(mesh)) {
+                geometry.beginFrame();
+                geometry.packed.clearVisible();slot.selectVisible(-1);
+                var depth=BufferUtils.createFloatBuffer(64);
+                var pixels=BufferUtils.createByteBuffer(64*4);
+                float bedDepth=0;
+                int center=36,previous=glGetInteger(GL_TEXTURE_BINDING_2D);
+                try {
+                    var lightPixels=BufferUtils.createByteBuffer(16*16*4);
+                    for(int y=0;y<16;y++)for(int x=0;x<16;x++){
+                        byte shade=(byte)(y==13?128:255);
+                        lightPixels.put(shade).put(shade).put(shade).put((byte)255);
+                    }
+                    lightPixels.flip();
+                    glBindTexture(GL_TEXTURE_2D,((GlTexture)light.getColorTexture()).glId());
+                    glTexSubImage2D(GL_TEXTURE_2D,0,0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,lightPixels);
+                    for(boolean blend:new boolean[]{false,true}) {
+                        var encoder=device.createCommandEncoder();
+                        if(!blend)encoder.clearColorTexture(atlas.getColorTexture(),new org.joml.Vector4f(1,1,1,.25f));
+                        else {
+                            dynamic.putFloat(112,mask.header&65535).putFloat(116,mask.header>>>16);
+                            encoder.writeToBuffer(transform.slice(),dynamic.duplicate());
+                        }
+                        try(var pass=encoder.createRenderPass(()->"Water depth and blending",target.getColorTextureView(),
+                            blend?Optional.empty():Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),
+                            blend?OptionalDouble.empty():OptionalDouble.of(0))) {
+                            pass.setPipeline(blend?water:solid);
+                            pass.setUniform("DynamicTransforms",transform);pass.setUniform("Projection",proj);
+                            pass.setUniform("FarAwayCoverage",coverage);pass.setUniform("FarAwayMaterials",materialBuffer.slice());
+                            pass.setUniform("PackedCamera",geometry.packed.cameraUniform(camera));
+                            pass.setUniform("Sampler0",atlas.getColorTextureView(),sampler);
+                            pass.setUniform("Sampler2",light.getColorTextureView(),sampler);
+                            if(slot.page.draw(pass,hiz,camera,false,blend)!=1)throw new AssertionError("Water phase must batch into one draw");
+                        }
+                        encoder.submit();
+                        glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getColorTexture()).glId());
+                        glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+                        glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getDepthTexture()).glId());
+                        glGetTexImage(GL_TEXTURE_2D,0,GL_DEPTH_COMPONENT,GL_FLOAT,depth);
+                        int red=pixels.get(center*4)&255,blue=pixels.get(center*4+2)&255;
+                        if(!blend){
+                            bedDepth=depth.get(center);
+                            if(Math.abs(red-128)>1 || blue!=0 || bedDepth<=0)
+                                throw new AssertionError("A two-block bed must use sky light 13 before water is drawn: "+red+","+blue);
+                        } else if(Math.abs(red-96)>2 || Math.abs(blue-64)>2 || depth.get(center)!=bedDepth) {
+                            throw new AssertionError("Water must blend with texture alpha without updating bed depth: "+red+","+blue);
+                        }
+                        int masked=(4*8)*4;
+                        if(blend && ((pixels.get(masked)&255)!=128 || pixels.get(masked+2)!=0))
+                            throw new AssertionError("A water seam must replace exactly its owned edge sample");
+                    }
+                } finally {glBindTexture(GL_TEXTURE_2D,previous);}
+            }
+        } finally {mesh.releaseUpload();target.destroyBuffers();atlas.destroyBuffers();}
+    }
+
     private static void checkSurfaceAppearance(com.mojang.renderpearl.api.pipeline.CompiledRenderPipeline pipeline,GeometryArena geometry,HiZ hiz,CameraRenderState camera,TileKey key,TextureTarget light,com.mojang.renderpearl.api.textures.GpuSampler lightSampler){
         var device=RenderSystem.getDevice();var arena=geometry.packed;
         var target=new TextureTarget("Surface equivalence",32,32,GpuFormat.RGBA8_UNORM,GpuFormat.D32_FLOAT);
@@ -279,12 +521,15 @@ public final class HiZGpuCheck {
             public int minY(){return 0;}public int maxY(){return 128;}public int seaLevel(){return 4;}
             public SurfaceSample[] sampleRegion(int x,int z,int w,int h,int s,java.util.function.BooleanSupplier c){throw new AssertionError("Comparison must reuse samples");}
         };
-        var materials=BufferUtils.createByteBuffer(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES);
-        for(int material:new int[]{0,7}){
-            materials.putFloat(material*16+8,1).putFloat(material*16+12,1);
-            int p=254*16+material*16;materials.putInt(p,0).putInt(p+4,4).putInt(p+8,4).putInt(p+12,1<<3);
+        int wideMaterial=513, count=wideMaterial+1, variantStart=1+count*2;
+        var materials=BufferUtils.createByteBuffer((variantStart+4)*16);
+        materials.putInt(0,count);
+        for(int material:new int[]{0,7,wideMaterial}){
+            int rect=(1+material*2)*16;
+            materials.putFloat(rect+8,1).putFloat(rect+12,1);
+            int p=rect+16;materials.putInt(p,variantStart).putInt(p+4,4).putInt(p+8,4).putInt(p+12,1<<3);
         }
-        for(int i=0;i<4;i++){int p=254*32+i*16;materials.putInt(p,new int[]{0,1,2,4}[i]<<9).putInt(p+4,i+1);}
+        for(int i=0;i<4;i++){int p=(variantStart+i)*16;materials.putInt(p,new int[]{0,1,2,4}[i]<<9).putInt(p+4,i+1);}
         var projection=BufferUtils.createByteBuffer(64);var dynamic=BufferUtils.createByteBuffer(160);
         new Matrix4f().get(0,dynamic);new Matrix4f().setColumn(0,new org.joml.Vector4f(1,0,0,1)).setColumn(1,new org.joml.Vector4f(.1f,.2f,.3f,0)).setColumn(2,new org.joml.Vector4f(100,0,1,1)).get(64,dynamic);
         for(int i=0;i<4;i++)dynamic.putFloat(128+i*4,i==3?1:1-i*.1f);
@@ -294,17 +539,32 @@ public final class HiZGpuCheck {
             var transform=device.createBuffer(()->"Surface transform",GpuBuffer.USAGE_UNIFORM|GpuBuffer.USAGE_COPY_DST,dynamic);
             var proj=device.createBuffer(()->"Surface projection",GpuBuffer.USAGE_UNIFORM|GpuBuffer.USAGE_COPY_DST,64);
             var coverage=device.createBuffer(()->"Surface coverage",GpuBuffer.USAGE_UNIFORM,BufferUtils.createByteBuffer(VanillaCoverage.BYTES));
-            var materialBuffer=device.createBuffer(()->"Surface materials",GpuBuffer.USAGE_UNIFORM,materials)){
+            var materialBuffer=new MaterialBuffer()){
+            var initial=new byte[32];
+            ByteBuffer.wrap(initial).order(ByteOrder.nativeOrder()).putInt(1);
+            materialBuffer.upload(initial);
+            byte[] payload=new byte[materials.remaining()];
+            materials.get(payload);
+            byte[] beforeWideMaterial=payload.clone();
+            ByteBuffer.wrap(beforeWideMaterial).order(ByteOrder.nativeOrder()).putInt(0,wideMaterial);
+            Arrays.fill(beforeWideMaterial,(1+wideMaterial*2)*16,(1+count*2)*16,(byte)0);
+            materialBuffer.upload(beforeWideMaterial);
+            materialBuffer.upload(payload);
             var texels=BufferUtils.createByteBuffer(16*16*4);for(int y=0;y<16;y++)for(int x=0;x<16;x++)texels.put((byte)(64+x*10)).put((byte)(80+y*9)).put((byte)(220-x*7)).put((byte)((x+y)%5==0?0:(x+y)%3==0?128:255));texels.flip();
             int previous=glGetInteger(GL_TEXTURE_BINDING_2D);try{glBindTexture(GL_TEXTURE_2D,((GlTexture)atlas).glId());glTexSubImage2D(GL_TEXTURE_2D,0,0,0,16,16,GL_RGBA,GL_UNSIGNED_BYTE,texels);glGenerateMipmap(GL_TEXTURE_2D);}finally{glBindTexture(GL_TEXTURE_2D,previous);}
-            for(boolean leaves:new boolean[]{false,true})for(boolean blendedOrOpaque:new boolean[]{false,true}){
+            for(int material:new int[]{0,7,wideMaterial})for(boolean blendedOrOpaque:new boolean[]{false,true}){
+                boolean leaves=material==7;
                 blending[0]=blendedOrOpaque;
+                for(int i=0;i<samples.length;i++){
+                    var s=samples[i];
+                    samples[i]=new dev.faraway.k7q4m9.world.SurfaceGridSampler.SurfaceSample(s.terrainTopY(),s.waterTopY(),s.biomeId(),s.color(),s.waterColor(),s.terrain(),s.water(),leaves?0:material,s.foliageColor());
+                }
                 var grid=dev.faraway.k7q4m9.lod.mesh.SurfaceAppearance.fromSamples(key,samples,blendedOrOpaque);
                 dev.faraway.k7q4m9.lod.mesh.TileMesh mesh;
-                int[] canopy=new int[0];int descriptor=512;
+                int[] canopy=new int[0];int descriptor=2<<16;
                 if(leaves){
                     var writer=new dev.faraway.k7q4m9.lod.mesh.QuadEncoder(key);writer.quad(3,0,111,0,key.blocks(),1,key.blocks(),writer.color(0x509040,8,3));mesh=writer.finish(key,new byte[0],new byte[0],112,112);
-                    canopy=new int[side*side*2];int[] heights=new int[side*side];Arrays.fill(heights,112);grid=grid.withCanopyY(heights);descriptor|=(1<<24)|(7<<16);
+                    canopy=new int[side*side*2];int[] heights=new int[side*side];Arrays.fill(heights,112);grid=grid.withCanopyY(heights);descriptor|=(1<<26)|(7<<18);
                     for(int i=0;i<side*side;i++){canopy[2*i]=0x204020;canopy[2*i+1]=0xff509040;}
                 }else mesh=new dev.faraway.k7q4m9.lod.mesh.HeightmapMeshBuilder().buildStepped(dev.faraway.k7q4m9.lod.tiles.HeightmapTile.Columns.fromSamples(key,sampler,()->false,blendedOrOpaque,samples),()->false,true,dev.faraway.k7q4m9.lod.mesh.TileMesh.Format.PACKED_QUADS);
                 byte[] rgba=new byte[side*side*4];for(int i=0;i<side*side;i++){int rgb=samples[(i/side+1)*stride+i%side+1].color();rgba[4*i]=0x33;rgba[4*i+1]=0x22;rgba[4*i+2]=0x11;rgba[4*i+3]=(byte)255;}
@@ -314,14 +574,42 @@ public final class HiZGpuCheck {
                 try{
                     mesh.prepareUpload(()->false);plane.prepareUpload(()->false);blockSlot=arena.upload(mesh);planeSlot=arena.upload(plane);
                     dynamic.putFloat(64+44,blendedOrOpaque?1:0); // TextureMat[2].w: opaque leaves.
-                    for(float extent:new float[]{4,17,64}){
+                    record FogCase(float environmentEnd,float distanceEnd,float cap) {
+                        boolean enabled(){return environmentEnd>0 || distanceEnd>0;}
+                    }
+                    var noFog=new FogCase(0,0,1);
+                    var fogCases=material==wideMaterial && !blendedOrOpaque
+                        ?List.of(noFog,new FogCase(1,1000,1),new FogCase(1000,1,.3f),new FogCase(1,1000,.3f)):List.of(noFog);
+                    ByteBuffer clearReference=null;
+                    for(var fog:fogCases)for(float extent:fog.enabled()?new float[]{4}:new float[]{4,17,64}){
+                        dynamic.putFloat(64+12,0).putFloat(64+32,fog.environmentEnd())
+                            .putFloat(64+40,0).putFloat(64+60,fog.distanceEnd())
+                            .putFloat(64+24,.3f).putFloat(64+28,fog.enabled()?1:0)
+                            .putFloat(128+12,fog.cap());
                         new Matrix4f().zero().m00(2f/extent+.003f).m21(2f/extent+.002f).m03(.003f).m23(.002f).m30(-1).m31(-1).m32(.75f).m33(1).get(0,projection);
                         ByteBuffer reference=null;
                         for(var slot:List.of(blockSlot,planeSlot)){
                             geometry.beginFrame();arena.clearVisible();slot.visible=true;var encoder=device.createCommandEncoder();encoder.writeToBuffer(transform.slice(),dynamic.duplicate().position(0));encoder.writeToBuffer(proj.slice(),projection.duplicate().position(0));encoder.clearColorTexture(light.getColorTexture(),new org.joml.Vector4f(.8f,.9f,.7f,1));
-                            try(var pass=encoder.createRenderPass(()->"Heightmap-plane equivalence",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",transform);pass.setUniform("Projection",proj);pass.setUniform("FarAwayCoverage",coverage);pass.setUniform("FarAwayMaterials",materialBuffer);pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",atlasView,filtering);pass.setUniform("Sampler2",light.getColorTextureView(),lightSampler);if(slot.page.draw(pass,hiz,camera,false)!=1)throw new AssertionError("Shared appearance must not add draws");}encoder.submit();
+                            try(var pass=encoder.createRenderPass(()->"Heightmap-plane equivalence",target.getColorTextureView(),Optional.of(new org.joml.Vector4f(0)),target.getDepthTextureView(),OptionalDouble.of(0))){pass.setPipeline(pipeline);pass.setUniform("DynamicTransforms",transform);pass.setUniform("Projection",proj);pass.setUniform("FarAwayCoverage",coverage);pass.setUniform("FarAwayMaterials",materialBuffer.slice());pass.setUniform("PackedCamera",arena.cameraUniform(camera));pass.setUniform("Sampler0",atlasView,filtering);pass.setUniform("Sampler2",light.getColorTextureView(),lightSampler);if(slot.page.draw(pass,hiz,camera,false,false)!=1)throw new AssertionError("Shared appearance must not add draws");}encoder.submit();
                             var pixels=BufferUtils.createByteBuffer(32*32*4);int binding=glGetInteger(GL_TEXTURE_BINDING_2D);try{glBindTexture(GL_TEXTURE_2D,((GlTexture)target.getColorTexture()).glId());glGetTexImage(GL_TEXTURE_2D,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);}finally{glBindTexture(GL_TEXTURE_2D,binding);}
-                            if(reference==null)reference=pixels;else{int visible=0;for(int i=0;i<pixels.capacity();i+=4)if(reference.get(i+3)!=0){visible++;for(int channel=0;channel<4;channel++)if(Math.abs(Byte.toUnsignedInt(reference.get(i+channel))-Byte.toUnsignedInt(pixels.get(i+channel)))>1)throw new AssertionError("Heightmap-plane appearance mismatch: leaves="+leaves+", blend/opaque="+blendedOrOpaque+", extent="+extent+", pixel="+(i/4)+", channel="+channel+", block="+Byte.toUnsignedInt(reference.get(i+channel))+", plane="+Byte.toUnsignedInt(pixels.get(i+channel)));}if(visible<100)throw new AssertionError("Surface comparison was empty");}
+                            if(reference==null){
+                                reference=pixels;
+                                if(fog.enabled()){
+                                    float density=fog.distanceEnd()==1?1:fog.cap();
+                                    float[] fogRgb={25.5f,51,76.5f};
+                                    for(int i=0;i<pixels.capacity();i+=4)if(pixels.get(i+3)!=0)
+                                        for(int c=0;c<3;c++){
+                                            float expected=Byte.toUnsignedInt(clearReference.get(i+c))*(1-density)+fogRgb[c]*density;
+                                            if(Math.abs(Byte.toUnsignedInt(pixels.get(i+c))-expected)>1.5f)
+                                                throw new AssertionError("Wrong fog pixel for "+fog+", channel "+c);
+                                        }
+                                }else if(material==wideMaterial && extent==4){
+                                    clearReference=pixels;
+                                    var distinct=new java.util.HashSet<Integer>();
+                                    for(int i=0;i<pixels.capacity();i+=4)if(pixels.get(i+3)!=0)distinct.add(pixels.getInt(i));
+                                    if(distinct.size()<10)throw new AssertionError("16-bit material did not sample its atlas rectangle");
+                                }
+                            }else{int visible=0;for(int i=0;i<pixels.capacity();i+=4)if(reference.get(i+3)!=0){visible++;for(int channel=0;channel<4;channel++)if(Math.abs(Byte.toUnsignedInt(reference.get(i+channel))-Byte.toUnsignedInt(pixels.get(i+channel)))>1)throw new AssertionError("Heightmap-plane appearance mismatch: leaves="+leaves+", blend/opaque="+blendedOrOpaque+", extent="+extent+", pixel="+(i/4)+", channel="+channel+", block="+Byte.toUnsignedInt(reference.get(i+channel))+", plane="+Byte.toUnsignedInt(pixels.get(i+channel)));}if(visible<100)throw new AssertionError("Surface comparison was empty");}
                         }
                     }
                 }finally{if(blockSlot!=null)blockSlot.close();if(planeSlot!=null)planeSlot.close();mesh.releaseUpload();plane.releaseUpload();}
@@ -423,15 +711,15 @@ public final class HiZGpuCheck {
         var edited=new VanillaSeamMesh(List.of());
         edited.addColumn(0,3,east,64,64,60,false,0x01719850,-1,y -> y==62?air:full);
         var vertices=edited.data().order(ByteOrder.nativeOrder());
-        if(vertices.remaining()!=96 || vertices.getFloat(0)!=0
-            || vertices.getFloat(4)!=62 || vertices.getFloat(20)!=63)
+        if(vertices.remaining()!=120 || vertices.getFloat(0)!=0
+            || vertices.getFloat(4)!=62 || vertices.getFloat(24)!=63)
             throw new AssertionError("Removing a border block below the top must expose precisely that LOD face");
 
         var half=new VanillaSeamMesh.Face(net.minecraft.world.phys.shapes.Shapes.box(0,0,0,1,.5,1),0x03ffffff);
         var slab=new VanillaSeamMesh(List.of());
         slab.addColumn(0,3,east,64,64,60,false,0x01719850,-1,y -> y==63?half:full);
         var slabVertices=slab.data().order(ByteOrder.nativeOrder());
-        if(slabVertices.remaining()!=96 || slabVertices.getFloat(4)!=63.5 || slabVertices.getFloat(20)!=64)
+        if(slabVertices.remaining()!=120 || slabVertices.getFloat(4)!=63.5 || slabVertices.getFloat(24)!=64)
             throw new AssertionError("The shared face must respect partial vanilla block geometry");
     }
 
@@ -447,7 +735,7 @@ public final class HiZGpuCheck {
             var encoder=RenderSystem.getDevice().createCommandEncoder();encoder.clearDepthTexture(target.getDepthTexture(),.5);encoder.submit();
             var zeroToOne=RenderSystem.getDevice().getDeviceInfo().isZZeroToOne();
             var camera=new CameraRenderState();camera.viewRotationMatrix.identity();camera.projectionMatrix.setPerspective((float)Math.toRadians(70),63f/35,90_000_000f,.05f,zeroToOne);
-            checkQuadPipelines();
+            checkQuadPipelines(false);
             int cases=0;
             for(var origin:List.of(Vec3.ZERO,new Vec3(29_999_900,100,-29_999_900))) {
                 camera.pos=origin;

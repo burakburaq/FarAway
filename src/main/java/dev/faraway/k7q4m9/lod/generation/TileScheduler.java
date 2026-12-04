@@ -33,6 +33,8 @@ import dev.faraway.k7q4m9.world.WorldDefinition;
 import dev.faraway.k7q4m9.client.LodSettings;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.HashSet;
 import java.util.HashMap;
@@ -47,7 +49,8 @@ import java.util.concurrent.TimeUnit;
 
 /** One serial scheduler owner per world. Compute, I/O and render threads send lifecycle events. */
 public final class TileScheduler implements AutoCloseable {
-    private record Input(SchedulerSnapshot.Camera camera,int radius,int maxTiles,int fps,LodSettings.Values settings,java.util.function.Predicate<TileKey> inView) {}
+    private record Input(SchedulerSnapshot.Camera camera,int radius,int maxTiles,int fps,LodSettings.Values settings,java.util.function.Predicate<TileKey> inView,
+                         TileTransitions.RegionView regionsInView,Set<Long> vanillaColumns) {}
     private final java.util.concurrent.atomic.AtomicReference<Input> latestInput=new java.util.concurrent.atomic.AtomicReference<>();
     private final java.util.concurrent.atomic.AtomicBoolean pumpBusy=new java.util.concurrent.atomic.AtomicBoolean();
     private final Object wakeLock=new Object();
@@ -77,6 +80,11 @@ public final class TileScheduler implements AutoCloseable {
     private LodSettings.Values settings(){return Thread.currentThread()==ownerThread && ownerInput!=null?ownerInput.settings:LodSettings.get();}
     public SchedulerSnapshot snapshot(){return published;}
     private boolean maintenanceNeeded;
+    private TileTransitions.Coverage coverage;
+    private volatile boolean prioritizeCoverage;
+    private List<TileTransitions.Drawable> coverageSource=List.of();
+    private Set<Long> vanillaCoverageSource=Set.of();
+    private final Map<TileKey,Integer> viewPriorities=new HashMap<>();
     private final ArrayList<Entry> dispatchCandidates=new ArrayList<>();
     private final Comparator<Entry> dispatchOrder=Comparator.<Entry>comparingInt(e->e.dispatchPriority).thenComparingInt(e->e.viewPriority).thenComparingDouble(e->e.dispatchScore).thenComparingLong(e->e.revision);
     private final java.util.PriorityQueue<Entry> bestCandidates=new java.util.PriorityQueue<>(dispatchOrder.reversed());
@@ -105,21 +113,32 @@ public final class TileScheduler implements AutoCloseable {
         if(previous==null)return true;
         var a=input.settings;var b=previous.settings;
         return a.planTiles()!=b.planTiles() || input.radius!=previous.radius || a.samplePixels()!=b.samplePixels() || a.screenSpaceLod()!=b.screenSpaceLod()
-            || a.heapGiB()!=b.heapGiB() || a.lodLowerTolerance()!=b.lodLowerTolerance() || a.lodUpperTolerance()!=b.lodUpperTolerance()
+            || a.heapBudgetGiB()!=b.heapBudgetGiB() || a.lodLowerTolerance()!=b.lodLowerTolerance() || a.lodUpperTolerance()!=b.lodUpperTolerance()
             || a.noiseEnabled()!=b.noiseEnabled() || a.scatterMode()!=b.scatterMode() || a.scatterStrength()!=b.scatterStrength()
             || a.scatterScale()!=b.scatterScale() || a.scatterSeedOffset()!=b.scatterSeedOffset()
             || a.noiseTop()!=b.noiseTop() || a.noiseBottom()!=b.noiseBottom();
     }
     /** Client-side latest-value publication; never waits for the scheduler owner. */
     public void publish(SchedulerSnapshot.Camera camera,int radius,int maxTiles,int fps,LodSettings.Values settings,java.util.function.Predicate<TileKey> inView) {
+        publish(camera,radius,maxTiles,fps,settings,inView,null,Set.of());
+    }
+
+    public void publish(SchedulerSnapshot.Camera camera,int radius,int maxTiles,int fps,LodSettings.Values settings,
+                        java.util.function.Predicate<TileKey> inView,TileTransitions.RegionView regionsInView,Set<Long> vanillaColumns) {
         if(closed||!settings.masterEnabled()||!camera.valid())return;
         if(world.mode()==WorldDefinition.Mode.LOADED_CHUNKS)
             radius=Math.min(radius,net.minecraft.client.Minecraft.getInstance().options.getEffectiveRenderDistance()+1);
-        latestInput.set(new Input(camera,radius,maxTiles,fps,settings,inView));
+        var input=new Input(camera,radius,maxTiles,fps,settings,inView,regionsInView,vanillaColumns);
+        latestInput.set(input);
         if(!settings.asyncLodPlanning()){pump();return;}
-        if(processedInput==null||!settings.equals(processedInput.settings)||!events.isEmpty()||generator.hasTreeChanges())wake(0);
+        if(dispatchSettingsChanged(input,processedInput)||!events.isEmpty()||generator.hasTreeChanges())wake(0);
         else if(settings.planTiles() && (settings.enabled()||settings.renderTiles()||settings.genPreview()) && camera.trigger(plannedCamera,settings.generation().scheduler())!=null)wake(Math.max(0,nextCameraAt-System.nanoTime()));
     }
+    private static boolean dispatchSettingsChanged(Input input,Input processed) {
+        return processed==null || !input.settings.equals(processed.settings)
+            || input.settings.generation().p0CoverageActive() && input.vanillaColumns!=processed.vanillaColumns;
+    }
+
     private void pump() {
         if(!pumpBusy.compareAndSet(false,true))return;
         ownerThread=Thread.currentThread();
@@ -132,7 +151,7 @@ public final class TileScheduler implements AutoCloseable {
             long now=System.nanoTime();
             if(now<retryUntil)return;
             boolean settingsChanged=planSettingsChanged(input);
-            boolean policyChanged=processedInput==null||!input.settings.equals(processedInput.settings);
+            boolean policyChanged=dispatchSettingsChanged(input,processedInput);
             String trigger=input.camera.trigger(plannedCamera,input.settings.generation().scheduler());
             cameraPlanDue=input.settings.planTiles() && (input.settings.enabled()||input.settings.renderTiles()||input.settings.genPreview()) && (settingsChanged||trigger!=null)&&(settingsChanged||now>=nextCameraAt);
             if(cameraPlanDue) {
@@ -174,7 +193,7 @@ public final class TileScheduler implements AutoCloseable {
                 if(!events.isEmpty())wake(0);
                 else if(input!=null) {
                     long delay=Long.MAX_VALUE;
-                    if(processedInput==null||!input.settings.equals(processedInput.settings))delay=0;
+                    if(dispatchSettingsChanged(input,processedInput))delay=0;
                     else if(input.settings.planTiles() && (input.settings.enabled()||input.settings.renderTiles()||input.settings.genPreview()) && input.camera.trigger(plannedCamera,input.settings.generation().scheduler())!=null)
                         delay=Math.max(0,nextCameraAt-System.nanoTime());
                     if(logicalDirty||inFlight.get()>0||maintenanceNeeded && input.settings.generationEnabled())delay=Math.min(delay,200_000_000L);
@@ -220,6 +239,7 @@ public final class TileScheduler implements AutoCloseable {
     private boolean opaqueLeaves=settings().opaqueLeaves();
     private TileMesh.Format meshFormat=settings().meshFormat();
     private boolean binaryGreedy=settings().generation().binaryGreedyMeshing();
+    private boolean transparentWater=settings().transparentLodWater();
     private volatile int planeThreshold=settings().planeThreshold();
     private static final long RESULT_RESERVATION_BYTES=8L*1024*1024;
     private final WorldDefinition world;
@@ -271,8 +291,8 @@ public final class TileScheduler implements AutoCloseable {
     private volatile boolean p0DispatchPending;
     public static int workPriority(TileKey key,Set<TileKey> primary,java.util.Map<TileKey,TileKey> secondary){return primary.contains(key)?0:secondary.containsKey(key)?1:2;}
     public static int planPriority(TileKey key,Set<TileKey> view,Set<TileKey> background,java.util.Map<TileKey,TileKey> held,LodSettings.GenerationPriority mode){
-        if(mode==LodSettings.GenerationPriority.NEAREST_FIRST && (view.contains(key)||background.contains(key)))return 0;
-        var first=mode==LodSettings.GenerationPriority.REVERSE?background:view;var second=mode==LodSettings.GenerationPriority.REVERSE?view:background;
+        if(mode==LodSettings.GenerationPriority.COMBINED && (view.contains(key)||background.contains(key)))return 0;
+        var first=mode==LodSettings.GenerationPriority.DISTANCE_FIRST?background:view;var second=mode==LodSettings.GenerationPriority.DISTANCE_FIRST?view:background;
         return first.contains(key)?0:second.contains(key)?1:held.containsKey(key)?2:3;
     }
     private boolean held(Entry entry){return !wanted.contains(entry.key)&&p1Sources.containsKey(entry.key);}
@@ -284,7 +304,38 @@ public final class TileScheduler implements AutoCloseable {
         return tier;
     }
 
-    private int viewPriority(TileKey key){return 0;}
+    private void prepareP0Coverage(LodSettings.GenerationOptions generation) {
+        viewPriorities.clear();
+        prioritizeCoverage=TileKey.WORLD && generation.p0CoverageActive() && ownerInput.regionsInView!=null;
+        if(!prioritizeCoverage) {
+            coverage=null;
+            coverageSource=List.of();
+            vanillaCoverageSource=Set.of();
+        }else if(coverage==null || coverageSource!=drawRegions || vanillaCoverageSource!=ownerInput.vanillaColumns) {
+            coverageSource=drawRegions;
+            vanillaCoverageSource=ownerInput.vanillaColumns;
+            coverage=new TileTransitions.Coverage(coverageSource,vanillaCoverageSource);
+        }
+    }
+
+    private int p0TargetPriority(TileKey key) {
+        if(!viewWanted.contains(key))return 0;
+        return viewPriorities.computeIfAbsent(key,target->coverage.priority(target,
+            ownerInput.settings.generation().p0MinLodGap(),ownerInput.regionsInView));
+    }
+
+    private int viewPriority(TileKey key) {
+        if(!prioritizeCoverage)return 0;
+        int priority=p0TargetPriority(key);
+        var owners=staged.owners().get(key);
+        if(owners!=null)for(var owner:owners)priority=Math.min(priority,p0TargetPriority(owner));
+        return priority;
+    }
+
+    private int queuePriority(Entry entry) {
+        int tier=workPriority(entry);
+        return tier==0 && prioritizeCoverage?entry.viewPriority:tier;
+    }
     private boolean p1SourceReady(Entry entry){var key=p1Sources.get(entry.key);var source=key==null?null:entries.get(key);return source!=null&&source.state==State.RESIDENT;}
     private boolean primaryRunnable(long now){return higherRunnable(now,1);}
     private boolean higherRunnable(long now,int tier){
@@ -296,7 +347,7 @@ public final class TileScheduler implements AutoCloseable {
     }
     private long nextRevision;
     private volatile double cameraX,cameraZ;
-    private double lastVramMode=Double.NaN;
+    private long lastVramBudget;
     private boolean lastAdaptiveLods;
     private Set<TileKey> drawn=Set.of();
     private java.util.List<TileTransitions.Drawable> drawRegions=java.util.List.of();
@@ -342,7 +393,7 @@ public final class TileScheduler implements AutoCloseable {
             for(var old:entries.values()) {
                 var resident=old.resident;
                 boolean needsBuild=allowed && needsReplacement(old,resident,threshold,planes,heightmaps,voxels,stepped,
-                    enableVolume,structures,trees,opaque);
+                    enableVolume,structures,trees,opaque,settings().transparentLodWater());
                 if(!needsBuild && old.state==State.RESIDENT)continue;
                 var next=new Entry(old.key,++nextRevision,threshold);
                 next.resident=resident;next.lastUsedNanos=old.lastUsedNanos;
@@ -353,14 +404,12 @@ public final class TileScheduler implements AutoCloseable {
     }
     private boolean needsReplacement(Entry entry,Resident resident,int threshold,boolean planes,
                                             boolean heightmaps,boolean voxels,boolean stepped,boolean enableVolume,
-                                            boolean structures,boolean trees,boolean opaqueLeaves) {
+                                            boolean structures,boolean trees,boolean opaqueLeaves,boolean transparentWater) {
         if(resident==null)return true;
         var current=resident.representation;
         if(world.volumeTerrain())return current!=generator.dimensionType() || trees!=resident.trees
             || supportsStructures(entry.key) && structures!=resident.structures || opaqueLeaves!=resident.opaqueLeaves;
-        boolean volume=current==TileRepresentationSelector.Type.VOXEL;
-        var desired=TileRepresentationSelector.select(entry.key,resident.seaLevel,resident.maxY,threshold,
-            planes,heightmaps,voxels,volume,volume);
+        var desired=desiredRepresentation(entry.key,resident,threshold,planes,heightmaps,voxels,transparentWater);
         if(current!=desired || trees!=resident.trees)return true;
         if(desired==TileRepresentationSelector.Type.PLANE)return false;
         if(desired==TileRepresentationSelector.Type.HEIGHTMAP &&
@@ -368,15 +417,32 @@ public final class TileScheduler implements AutoCloseable {
         return supportsStructures(entry.key) && structures!=resident.structures
             || (trees || structures) && entry.key.spacing()==1 && opaqueLeaves!=resident.opaqueLeaves;
     }
+    private static TileRepresentationSelector.Type desiredRepresentation(TileKey key,Resident resident,int threshold,
+                                                                            boolean planes,boolean heightmaps,boolean voxels,
+                                                                            boolean transparentWater) {
+        boolean volume=resident.representation==TileRepresentationSelector.Type.VOXEL;
+        return TileRepresentationSelector.select(key,resident.heights.deviation(transparentWater),threshold,
+            planes,heightmaps,voxels,volume,volume);
+    }
+
     private void updateMeshingOptions() {
         var nextFormat=settings().meshFormat();
         boolean nextBinary=settings().generation().binaryGreedyMeshing();
         boolean binaryChanged=nextBinary!=binaryGreedy;
-        if(nextFormat==meshFormat && !binaryChanged)return;
+        boolean waterChanged=settings().transparentLodWater()!=transparentWater;
+        if(nextFormat==meshFormat && !binaryChanged && !waterChanged)return;
         synchronized(publicationLock) {
-            meshFormat=nextFormat;binaryGreedy=nextBinary;
+            boolean solidMeshChanged=nextFormat!=meshFormat || binaryChanged;
+            meshFormat=nextFormat;binaryGreedy=nextBinary;transparentWater=settings().transparentLodWater();
             for(var old:entries.values()) {
-                if((old.resident!=null && old.resident.representation==TileRepresentationSelector.Type.PLANE && old.state==State.RESIDENT))continue;
+                boolean needsWaterMesh=waterChanged && !world.volumeTerrain()
+                    && (old.state!=State.RESIDENT || old.resident==null || old.resident.hasWater
+                        || generatePlanes && (generateHeightmaps || generateVoxels)
+                            && desiredRepresentation(old.key,old.resident,planeThreshold,generatePlanes,
+                                generateHeightmaps,generateVoxels,transparentWater)!=old.resident.representation);
+                boolean needsSolidMesh=solidMeshChanged && (old.state!=State.RESIDENT || old.resident==null
+                    || old.resident.representation!=TileRepresentationSelector.Type.PLANE);
+                if(!needsWaterMesh && !needsSolidMesh)continue;
                 var next=new Entry(old.key,++nextRevision,planeThreshold);
                 next.resident=old.resident;next.lastUsedNanos=old.lastUsedNanos;
                 if(replaceEntry(old,next)) discardCacheRead(old);
@@ -401,7 +467,8 @@ public final class TileScheduler implements AutoCloseable {
                 throws InterruptedException,java.util.concurrent.ExecutionException {
             var request=new TileGenerator.Request(key,settings.generateStructures(),settings.generateTrees(),
                 settings.opaqueLeaves(),settings.steppedHeightmap(),settings.generatePlaneTiles(),settings.generateHeightmapTiles(),
-                settings.generateVoxelTiles(),settings.planeThreshold(),x,z,radius,new long[8],cancelled,cancelled,settings.generation().binaryGreedyMeshing(),settings.meshFormat());
+                settings.generateVoxelTiles(),settings.planeThreshold(),x,z,radius,new long[8],cancelled,cancelled,
+                settings.generation().binaryGreedyMeshing(),settings.meshFormat(),new TileGenerator.TreeProgress(),settings.transparentLodWater());
             boolean supported=settings.generateStructures() && supportsStructures(key);
             boolean adapted=supported && (world.volumeTerrain() || settings.generateHeightmapTiles() || settings.generateVoxelTiles())
                 && DirectLodPlanner.intersects(key,x,z,radius);
@@ -415,11 +482,11 @@ public final class TileScheduler implements AutoCloseable {
                 if(resident!=null && resident.surface!=null && context.equals(resident.surface.context)) {
                     var data=resident.surface.data;
                     if(data!=null && !needsReplacement(entry,resident,request.threshold(),request.planes(),request.heightmaps(),
-                        request.voxels(),request.stepped(),false,request.generateStructures(),request.generateTrees(),request.opaqueLeaves())
+                        request.voxels(),request.stepped(),false,request.generateStructures(),request.generateTrees(),request.opaqueLeaves(),request.transparentWater())
                         && (!captureStructures || data.plane()!=null || data.structures()!=null)) {
                         return data;
                     }
-                    reusable=data!=null?data:new TileCacheData(resident.seaLevel,resident.maxY,resident.samples,null,null);
+                    reusable=data!=null?data:new TileCacheData(resident.heights.seaLevel(),resident.heights.maximumY(),resident.samples,null,null);
                 }
                 synchronized(publicationLock) {
                     var attempt=entry.cacheAttempt;
@@ -483,7 +550,7 @@ public final class TileScheduler implements AutoCloseable {
         }
         setRepresentation(settings().planeThreshold(),settings().generatePlaneTiles(),settings().generateVoxelTiles());
         updateMeshingOptions();
-        if(lastVramMode!=settings().vramGiB() || lastAdaptiveLods!=settings().adaptiveLods()) { prefetchEnabled=true;lastVramMode=settings().vramGiB();lastAdaptiveLods=settings().adaptiveLods(); }
+        if(lastVramBudget!=settings().vramBudgetBytes() || lastAdaptiveLods!=settings().adaptiveLods()) { prefetchEnabled=true;lastVramBudget=settings().vramBudgetBytes();lastAdaptiveLods=settings().adaptiveLods(); }
         cameraX=x; cameraY=y; cameraZ=z; structureRadius=Math.min(4096,radiusChunks*16);
         if(TileKey.WORLD) {
             if(settings().enabled() || settings().renderTiles() || settings().genPreview()) updateDynamic(x,y,z,radiusChunks,screenHeight,fov,quality);
@@ -505,7 +572,7 @@ public final class TileScheduler implements AutoCloseable {
         }
         }
         long cacheNow=System.nanoTime();
-        if(settings().heapGiB()==0) {
+        if(!settings().limitRam()) {
             surfaceCache.expire(cacheNow); generator.expire(cacheNow);
         }
         for(var entry:entries.values()) {
@@ -528,6 +595,7 @@ public final class TileScheduler implements AutoCloseable {
         boolean primaryReady=wanted.stream().allMatch(this::resident);
         boolean deferAdaptive=settings().adaptiveLods() && !primaryReady;
         p0DispatchPending=primaryRunnable(now);
+        prepareP0Coverage(generation);
         for(Entry entry:entries.values()) {
             if(!requested.contains(entry.key) || deferAdaptive && workPriority(entry)==3 || held(entry)&&!p1SourceReady(entry)) {
                 // An old camera plan must not hold the cache queue ahead of new primary tiles.
@@ -538,23 +606,35 @@ public final class TileScheduler implements AutoCloseable {
                 }
                 continue;
             }
-            if(entry.state==State.MISSING && entry.retryAt<=now && entry.failures<3){
-                entry.dispatchPriority=workPriority(entry);entry.viewPriority=viewPriority(entry.key);entry.dispatchScore=priority(entry,now);
+            var state=entry.state;
+            boolean missing=state==State.MISSING && entry.retryAt<=now && entry.failures<3;
+            if(!missing && (!prioritizeCoverage || state==State.RESIDENT))continue;
+            int tier=workPriority(entry);
+            entry.viewPriority=prioritizeCoverage && tier==0?viewPriority(entry.key):0;
+            if(missing){
+                entry.dispatchPriority=tier;entry.dispatchScore=priority(entry,now);
                 WorldgenProfiler.count(WorldgenProfiler.Counter.SCHEDULER_CANDIDATES,1);
                 if(bestCandidates.size()<selectionLimit)bestCandidates.add(entry);
                 else if(dispatchOrder.compare(entry,bestCandidates.peek())<0){bestCandidates.poll();bestCandidates.add(entry);}
             }
         }
-        candidates.addAll(bestCandidates);bestCandidates.clear();candidates.sort(dispatchOrder);
+        candidates.addAll(bestCandidates);bestCandidates.clear();
+        if(prioritizeCoverage)collectReadyP0(candidates,now);
+        candidates.sort(dispatchOrder);
         WorldgenProfiler.count(WorldgenProfiler.Counter.SCHEDULER_SELECTED,candidates.size());
         int submitted=0,cacheReads=0;
         for(int tier=0;tier<4;tier++){
             if(tier==3&&deferAdaptive)break;
             if(tier>0){p0DispatchPending=primaryRunnable(now);if(higherRunnable(now,tier))break;}
-            submitted+=dispatchReadyTiles(now,tier,workerCount-submitted);
+            if(tier!=0 || !prioritizeCoverage)submitted+=dispatchReadyTiles(now,tier,workerCount-submitted);
             for(Entry entry:candidates) {
-                if(workPriority(entry)!=tier)continue;
+                if(entry.dispatchPriority!=tier)continue;
                 if(submitted>=workerCount || inFlight.get()>=admissionLimit || executor.getQueue().remainingCapacity()==0) break;
+                if(entry.state==State.WAITING) {
+                    if(resumeReadyP0(entry))submitted++;
+                    continue;
+                }
+                if(entry.state!=State.MISSING)continue;
                 if(entry.cacheAttempt==null && cacheReads>=Math.max(16,admissionLimit*2))continue;
                 if(!prepareCacheRead(entry,generation)) { cacheReads++;continue; }
                 boolean tryPool=!world.volumeTerrain() && generation.poolEnabled() && !entry.poolFallback;
@@ -573,7 +653,7 @@ public final class TileScheduler implements AutoCloseable {
                         if(viewPending.isEmpty())break;
                     }
                 }
-                var reservation=outputs.tryReserve(RESULT_RESERVATION_BYTES);
+                var reservation=reserveOutput(entry);
                 if(reservation==null) break;
                 entry.p1Job=held(entry);entry.state=State.QUEUED; inFlight.incrementAndGet();
                 long queuedAt=WorldgenProfiler.enabled()?System.nanoTime():0;
@@ -609,7 +689,7 @@ public final class TileScheduler implements AutoCloseable {
             var attempt=new CacheAttempt(key,token);
             entry.cacheAttempt=attempt;
             entry.state=State.CACHE_LOADING;
-            if(!diskCache.read(key,token,() -> current(entry) && requested.contains(entry.key) && entry.cacheAttempt==attempt,() -> workPriority(entry),hit -> event(() -> {
+            if(!diskCache.read(key,token,() -> current(entry) && requested.contains(entry.key) && entry.cacheAttempt==attempt,() -> queuePriority(entry),hit -> event(() -> {
                 synchronized(publicationLock) {
                     if(!current(entry) || entry.cacheAttempt!=attempt || token!=diskCache.epoch()) {
                         if(hit!=null)hit.close();
@@ -739,19 +819,47 @@ public final class TileScheduler implements AutoCloseable {
         }
     }
 
+    private void collectReadyP0(List<Entry> candidates,long now) {
+        synchronized(publicationLock) {
+            for(var partial:partialTiles.values()) {
+                var entry=partial.entry;
+                if(entry.state!=State.WAITING || entry.retryAt>now || entry.failures>=3
+                    || !readyPartial(partial) || workPriority(entry)!=0)continue;
+                entry.dispatchPriority=0;
+                entry.dispatchScore=priority(entry,now);
+                candidates.add(entry);
+            }
+        }
+    }
+
+    private boolean resumeReadyP0(Entry entry) {
+        synchronized(publicationLock) {
+            var partial=partialTiles.get(entry);
+            if(partial==null || !readyPartial(partial))return false;
+            var output=partial.surfaceReady()?reserveOutput(entry):null;
+            if(partial.surfaceReady() && output==null)return false;
+            if(submitPartial(partial,output))return true;
+            if(output!=null)output.close();
+            return false;
+        }
+    }
+
+    private boolean readyPartial(PartialTile partial) {
+        return partial.pause!=null && partial.pause.readyAt!=0 && poolAllowed(partial)
+            && (!held(partial.entry)||p1SourceReady(partial.entry));
+    }
+
     private int dispatchReadyTiles(long now,int tier,int allowance) {
         synchronized(publicationLock) {
             if(partialTiles.isEmpty()) return 0;
             var ready=new ArrayList<PartialTile>();
             for(var partial:partialTiles.values())
-                if(partial.pause!=null && partial.pause.readyAt!=0 && poolAllowed(partial)
-                    && workPriority(partial.entry)==tier && (!held(partial.entry)||p1SourceReady(partial.entry)))ready.add(partial);
-            ready.sort(Comparator.<PartialTile>comparingInt(partial -> viewPriority(partial.entry.key))
-                .thenComparingDouble(partial -> priority(partial.entry,now)));
+                if(readyPartial(partial) && workPriority(partial.entry)==tier)ready.add(partial);
+            ready.sort(Comparator.comparingDouble(partial -> priority(partial.entry,now)));
             int submitted=0;
             for(var partial:ready) {
                 if(submitted>=allowance || inFlight.get()>=admissionLimit || executor.getQueue().remainingCapacity()==0) break;
-                var output=partial.surfaceReady()?outputs.tryReserve(RESULT_RESERVATION_BYTES):null;
+                var output=partial.surfaceReady()?reserveOutput(partial.entry):null;
                 if(partial.surfaceReady() && output==null) continue;
                 if(!submitPartial(partial,output)) {
                     if(output!=null) output.close();
@@ -809,6 +917,7 @@ public final class TileScheduler implements AutoCloseable {
             if(partial.samples==null) partial.samples=new SurfaceSample[Math.multiplyExact(stride,stride)];
             int ox=entry.key.originX()-spacing,oz=entry.key.originZ()-spacing;
             try(var ignored=CachePause.allow(true);var priority=CachePause.priority(entry.dispatchPriority)) {
+                sampler.prepareHeightGrid(ox,oz,stride,stride,spacing);
                 while(partial.nextSample<partial.samples.length) {
                     if(!poolAllowed(partial)) return;
                     int width=Math.min(4,stride-partial.groupX),depth=Math.min(4,stride-partial.groupZ);
@@ -1100,11 +1209,12 @@ public final class TileScheduler implements AutoCloseable {
                 reuseResident?resident.samples:Columns.sampleSurface(entry.key,sampler,() -> !workAllowed(entry));
             long sampled=partial==null?System.nanoTime():partial.sampledAt;
             long meshStarted=System.nanoTime();
-            int sampledSea=sampler.seaLevel(),sampledMaximum;
+            PlaneTile.SurfaceHeights heights;
             try(var phase=WorldgenProfiler.scope(Phase.HEIGHTMAPS)) {
-                sampledMaximum=persisted==null?PlaneTile.maxSurfaceY(entry.key,sampledSea,samples):persisted.maximumY();
+                heights=PlaneTile.surfaceHeights(entry.key,sampler.seaLevel(),samples);
             }
-            boolean generatedPlane=TileRepresentationSelector.select(entry.key,sampledSea,sampledMaximum,entry.threshold,entry.generatePlanes,entry.generateHeightmaps,entry.generateVoxels,false,false)==TileRepresentationSelector.Type.PLANE;
+            boolean generatedPlane=TileRepresentationSelector.select(entry.key,heights.deviation(entry.transparentWater),
+                entry.threshold,entry.generatePlanes,entry.generateHeightmaps,entry.generateVoxels,false,false)==TileRepresentationSelector.Type.PLANE;
             if(partial!=null) {
                 // Resolve reusable decoration results before creating a mesh that would have to be parked.
                 if(!generatedPlane && decorationsNeeded(entry)) {
@@ -1116,14 +1226,14 @@ public final class TileScheduler implements AutoCloseable {
             stage(entry,State.MESHING);
             if(generatedPlane) {
                 try(var phase=WorldgenProfiler.scope(Phase.TERRAIN_MESH)) {
-                    mesh=plane==null?generator.plane(request,sampler,samples):TileMesh.plane(plane.withMaterials(samples,sampler,request.generateTrees(),request.cancelled()));
+                    mesh=plane==null?generator.plane(request,sampler,samples):generator.plane(request,sampler,samples,plane);
                     plane=mesh.plane();
                     entry.representation=TileRepresentationSelector.Type.PLANE;
                 }
             } else {
                 try(var phase=WorldgenProfiler.scope(Phase.TERRAIN_MESH)) {
                     TileGenerator.TerrainResult result;
-                    try(var yielding=CachePause.allow(partial!=null);var priority=CachePause.priority(entry.dispatchPriority)){result=generator.terrain(request,sampler,samples,sampledMaximum,extra);}
+                    try(var yielding=CachePause.allow(partial!=null);var priority=CachePause.priority(entry.dispatchPriority)){result=generator.terrain(request,sampler,samples,heights,extra);}
                     mesh=result.mesh();
                     entry.representation=result.type();
                 }
@@ -1143,8 +1253,7 @@ public final class TileScheduler implements AutoCloseable {
             long optimizeStart=System.nanoTime();
             try(var phase=WorldgenProfiler.scope(Phase.OPTIMIZE)) {
                 mesh=generator.optimize(request,mesh,entry.representation);uploadMesh=mesh;
-                if(!reservation.tryGrow(Math.addExact(mesh.heapBytes(),dev.faraway.k7q4m9.lod.mesh.MeshUpload.estimateBytes(mesh))))throw new IllegalStateException("Upload preparation exceeds the pending-result byte budget");
-                mesh.prepareUpload(request.cancelled());
+                prepareUpload(entry,mesh,request,reservation);
             }
             dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway mesh metrics lod={} type={} key={} beforeBytes={} beforeVertices={} triangles={} meshMs={} optimizedBytes={} vertices={} indexBytes={} format={} optimizeMs={}",
                 Integer.numberOfTrailingZeros(entry.key.spacing()),entry.representation,entry.key,beforeBytes,beforeVertices,beforeTriangles,(optimizeStart-sampled)/1_000_000,
@@ -1160,19 +1269,18 @@ public final class TileScheduler implements AutoCloseable {
                 meshNanos/1_000_000,Math.round(100*meshNanos/total),
                 decorationNanos/1_000_000,Math.round(100*decorationNanos/total),mesh.bytes());
             dev.faraway.k7q4m9.diagnostics.LodTimingStats.TileLogSummary.generated(entry.key,entry.decorationPhases,Integer.numberOfTrailingZeros(entry.key.spacing()),finished-start,sampled-start,meshNanos,decorationNanos,finished-optimizeStart,beforeBytes,mesh.bytes(),beforeVertices,mesh.vertexCount()+mesh.waterVertexCount(),beforeTriangles,mesh.indices().remaining());
-            if(mesh.heapBytes()>reservation.bytes() && !reservation.tryGrow(mesh.heapBytes())) throw new IllegalStateException("Terrain and structures exceed the pending-result byte budget");
             synchronized(publicationLock) {
                 if(current(entry)) {
                     var savedStructures=captured==null?null:captured.get();
                     if(cacheKey!=null && attempt!=null && !reuseResident && diskCache.epoch()==attempt.token
                         && (persisted==null || plane!=null && (persisted.plane()==null || plane.rgba()!=persisted.plane().rgba())
                             || savedStructures!=null)) {
-                        var prepared=new TileCacheData(sampledSea,sampledMaximum,samples,plane,
+                        var prepared=new TileCacheData(heights.seaLevel(),heights.maximumY(),samples,plane,
                             savedStructures!=null?savedStructures:cachedStructures);
                         diskCache.write(cacheKey,attempt.token,prepared,
                             diskHit==null?Double.valueOf((finished-start)/1_000_000.0):diskHit.generationMs());
                     }
-                    var payload=new TileCacheData(sampledSea,sampledMaximum,samples,mesh.plane(),
+                    var payload=new TileCacheData(heights.seaLevel(),heights.maximumY(),samples,mesh.plane(),
                         !generatedPlane && fullCoverage?(savedStructures!=null?savedStructures:cachedStructures):null);
                     var lease=retainedSamples.tryReserve(payload.heapBytes());
                     if(lease!=null)savedSurface=new SurfaceSamples(samples,payload,context,lease);
@@ -1185,7 +1293,7 @@ public final class TileScheduler implements AutoCloseable {
                     if(diskHit!=null)diskCache.recordRebuild(finished-start);
                     profileScope.close();
                     long meshReady=profile==null?0:System.nanoTime();
-                    publishCompleted(new Completed(entry,mesh,reservation,finished-start,new Resident(entry.representation,entry.stepped,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,sampledSea,sampledMaximum,savedSurface),profile,meshReady,diskHit!=null));
+                    publishCompleted(new Completed(entry,mesh,reservation,finished-start,new Resident(entry.representation,entry.stepped,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,heights,savedSurface,TileGenerator.hasWater(samples)),profile,meshReady,diskHit!=null));
                     savedSurface=null;
                     handedOff=true;
                 }
@@ -1232,16 +1340,13 @@ public final class TileScheduler implements AutoCloseable {
         mesh=generator.optimize(request,mesh,type);
         boolean published=false;
         try {
-        if(!reservation.tryGrow(Math.addExact(mesh.heapBytes(),dev.faraway.k7q4m9.lod.mesh.MeshUpload.estimateBytes(mesh))))throw new IllegalStateException("Dimension upload preparation exceeds the pending-result byte budget");
-        mesh.prepareUpload(request.cancelled());
+        prepareUpload(entry,mesh,request,reservation);
         long finished=System.nanoTime();
         samplingNanos.add(sampled-start);meshingNanos.add(finished-sampled);sampledTiles.increment();
         if(profile!=null)profile.add(Phase.GENERATION,finished-start);
         LodTimingStats.TileLogSummary.generated(entry.key,entry.decorationPhases,Integer.numberOfTrailingZeros(entry.key.spacing()),
             finished-start,sampled-start,meshed-sampled,0,finished-meshed,beforeBytes,mesh.bytes(),beforeVertices,
             mesh.vertexCount(),beforeTriangles,mesh.indices().remaining());
-        if(mesh.heapBytes()>reservation.bytes() && !reservation.tryGrow(mesh.heapBytes()))
-            throw new IllegalStateException("Dimension mesh exceeds the pending-result byte budget");
         synchronized(publicationLock) {
             if(!current(entry))return false;
             if(cacheKey!=null && attempt!=null && diskCache.epoch()==attempt.token && previous==null
@@ -1256,10 +1361,31 @@ public final class TileScheduler implements AutoCloseable {
             long meshReady=profile==null?0:System.nanoTime();
             publishCompleted(new Completed(entry,mesh,reservation,finished-start,
                 new Resident(type,entry.stepped,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,
-                    data.seaLevel(),data.maximumY(),samples),profile,meshReady,diskHit!=null));
+                    new PlaneTile.SurfaceHeights(data.seaLevel(),data.maximumY(),0),samples,false),profile,meshReady,diskHit!=null));
             published=true;return true;
         }
         }finally{if(!published)mesh.releaseUpload();}
+    }
+
+    private ByteBudget.Reservation reserveOutput(Entry entry) {
+        return outputs.tryReserve(Math.min(entry.outputEstimate,outputs.limit()));
+    }
+
+    private void prepareUpload(Entry entry,TileMesh mesh,TileGenerator.Request request,ByteBudget.Reservation reservation) {
+        long estimate=Math.addExact(mesh.heapBytes(),dev.faraway.k7q4m9.lod.mesh.MeshUpload.estimateBytes(mesh));
+        reserveMeshBytes(entry,reservation,estimate);
+        mesh.prepareUpload(request.cancelled());
+        long retained=mesh.heapBytes();
+        reserveMeshBytes(entry,reservation,retained);
+        reservation.shrinkTo(retained);
+    }
+
+    private void reserveMeshBytes(Entry entry,ByteBudget.Reservation reservation,long bytes) {
+        if(reservation.tryGrow(bytes))return;
+        if(bytes>outputs.limit())throw new IllegalStateException("Tile needs "+bytes+" bytes of upload memory, limit is "+outputs.limit());
+        // Retry through normal admission with the measured size when competing uploads drain.
+        entry.outputEstimate=Math.max(entry.outputEstimate,bytes);
+        throw new CancellationException();
     }
 
     private void generationFailed(Entry entry,WorldgenProfiler.Work profile,Exception failure) {
@@ -1281,7 +1407,7 @@ public final class TileScheduler implements AutoCloseable {
         if(entry.activeRequest!=null)return entry.activeRequest;
         return entry.activeRequest=new TileGenerator.Request(entry.key,entry.generateStructures,entry.generateTrees,entry.opaqueLeaves,
             entry.stepped,entry.generatePlanes,entry.generateHeightmaps,entry.generateVoxels,entry.threshold,(int)cameraX,(int)cameraZ,structureRadius,entry.decorationPhases,
-            () -> !workAllowed(entry),() -> closed || !settings().generationEnabled(),entry.binaryGreedy,entry.meshFormat,entry.trees);
+            () -> !workAllowed(entry),() -> closed || !settings().generationEnabled(),entry.binaryGreedy,entry.meshFormat,entry.trees,entry.transparentWater);
     }
 
     private TileMesh structures(Entry entry,TileGenerator.Request request,WorldTerrainSampler terrain,boolean resumable,
@@ -1378,7 +1504,7 @@ public final class TileScheduler implements AutoCloseable {
             if(isCurrent() && counted.add(mesh.key())) timings.record(mesh.key(),generationNanos,mesh.representation());
         }
         public long revision() { return entry.revision; }
-        public int priority() {return workPriority(entry);}
+        public int priority() {return queuePriority(entry);}
         public boolean isCurrent() { return !released && current(entry) && (requested.contains(entry.key)||drawn.contains(entry.key))
             && (!entry.p1Job||wanted.contains(entry.key)||requested.contains(entry.key)&&p1Sources.containsKey(entry.key)); }
         public long uploadStarted() { return profile==null && !fromDisk?0:System.nanoTime(); }
@@ -1461,8 +1587,17 @@ public final class TileScheduler implements AutoCloseable {
     }
     private static final class Resident implements AutoCloseable {
         final TileRepresentationSelector.Type representation;
-        final boolean stepped,structures,trees,opaqueLeaves;final int seaLevel,maxY;final SurfaceSample[] samples;final SurfaceSamples surface;
-        Resident(TileRepresentationSelector.Type representation,boolean stepped,boolean structures,boolean trees,boolean opaqueLeaves,int seaLevel,int maxY,SurfaceSamples surface){this.representation=representation;this.stepped=stepped;this.structures=structures;this.trees=trees;this.opaqueLeaves=opaqueLeaves;this.seaLevel=seaLevel;this.maxY=maxY;this.surface=surface;this.samples=surface==null?null:surface.samples;}
+        final boolean stepped,structures,trees,opaqueLeaves,hasWater;
+        final PlaneTile.SurfaceHeights heights;
+        final SurfaceSample[] samples;
+        final SurfaceSamples surface;
+
+        Resident(TileRepresentationSelector.Type representation,boolean stepped,boolean structures,boolean trees,
+                 boolean opaqueLeaves,PlaneTile.SurfaceHeights heights,SurfaceSamples surface,boolean hasWater) {
+            this.representation=representation;
+            this.stepped=stepped;this.structures=structures;this.trees=trees;this.opaqueLeaves=opaqueLeaves;
+            this.heights=heights;this.surface=surface;this.samples=surface==null?null:surface.samples;this.hasWater=hasWater;
+        }
         public void close(){if(surface!=null)surface.close();}
     }
     private record CacheAttempt(LodDiskCache.Key key,long token) {}
@@ -1475,12 +1610,13 @@ public final class TileScheduler implements AutoCloseable {
         volatile boolean poolFallback;
         final TileGenerator.TreeProgress trees=new TileGenerator.TreeProgress();
         volatile TileGenerator.Request activeRequest;
-        int viewPriority;
+        volatile int viewPriority;
         int dispatchPriority;
         double dispatchScore;
         volatile State state=State.MISSING;
         volatile int failures;
         volatile long retryAt;
+        volatile long outputEstimate=RESULT_RESERVATION_BYTES;
         volatile long lastUsedNanos=System.nanoTime();
         volatile String error;
         final boolean generatePlanes=settings().generatePlaneTiles(),generateVoxels=settings().generateVoxelTiles();
@@ -1490,6 +1626,7 @@ public final class TileScheduler implements AutoCloseable {
         final boolean generateStructures=settings().generateStructures(),generateTrees=settings().generateTrees();
         final TileMesh.Format meshFormat=settings().meshFormat();
         final boolean binaryGreedy=settings().generation().binaryGreedyMeshing();
+        final boolean transparentWater=settings().transparentLodWater();
         final boolean opaqueLeaves=settings().opaqueLeaves();
         final int threshold;
         volatile Resident resident;

@@ -70,7 +70,7 @@ public final class TileCoordinator implements AutoCloseable {
                                         LodSettings.Values settings, LodScatter.Config scatter) {
         if (closed) return null;
         int tileBudget = planningTileLimit(LodSettings.toBytes(
-            settings.heapGiB() == 0 ? LodSettings.maxHeapGiB() : settings.heapGiB()));
+            settings.heapBudgetGiB()));
         var roots = coverage.update((int)Math.floor(x), (int)Math.floor(z), TileKey.WORLD ? 1 : radiusChunks, Math.max(64, tileBudget));
         if (tileBudget < roots.size()) {
             return new DirectLodPlanner.Plan(Set.of(), roots, List.of(), true);
@@ -135,7 +135,7 @@ public final class TileCoordinator implements AutoCloseable {
     }
     /** Called only by the scheduler owner; no nested task/future wait on the same executor. */
     public DirectLodPlanner.Plan updateOwned(double x,double y,double z,int minY,int maxY,int radius,int height,double fov,double pixels,LodSettings.Values settings,LodScatter.Config scatter) {
-        int budget=planningTileLimit(LodSettings.toBytes(settings.heapGiB()==0?LodSettings.maxHeapGiB():settings.heapGiB()));
+        int budget=planningTileLimit(LodSettings.toBytes(settings.heapBudgetGiB()));
         var roots=coverage.update((int)Math.floor(x),(int)Math.floor(z),TileKey.WORLD?1:radius,Math.max(64,budget));
         var request=new Request(roots,x,y,z,minY,maxY,height,fov,pixels,budget,radius*16.0,scatter,projection,settings.lodLowerTolerance(),settings.lodUpperTolerance(),Double.isFinite(baseFov)?baseFov:fov,settings.generation().scheduler().backgroundCoarsen(),settings.generation().scheduler().backgroundRefine(),settings.screenSpaceLod(),settings.generation().priority());
         if(bundle==null||!request.same(bundle.input()))adopt(calculate(request,bundle));return accepted;
@@ -162,7 +162,7 @@ public final class TileCoordinator implements AutoCloseable {
     private static Bundle calculate(Request request,Bundle previous){
         int budget=Math.max(64,request.budget()/2);
         var oldView=previous==null?null:previous.view();var oldBackground=previous==null?null:previous.background();
-        DirectLodPlanner.Plan background=request.order()==LodSettings.GenerationPriority.REVERSE?background(request,previous,budget):null;
+        DirectLodPlanner.Plan background=request.order()==LodSettings.GenerationPriority.DISTANCE_FIRST?background(request,previous,budget):null;
         var viewPlanner=new DirectLodPlanner(request.scatter());
         if(request.screenSpace())viewPlanner.setProjection(request.projection());
         if(request.projection()!=null)viewPlanner.setCoverage(key->request.projection().intersects(key,request.minY(),request.maxY()));

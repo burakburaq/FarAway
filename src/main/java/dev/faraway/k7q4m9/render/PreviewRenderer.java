@@ -1,6 +1,7 @@
 package dev.faraway.k7q4m9.render;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.renderpearl.api.GpuFormat;
 import com.mojang.renderpearl.api.buffers.GpuBuffer;
 import com.mojang.renderpearl.api.commands.RenderPass;
 import com.mojang.renderpearl.api.pipeline.*;
@@ -18,6 +19,7 @@ import dev.faraway.k7q4m9.world.WorldDefinition;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.minecraft.client.Minecraft;
 import dev.faraway.k7q4m9.render.MipmappedBlockAtlas.BlockTextureFiltering;
@@ -34,15 +36,22 @@ import static dev.faraway.k7q4m9.diagnostics.RenderProfile.Stage.*;
 
 /** Fixed-spacing terrain preview and bounded M1 streaming renderer. */
 public final class PreviewRenderer {
-    private static final RenderPipeline VANILLA_SEAM=seamPipeline(false),VANILLA_SEAM_CULL=seamPipeline(true);
-    private static RenderPipeline seamPipeline(boolean cull){
-        return RenderPipelines.register(RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
-            .withLocation(Identifier.parse("faraway:pipeline/vanilla_seam"+(cull?"_cull":"")))
-            .withVertexShader(Identifier.parse("faraway:core/terrain")).withFragmentShader(Identifier.parse("faraway:core/terrain"))
-            .withBindGroupLayout(BindGroupLayout.builder().withUniform("FarAwayCoverage",UniformType.UNIFORM_BUFFER).withUniform("FarAwayMaterials",UniformType.UNIFORM_BUFFER).build())
+    private static final RenderPipeline VANILLA_SEAM=seamPipeline(false,false),VANILLA_SEAM_CULL=seamPipeline(true,false),
+        WATER_SEAM=seamPipeline(false,true);
+    private static RenderPipeline seamPipeline(boolean cull,boolean water){
+        var builder=RenderPipeline.builder(RenderPipelines.DEBUG_FILLED_SNIPPET)
+            .withLocation(Identifier.parse(water?"faraway:pipeline/water_seam":"faraway:pipeline/vanilla_seam"+(cull?"_cull":"")))
+            .withVertexShader(Identifier.parse("faraway:core/terrain")).withFragmentShader(Identifier.parse(water?"faraway:core/water_seam":"faraway:core/terrain"))
+            .withBindGroupLayout(BindGroupLayout.builder().withUniform("FarAwayCoverage",UniformType.UNIFORM_BUFFER).withUniform("FarAwayMaterials",UniformType.TEXEL_BUFFER,GpuFormat.RGBA32_UINT).build())
             .withBindGroupLayout(net.minecraft.client.renderer.BindGroupLayouts.SAMPLER0_SAMPLER2)
+            .withVertexBinding(0,com.mojang.renderpearl.api.vertex.VertexFormat.builder(0)
+                .addAttribute("Position",com.mojang.renderpearl.api.GpuFormat.RGB32_FLOAT)
+                .addAttribute("Color",com.mojang.renderpearl.api.GpuFormat.RGBA8_UNORM)
+                .addAttribute("Material",com.mojang.renderpearl.api.GpuFormat.R32_UINT).build())
             .withPrimitiveTopology(PrimitiveTopology.TRIANGLES).withCull(cull)
-            .withDepthStencilState(new DepthStencilState(CompareOp.GREATER_THAN,true)).build());
+            .withDepthStencilState(new DepthStencilState(water?CompareOp.GREATER_THAN_OR_EQUAL:CompareOp.GREATER_THAN,!water));
+        if(water)builder.withShaderDefine("FARAWAY_WATER_SEAM").withColorTargetState(new ColorTargetState(BlendFunction.TRANSLUCENT));
+        return RenderPipelines.register(builder.build());
     }
     private final HiZ hiZ=new HiZ();
     private final java.util.IdentityHashMap<GpuTile,Integer> hiZIds=new java.util.IdentityHashMap<>();
@@ -126,20 +135,23 @@ public final class PreviewRenderer {
     private ByteBuffer lastCoverage;
     private CoverageBuffer preparedCoverage;
     private VanillaSeam vanillaSeam;
+    private WaterSeam waterSeam;
+    private List<VanillaCoverage.Edge> waterSeamEdges=List.of();
+    private List<dev.faraway.k7q4m9.lod.generation.TileTransitions.Drawable> waterSeamRegions;
+    private long waterNeighborRevision,nextWaterNeighborPoll;
+    private boolean waterSeamDirty=true;
     private it.unimi.dsi.fastutil.longs.LongOpenHashSet patchedSeamChunks=new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
     private List<VanillaCoverage.Edge> seamEdges=List.of();
     private List<GpuTile> seamSources=List.of();
     private java.util.Set<TileKey> seamDrawn;
     private boolean seamDirty=true,seamColored;
     private int seamMinLod=-1,seamMaxLod=-1;
-    private GpuBuffer materialBuffer;
+    private final MaterialBuffer materialBuffer=new MaterialBuffer();
     private final BlockTextureFiltering blockTextureFiltering=new BlockTextureFiltering();
     private final MipmappedBlockAtlas mipmappedBlockAtlas=new MipmappedBlockAtlas();
     private int previewSeaLevel=63;
     private dev.faraway.k7q4m9.lod.planning.TileCoordinator previewPlanning=new dev.faraway.k7q4m9.lod.planning.TileCoordinator();
     private long tickProfileStart,tickPlanNs,tickPlanMaxNs,tickPreviewNs,tickPreviewMaxNs,tickProfileCount;
-    private com.mojang.renderpearl.api.textures.GpuTextureView materialAtlasView;
-    private int materialRevision=-1;
     private long preparedEpoch;
     private long nextStatusNanos;
     private long nextTimingSnapshotNanos,renderProfileStart,profileFrames,profilePrepareFrames,profileCoverageNs,profileCoverageMaxNs,profileRenderNs,profileRenderMaxNs,profileUploadNs,profileUploadMaxNs;
@@ -161,7 +173,7 @@ public final class PreviewRenderer {
         hudResidentTiles=0; residentTriangles=0; drawnTiles=0; drawnTriangles=0; residentSamples=displayedSamples=renderedSamples=0;
         timingSnapshot=TimingSnapshot.EMPTY;
         vanillaCoverage.reset(); lastCoverage=null; preparedCoverage=null;
-        releaseVanillaSeam();
+        releaseVanillaSeam();releaseWaterSeam();
         previewPlanning.close();previewPlanning=new dev.faraway.k7q4m9.lod.planning.TileCoordinator();
         TileScheduler old=streaming; streaming=null;
         frameScheduler=dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.EMPTY;frameSchedulerOwner=null;
@@ -182,8 +194,10 @@ public final class PreviewRenderer {
         reset();
         volumeTerrain=world.volumeTerrain();
         nether=world.sourceLevel()!=null && net.minecraft.world.level.Level.NETHER.equals(world.sourceLevel().dimension());
-        radiusChunks=nether?Math.min(radius,LodSettings.get().generation().netherRenderCap()):radius;
-        gpuMemory.setLimit(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveVramGiB()));
+        var settings=LodSettings.get();
+        int effectiveDistance=settings.renderDistanceOverride()!=0?settings.renderDistanceOverride():radius;
+        radiusChunks=nether?Math.min(effectiveDistance,settings.generation().netherRenderCap()):effectiveDistance;
+        gpuMemory.setLimit(LodSettings.get().vramBudgetBytes());
         gpuMemory.resetPeak(); streaming=new TileScheduler(world,diskCache,cacheIdentity);
         previewSeaLevel=world.generator().getSeaLevel();
         FarAwayView.distanceBlocks=TileKey.WORLD && !nether ? 90_000_000 : Math.addExact(Math.multiplyExact(radiusChunks,16),512);
@@ -246,13 +260,15 @@ public final class PreviewRenderer {
             Freecam.planFov(client.gameRenderer.mainCamera().getFov()),Freecam.lodProjection(),client.options.fov().get());
         int minY=client.level.getMinY(),maxY=client.level.getMaxY()+1;
         active.publish(camera,radiusChunks,4096,client.getFps(),settings,
-            key->inSelectionView(tileBounds(key,minY,maxY),view));
+            key->inSelectionView(tileBounds(key,minY,maxY),view),
+            (x,z,maxX,maxZ)->inSelectionView(new AABB(x,minY,z,maxX,maxY,maxZ),view),
+            settings.generation().p0CoverageActive()?vanillaCoverage.surfaceColumns():Set.of());
     }
     public dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot schedulerSnapshot(){var active=streaming;return active==null?dev.faraway.k7q4m9.lod.generation.SchedulerSnapshot.EMPTY:active.snapshot();}
     private void tick(Minecraft client) {
         if(!LodSettings.active())return;
         var settings=dev.faraway.k7q4m9.client.LodSettings.get();
-        gpuMemory.setLimit(dev.faraway.k7q4m9.client.LodSettings.toBytes(dev.faraway.k7q4m9.client.LodSettings.effectiveVramGiB()));
+        gpuMemory.setLimit(LodSettings.get().vramBudgetBytes());
         var active=streaming;
         if(active==null || client.level==null || client.player==null) {updateGenPreview(client,null);FarAwayView.distanceBlocks=settings.genPreview()&&client.level!=null?90_000_000:0;return;}
         if(dev.faraway.k7q4m9.client.CompressionTest.camera()!=null)return;
@@ -418,14 +434,16 @@ public final class PreviewRenderer {
         activeTriangles=frustumTriangles=backfaceTriangles=frameDrawCalls=prePlaneTiles=preVoxelTiles=frameIndirectCommands=0;
         drawnTiles=0; drawnTriangles=0; renderedSamples=0; preparedEpoch=epoch;
         if(!sampleSettings.renderTiles()) {
-            visibleCacheValid=false;visibleScratch.clear();releaseVanillaSeam();
+            visibleCacheValid=false;visibleScratch.clear();releaseVanillaSeam();releaseWaterSeam();
             return;
         }
         long coverageStart=System.nanoTime();
-        if(!tiles.isEmpty() && (!dev.faraway.k7q4m9.client.Freecam.debugCamActive() || preparedCoverage==null)) {
+        if((!tiles.isEmpty() || streaming!=null && sampleSettings.generation().p0CoverageActive())
+            && (!Freecam.debugCamActive() || preparedCoverage==null)) {
             vanillaCoverage.update(Minecraft.getInstance(),volumeTerrain);
         }
         prepareVanillaSeam(sampleSettings);
+        if(!tiles.isEmpty())materialBuffer.update(blockAtlas());
         preparedCoverage=tiles.isEmpty()?null:updateCoverageBuffer();
         long coverageElapsed=System.nanoTime()-coverageStart;
         RenderProfile.INSTANCE.add(COVERAGE,coverageElapsed);
@@ -501,11 +519,11 @@ public final class PreviewRenderer {
             if(hiZ.paintAvailable()) {
                 // Rotating a mapped ring inserts an engine fence. It must be outside a render pass.
                 var atlas=blockAtlas();
-                float fogRadius=settings.lodDistanceFog()?radiusChunks*16f:0,clipRadius=(nether || settings.clipDistance())?radiusChunks*16f:0;
+                float clipRadius=(nether || settings.clipDistance())?radiusChunks*16f:0;
                 hiZ.paintDrawing=true;hiZ.counters.suppressed=true;
                 var paintEncoder=RenderSystem.getDevice().createCommandEncoder();
                 try(var pass=paintEncoder.createRenderPass(()->"FarAway Hi-Z culled paint",target.getColorTextureView(),java.util.Optional.empty(),target.getDepthTextureView(),java.util.OptionalDouble.empty())) {
-                    drawPackedGeometry(pass,camera,atlas,visibleScratch,false,camera.fogData.color,fogRadius,-1,clipRadius);
+                    drawPackedGeometry(pass,camera,atlas,visibleScratch,false,-1,clipRadius,false);
                     // Paint does not write depth: draw outlines last against normal scene depth.
                     deferOutlines=false;renderGenPreview(pass,camera);
                 }finally{hiZ.paintDrawing=false;hiZ.counters.suppressed=false;}
@@ -563,19 +581,6 @@ public final class PreviewRenderer {
             var selectionPos=dev.faraway.k7q4m9.client.Freecam.anchorOr(camera.pos);
             var screenMatrix=cullingMatrix.set(dev.faraway.k7q4m9.client.Freecam.projectionOr(camera.projectionMatrix)).mul(selectionView);
             var atlas=blockAtlas();
-            int paletteRevision=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.revision();
-            if(materialBuffer==null || materialAtlasView!=atlas.getTextureView() || materialRevision!=paletteRevision) {
-                var data=ByteBuffer.allocateDirect(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.MATERIAL_UNIFORM_BYTES).order(java.nio.ByteOrder.nativeOrder());
-                for(int i=0;i<dev.faraway.k7q4m9.lod.mesh.TextureMaterial.SPRITES.length;i++) {
-                    var sprite=atlas.getSprite(dev.faraway.k7q4m9.lod.mesh.TextureMaterial.sprite(i));
-                    data.putFloat(sprite.getU0()).putFloat(sprite.getV0()).putFloat(sprite.getU1()).putFloat(sprite.getV1());
-                }
-                dev.faraway.k7q4m9.lod.mesh.TextureMaterial.writeTextureVariants(data);
-                data.flip();
-                var replacement=RenderSystem.getDevice().createBuffer(() -> "FarAway materials",GpuBuffer.USAGE_UNIFORM,data);
-                if(materialBuffer!=null) materialBuffer.close();
-                materialBuffer=replacement; materialAtlasView=atlas.getTextureView(); materialRevision=paletteRevision;
-            }
             var visibleSettings=dev.faraway.k7q4m9.client.LodSettings.get();
             boolean frustumCulling=visibleSettings.frustumCulling();
             long visibilityStart=System.nanoTime();
@@ -617,17 +622,15 @@ public final class PreviewRenderer {
             }
             RenderProfile.INSTANCE.add(VISIBILITY,System.nanoTime()-visibilityStart);
             boolean wireframe=visibleSettings.wireframe();
-            float fogRadius=visibleSettings.lodDistanceFog()?radiusChunks*16f:0;
             float colorMode=visibleSettings.colorByLod()?1:0;
             float clipRadius=(nether || visibleSettings.clipDistance())?radiusChunks*16f:0;
-            var fogColor=camera.fogData.color;
             int terrainCalls=0,waterCalls=0,pipelineChanges=0;
             long terrainStart=System.nanoTime();
 
             gpuProfile.startStage(pass,0);
-            terrainCalls=drawPackedGeometry(pass,camera,atlas,visible,wireframe,fogColor,fogRadius,colorMode,clipRadius);
+            terrainCalls=drawPackedGeometry(pass,camera,atlas,visible,wireframe,colorMode,clipRadius,false);
             if(!occluderPass && !wireframe && vanillaSeam!=null && preparedCoverage!=emptyCoverageBuffer) {
-                terrainCalls+=drawVanillaSeam(pass,camera,atlas,fogRadius,clipRadius,visibleSettings);
+                terrainCalls+=drawVanillaSeam(pass,camera,atlas,clipRadius,visibleSettings);
             }
             if(terrainCalls>0)pipelineChanges++;
             gpuProfile.endStage(pass,0);
@@ -644,6 +647,17 @@ public final class PreviewRenderer {
                 if(visibleSettings.drawCalls() && triangles>0){if(tile.planeTile)prePlaneTiles++;else preVoxelTiles++;}
             }
 
+            if(geometryArena!=null && geometryArena.packed.hasTransparentWater()) {
+                gpuProfile.startStage(pass,2);
+                waterCalls=drawPackedGeometry(pass,camera,atlas,visible,wireframe,colorMode,clipRadius,true);
+                if(waterCalls>0)pipelineChanges++;
+            }
+            if(waterSeam!=null && preparedCoverage!=emptyCoverageBuffer){
+                gpuProfile.startStage(pass,2);
+                waterCalls+=drawWaterSeam(pass,camera,atlas,clipRadius,visibleSettings);
+                pipelineChanges++;
+            }
+            if(waterCalls>0)gpuProfile.markTransparentWater();
             gpuProfile.endStage(pass,2);
             long waterElapsed=System.nanoTime()-waterStart;
             RenderProfile.INSTANCE.add(WATER_SUBMIT,waterElapsed);
@@ -664,18 +678,43 @@ public final class PreviewRenderer {
                 profileTerrainNs=profileTerrainMaxNs=profileWaterNs=profileWaterMaxNs=0;
             }
     }
-    private int drawPackedGeometry(RenderPass pass,CameraRenderState camera,net.minecraft.client.renderer.texture.TextureAtlas atlas,List<GpuTile> visible,boolean wire,org.joml.Vector4fc fog,float radius,float colors,float clip) {
+    private int drawPackedGeometry(RenderPass pass,CameraRenderState camera,net.minecraft.client.renderer.texture.TextureAtlas atlas,List<GpuTile> visible,boolean wire,float colors,float clip,boolean water) {
         if(geometryArena==null || geometryArena.packed.pages.isEmpty())return 0;
         var arena=geometryArena.packed;arena.clearVisible();boolean any=false;
-        for(var tile:visible){if(skipOccluders&&occluders.contains(tile))continue;if(tile.compactQuads!=null){tile.compactQuads.selectVisible(hiZIds.getOrDefault(tile,-1));any=true;}}
+        for(var tile:visible) {
+            var slot=tile.compactQuads;
+            if(slot==null || (water?!slot.transparentWater:skipOccluders&&occluders.contains(tile)))continue;
+            slot.selectVisible(hiZIds.getOrDefault(tile,-1));any=true;
+        }
         if(!any)return 0;
         var settings=LodSettings.get();boolean paint=hiZ.paintDrawing;
-        pass.setPipeline(RenderSystem.getCompiledPipeline(PackedArena.pipeline(settings.generation().vertexFetch()==LodSettings.VertexFetch.PROGRAMMABLE,wire,settings.gpuBackfaceCulling(),paint)));
+        boolean pull=settings.generation().vertexFetch()==LodSettings.VertexFetch.PROGRAMMABLE;
+        var pipeline=water?PackedArena.waterPipeline(pull,wire):PackedArena.pipeline(pull,wire,settings.gpuBackfaceCulling(),paint);
+        pass.setPipeline(RenderSystem.getCompiledPipeline(pipeline));
         RenderSystem.bindDefaultUniforms(pass);pass.setUniform("FarAwayCoverage",preparedCoverage.buffer.slice());pass.setUniform("FarAwayMaterials",materialBuffer.slice());pass.setUniform("PackedCamera",arena.cameraUniform(camera));
         pass.setUniform("Sampler0",atlas.getTextureView(),blockTextureFiltering.sampler(atlas));pass.setUniform("Sampler2",Minecraft.getInstance().gameRenderer.levelLightmap(),atlas.getSampler());
-        var texture=new Matrix4f().setColumn(0,new Vector4f(settings.randomizedTextures()?1:0,0,nether?1:0,0)).setColumn(1,fog).setColumn(2,new Vector4f(radius,colors,1,settings.opaqueLeaves()?1:0)).setColumn(3,new Vector4f(0,0,clip,1));
-        pass.setUniform("DynamicTransforms",profiledTransform(new Matrix4f(camera.viewRotationMatrix),new Vector4f(1,1,1,1),new Vector3f(),texture));
-        int calls=0;for(var page:arena.pages){calls+=page.draw(pass,hiZ,camera,paint);if(!paint)frameIndirectCommands+=page.lastIndirectCount;}return calls;
+        int seamMask=!paint && waterSeam!=null && preparedCoverage!=emptyCoverageBuffer?waterSeam.mask().header:0;
+        var texture=terrainParameters(camera,settings,0,seamMask&65535,seamMask>>>16,colors,clip);
+        pass.setUniform("DynamicTransforms",profiledTransform(new Matrix4f(camera.viewRotationMatrix),terrainTint(camera,settings),new Vector3f(),texture));
+        int calls=0;for(var page:arena.pages){calls+=page.draw(pass,hiZ,camera,paint,water);if(!paint)frameIndirectCommands+=page.lastIndirectCount;}return calls;
+    }
+    private static Vector4f terrainTint(CameraRenderState camera,LodSettings.Values settings) {
+        // Terrain color is opaque; the unused tint alpha carries the atmospheric cap.
+        return new Vector4f(1,1,1,AtmosphericFogAccess.cap(camera.fogData,settings));
+    }
+    private Matrix4f terrainParameters(CameraRenderState camera,LodSettings.Values settings,float seam,
+                                      float cameraX,float cameraZ,float colors,float clip) {
+        var fog=camera.fogData;
+        boolean atmospheric=!(fog instanceof AtmosphericFogAccess access) || access.faraway$isAtmospheric();
+        boolean environment=!atmospheric || settings.atmosphericFog()==LodSettings.FogMode.FARAWAY;
+        boolean distance=settings.renderDistanceFog()==LodSettings.FogMode.FARAWAY;
+        // Pack both fog ranges into the existing per-draw uniform.
+        return new Matrix4f()
+            .setColumn(0,new Vector4f(settings.randomizedTextures()?1:0,seam,
+                nether?1:0,environment?fog.environmentalStart:0))
+            .setColumn(1,fog.color)
+            .setColumn(2,new Vector4f(environment?fog.environmentalEnd:0,colors,distance?fog.renderDistanceStart:0,settings.opaqueLeaves()?1:0))
+            .setColumn(3,new Vector4f(cameraX,cameraZ,clip,distance?fog.renderDistanceEnd:0));
     }
     static com.mojang.renderpearl.api.buffers.GpuBufferSlice profiledTransform(Matrix4f model,Vector4f color,Vector3f offset,Matrix4f texture) {
         long start=System.nanoTime();
@@ -698,11 +737,12 @@ public final class PreviewRenderer {
 
     private void prepareVanillaSeam(LodSettings.Values settings) {
         if(volumeTerrain || tiles.isEmpty() || settings.wireframe() || vanillaCoverage.readyColumns()==0) {
-            releaseVanillaSeam();
+            releaseVanillaSeam();releaseWaterSeam();
             return;
         }
 
         var edges=vanillaCoverage.edges();
+        prepareWaterSeam(settings,edges);
         var drawn=streaming!=null && TileKey.WORLD?frameScheduler.drawn():null;
         if(!seamDirty && seamDrawn==drawn && seamColored==settings.colorByLod()
             && seamMinLod==settings.minLodVisible() && seamMaxLod==settings.maxLodVisible()
@@ -727,7 +767,7 @@ public final class PreviewRenderer {
             if(lease==null) return;
             try {
                 vanillaSeam=new VanillaSeam(GpuTile.upload(data,GpuBuffer.USAGE_VERTEX),lease,
-                    geometry.originX(),geometry.originZ(),data.remaining()/16);
+                    geometry.originX(),geometry.originZ(),data.remaining()/VanillaSeamMesh.VERTEX_BYTES);
             } catch(RuntimeException failure) {
                 lease.close();
                 throw failure;
@@ -735,6 +775,80 @@ public final class PreviewRenderer {
         }
         patchedSeamChunks=geometry.patchedChunks();
         rememberSeamPlan(settings,edges,sources,drawn);
+    }
+
+    private void prepareWaterSeam(LodSettings.Values settings,List<VanillaCoverage.Edge> edges) {
+        var level=Minecraft.getInstance().level;
+        if(!settings.transparentLodWater() || settings.colorByLod() || edges.isEmpty() || geometryArena==null || level==null){
+            releaseWaterSeam();
+            return;
+        }
+        boolean changed=waterSeamDirty || waterSeamRegions!=appliedPreviewRegions || !waterSeamEdges.equals(edges);
+        long now=System.nanoTime();
+        if(changed || now>=nextWaterNeighborPoll){
+            long revision=0;
+            for(var edge:edges)revision=31*revision+WaterSeamMesh.neighborRevision(level,edge);
+            changed|=revision!=waterNeighborRevision;
+            waterNeighborRevision=revision;
+            nextWaterNeighborPoll=now+50_000_000L;
+        }
+        if(!changed)return;
+        var sources=new ArrayList<WaterSeamMesh.Source>();
+        for(var tile:drawableTiles){
+            if(tile.waterSurface==null)continue;
+            var region=appliedRegions.get(tile.key);
+            if(region!=null)sources.add(new WaterSeamMesh.Source(tile.waterSurface,region.clips()));
+        }
+        var payload=WaterSeamMesh.build(level,edges,sources);
+        releaseWaterSeam();
+        waterSeamEdges=edges;waterSeamRegions=appliedPreviewRegions;waterSeamDirty=false;
+        if(payload==null)return;
+        var lease=gpuMemory.tryReserve(payload.vertices().remaining());
+        if(lease==null){waterSeamDirty=true;return;}
+        SurfaceDataBuffer.Slot mask=null;
+        try {
+            mask=geometryArena.surfaces().upload(payload.mask());
+            var mesh=new VanillaSeam(GpuTile.upload(payload.vertices(),GpuBuffer.USAGE_VERTEX),lease,
+                payload.originX(),payload.originZ(),payload.vertices().remaining()/VanillaSeamMesh.VERTEX_BYTES);
+            waterSeam=new WaterSeam(mesh,mask);
+        }catch(GeometryArena.BudgetUnavailable|GeometryArena.Growing retry){
+            if(mask!=null)mask.close();
+            lease.close();waterSeamDirty=true;
+        }catch(RuntimeException|Error failure){
+            if(mask!=null)mask.close();
+            lease.close();
+            throw failure;
+        }
+    }
+
+    private int drawWaterSeam(RenderPass pass,CameraRenderState camera,net.minecraft.client.renderer.texture.TextureAtlas atlas,
+                              float radius,LodSettings.Values settings) {
+        var seam=waterSeam.geometry();
+        int x=seam.originX(),z=seam.originZ();
+        var model=new Matrix4f(camera.viewRotationMatrix).translate((float)(x-camera.pos.x),(float)-camera.pos.y,(float)(z-camera.pos.z));
+        int waterMaterial=dev.faraway.k7q4m9.lod.mesh.TextureMaterial.planeWaterMaterial();
+        var texture=terrainParameters(camera,settings,waterMaterial+1,(float)(camera.pos.x-x),(float)(camera.pos.z-z),0,radius);
+        pass.setPipeline(RenderSystem.getCompiledPipeline(WATER_SEAM));
+        RenderSystem.bindDefaultUniforms(pass);
+        pass.setUniform("FarAwayCoverage",preparedCoverage.buffer.slice());
+        pass.setUniform("FarAwayMaterials",materialBuffer.slice());
+        pass.setUniform("Sampler0",atlas.getTextureView(),blockTextureFiltering.sampler(atlas));
+        pass.setUniform("Sampler2",Minecraft.getInstance().gameRenderer.levelLightmap(),atlas.getSampler());
+        pass.setUniform("DynamicTransforms",profiledTransform(model,terrainTint(camera,settings),new Vector3f(x/16f,0,z/16f),texture));
+        pass.setVertexBuffer(0,seam.buffer().slice());
+        if(!settings.drawCalls())return 0;
+        pass.draw(seam.vertices(),1,0,0);
+        return 1;
+    }
+
+    private void releaseWaterSeam() {
+        var old=waterSeam;
+        waterSeam=null;waterSeamDirty=true;waterSeamEdges=List.of();waterSeamRegions=null;
+        if(old!=null)RenderSystem.queueFencedTask(old::close);
+    }
+
+    private record WaterSeam(VanillaSeam geometry,SurfaceDataBuffer.Slot mask) {
+        void close(){try{geometry.close();}finally{mask.close();}}
     }
 
     private void rememberSeamPlan(LodSettings.Values settings,List<VanillaCoverage.Edge> edges,List<GpuTile> sources,
@@ -749,20 +863,18 @@ public final class PreviewRenderer {
     }
 
     private int drawVanillaSeam(RenderPass pass,CameraRenderState camera,net.minecraft.client.renderer.texture.TextureAtlas atlas,
-                                float fogRadius,float clipRadius,LodSettings.Values settings) {
+                                float clipRadius,LodSettings.Values settings) {
         var seam=vanillaSeam;
         int x=seam.originX(),z=seam.originZ();
         var model=new Matrix4f(camera.viewRotationMatrix).translate((float)(x-camera.pos.x),(float)-camera.pos.y,(float)(z-camera.pos.z));
-        var texture=new Matrix4f().setColumn(0,new Vector4f(settings.randomizedTextures()?1:0,1,0,0))
-            .setColumn(1,camera.fogData.color).setColumn(2,new Vector4f(fogRadius,settings.colorByLod()?2:0,1,0))
-            .setColumn(3,new Vector4f((float)(camera.pos.x-x),(float)(camera.pos.z-z),clipRadius,1));
+        var texture=terrainParameters(camera,settings,1,(float)(camera.pos.x-x),(float)(camera.pos.z-z),settings.colorByLod()?2:0,clipRadius);
         pass.setPipeline(RenderSystem.getCompiledPipeline(settings.gpuBackfaceCulling()?VANILLA_SEAM_CULL:VANILLA_SEAM));
         RenderSystem.bindDefaultUniforms(pass);
         pass.setUniform("FarAwayCoverage",preparedCoverage.buffer.slice());
         pass.setUniform("FarAwayMaterials",materialBuffer.slice());
         pass.setUniform("Sampler0",atlas.getTextureView(),blockTextureFiltering.sampler(atlas));
         pass.setUniform("Sampler2",Minecraft.getInstance().gameRenderer.levelLightmap(),atlas.getSampler());
-        pass.setUniform("DynamicTransforms",profiledTransform(model,new Vector4f(1),new Vector3f(x/16f,0,z/16f),texture));
+        pass.setUniform("DynamicTransforms",profiledTransform(model,terrainTint(camera,settings),new Vector3f(x/16f,0,z/16f),texture));
         pass.setVertexBuffer(0,seam.buffer().slice());
         if(settings.drawCalls()) pass.draw(seam.vertices(),1,0,0);
         long triangles=seam.vertices()/3L;
@@ -850,6 +962,7 @@ public final class PreviewRenderer {
                 var duplicate=newTiles.put(mesh.key(),gpu);
                 if(duplicate!=null) retire(java.util.List.of(duplicate));
                 heldUpload.uploaded(uploadStart); uploaded+=mesh.uploadBytes(); RenderProfile.INSTANCE.uploaded(mesh.uploadBytes());
+                if(throughputUploads!=null)throughputUploads.add(mesh.key());
                 dev.faraway.k7q4m9.diagnostics.LodTimingStats.TileLogSummary.uploaded(Integer.numberOfTrailingZeros(mesh.key().spacing()),mesh.uploadBytes());
                 dev.faraway.k7q4m9.client.FarAwayClient.LOGGER.debug("FarAway GPU upload lod={} key={} bytes={} vertices={} triangles={} format={}",Integer.numberOfTrailingZeros(mesh.key().spacing()),mesh.key(),mesh.uploadBytes(),mesh.vertexCount()+mesh.waterVertexCount(),mesh.triangleCount(),mesh.uploadFormat());
             } catch(GeometryArena.Growing copying) {
@@ -913,6 +1026,14 @@ public final class PreviewRenderer {
         if(heldUpload!=null && heldUpload.isCurrent()) ramTriangles+=heldUpload.mesh().triangleCount();
         return new HudMetrics(hudResidentTiles,drawnTiles,ramTriangles,residentTriangles,drawnTriangles,residentSamples,displayedSamples,renderedSamples);
     }
+    private java.util.Set<TileKey> throughputUploads;
+    public void startThroughputCapture(){throughputUploads=new java.util.HashSet<>();}
+    public int[] finishThroughputCapture(){
+        var counts=new int[Integer.numberOfTrailingZeros(TileKey.WorldGrid.SPACING)+1];
+        for(var key:throughputUploads)counts[Integer.numberOfTrailingZeros(key.spacing())]++;
+        throughputUploads=null;
+        return counts;
+    }
     public LodTimingStats.TypeSummary[] representationTimingSnapshot() {var t=timingSnapshot;return t.owner==epoch&&t.diagnostics==Diagnostics.epoch()?t.types:TimingSnapshot.EMPTY.types;}
     public LodTimingStats.Summary[] lodTimingSnapshot() {
         var t=timingSnapshot;return t.owner==epoch&&t.diagnostics==Diagnostics.epoch()?t.lod:TimingSnapshot.EMPTY.lod;
@@ -936,7 +1057,7 @@ public final class PreviewRenderer {
         retire(old);
     }
     private void retire(List<GpuTile> old) {
-        if(old.isEmpty())return;seamDirty=true;var ready=new ArrayList<GpuTile>();
+        if(old.isEmpty())return;seamDirty=true;waterSeamDirty=true;var ready=new ArrayList<GpuTile>();
         for(var tile:old){
             if(residentIndex.remove(tile.key,tile)){residentTimingIndex.remove(tile.key);timingMetadataDirty=hiZMetadataDirty=true;residentTriangles-=tile.triangles();residentSamples-=horizontalSamples(tile.key);drawableDirty=true;}
             if(activeDrawableSources.contains(tile)){if(!pinnedRetirements.contains(tile))pinnedRetirements.add(tile);}else ready.add(tile);
@@ -952,6 +1073,7 @@ public final class PreviewRenderer {
         RenderSystem.queueFencedTask(()->{try{for(var tile:old)tile.close();}finally{retiringBytes.addAndGet(-bytes);}});
     }
     public void close() {
+        materialBuffer.close();
         blockTextureFiltering.close();
         mipmappedBlockAtlas.close();
         geometryArena.flushRetiredCommands();
@@ -965,6 +1087,7 @@ public final class PreviewRenderer {
         double occluderDistance;
         final TileKey key;
         final dev.faraway.k7q4m9.lod.mesh.TileMesh.VoxelSurface voxelSurface;
+        final WaterSeamMesh.Surface waterSurface;
         final dev.faraway.k7q4m9.lod.mesh.TileMesh.MeshPerimeter perimeter;
         AABB bounds;
         final int quadCount;
@@ -983,7 +1106,7 @@ public final class PreviewRenderer {
             this.memory=memory;
             this.generationNanos=generationNanos;
             representation=mesh.representation();planeTile=mesh.plane()!=null;
-            key = mesh.key(); voxelSurface=mesh.voxelSurface(); perimeter=mesh.perimeter(); bytes=mesh.uploadBytes();
+            key = mesh.key(); voxelSurface=mesh.voxelSurface();waterSurface=WaterSeamMesh.Surface.of(mesh); perimeter=mesh.perimeter(); bytes=mesh.uploadBytes();
             bounds=new AABB(key.originX(),mesh.minY(),key.originZ(),key.originX()+key.blocks(),mesh.maxY()+1,key.originZ()+key.blocks());
             try {
                 long geometryStart=System.nanoTime();

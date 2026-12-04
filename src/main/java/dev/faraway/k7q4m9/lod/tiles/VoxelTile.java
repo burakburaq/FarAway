@@ -33,7 +33,15 @@ public final class VoxelTile {
         var offsets=new int[stride*stride+1];var work=WORK.get();work.ends.clear();work.states.clear();
         for(int z=-1;z<=surface.cells();z++)for(int x=-1;x<=surface.cells();x++){
             check(cancelled);int column=(z+1)*stride+x+1;offsets[column]=work.ends.size();
-            int top=surface.wet(x,z)?0:Math.max(0,Math.min(layers,Math.ceilDiv(surface.terrainSurface(x,z)-range.minY(),range.step())));
+            int topY=surface.terrainSurface(x,z);
+            if(surface.wet(x,z)) {
+                if(!surface.transparentWater())topY=range.minY();
+                else {
+                    int maximumStep=Math.floorDiv(surface.waterSurface(x,z)-1-range.minY(),range.step());
+                    topY=Math.min(topY,range.minY()+maximumStep*range.step());
+                }
+            }
+            int top=Math.clamp(Math.ceilDiv(topY-range.minY(),range.step()),0,layers);
             if(snapshot==null){if(top>0){work.ends.add(top);work.states.add(stone);}if(top<layers){work.ends.add(layers);work.states.add(air);}}
             else {
                 int bx=surface.key().originX()+x*surface.key().spacing(),bz=surface.key().originZ()+z*surface.key().spacing(),previous=air;
