@@ -1,0 +1,525 @@
+{
+  "launcher": {
+    "version": "12.0.0",
+    "url": "https://github.com/PrismLauncher/PrismLauncher/releases/download/12.0.0/PrismLauncher-Windows-MSVC-Portable-12.0.0.zip",
+    "sha256": "459d5165552873ad2a1cb07525b88a230fe317902fbcd0c8dc4b67e5321296eb"
+  },
+  "versions": [
+    {
+      "minecraft": "26.3",
+      "java": 25,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.165.2+26.3",
+            "file": "fabric-api-0.165.2+26.3.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/nJlcvFfj/fabric-api-0.165.2%2B26.3.jar",
+            "sha512": "21ce87863ed73c4c871e072f13c5a7b00bd148a098c5064a5f381479d1ddd7c54b0f40ef7d17ce2ae5712deb647c5fcaf12cb72fb663fe8d958188e870b33de0"
+          },
+          "sodium": {
+            "version": "mc26.3-0.9.2-fabric",
+            "file": "sodium-fabric-0.9.2+mc26.3.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/bAZQdGpg/sodium-fabric-0.9.2%2Bmc26.3.jar",
+            "sha512": "f3f260f204b8ce5e8777c2c73f537956755ec61f3817b0b78b5e5568e8aa40f14891f146475075109747665c7c88a45ca0ca9a8df3c68d79c58ecdaa8d8c4b93"
+          }
+        },
+        "neoforge": {
+          "version": "26.3.0.119",
+          "sodium": {
+            "version": "mc26.3-0.9.2-neoforge",
+            "file": "sodium-neoforge-0.9.2+mc26.3.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/VHtnT9Q4/sodium-neoforge-0.9.2%2Bmc26.3.jar",
+            "sha512": "f5b62730bbee7d116a83c765b8e7cdb660da97ab7f122f180293eda3e56b5ca4d701b0bf18c36f087e9a7349f8ec113f1f8c0d462a8893c551a2f3e163bd0cb8"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "26.2",
+      "java": 25,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.161.1+26.2",
+            "file": "fabric-api-0.161.1+26.2.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/cSTVVyPF/fabric-api-0.161.1%2B26.2.jar",
+            "sha512": "621b358bee5b9ffd09d70f8a540d78a2383bd3accff0345b1adb9596ea6364fd55aa420ee7624375b2904423e0bcca71c7e5f5776c29fcc1bf8a7a0495b55444"
+          },
+          "sodium": {
+            "version": "mc26.2-0.9.2-fabric",
+            "file": "sodium-fabric-0.9.2+mc26.2.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/xJZxADzI/sodium-fabric-0.9.2%2Bmc26.2.jar",
+            "sha512": "9b7a7aade8824543ce2a804fddfd04e37f57d1f91c00574e7dc87e554eb1835d888313ee6f715a7599bd729840cf01fd74e02aeae87b4e5a3c10c34a016e407c"
+          }
+        },
+        "neoforge": {
+          "version": "26.2.0.95",
+          "sodium": {
+            "version": "mc26.2-0.9.2-neoforge",
+            "file": "sodium-neoforge-0.9.2+mc26.2.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/DmnNKsfS/sodium-neoforge-0.9.2%2Bmc26.2.jar",
+            "sha512": "15fb941bd58abe3e57b53eb91f070f00e9a5178c718d50cbae588986e4cd8349c5a2ef4f6c84cc4887320d85ec561aa2094214723f502fddd3aeb493c80b5c39"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "26.1.2",
+      "java": 25,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.155.4+26.1.2",
+            "file": "fabric-api-0.155.4+26.1.2.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/1Tj1Vv5F/fabric-api-0.155.4%2B26.1.2.jar",
+            "sha512": "db6bf7e28e8f1fb26bcd17408f82f747f61556b77a4b2635aa67fb22815523dba1bdfd1e05d8be126c154a4dc3e9988ab56adbdf06481a7d3168289981e3c60b"
+          },
+          "sodium": {
+            "version": "mc26.1.2-0.9.2-fabric",
+            "file": "sodium-fabric-0.9.2+mc26.1.2.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/tZQ3jqnf/sodium-fabric-0.9.2%2Bmc26.1.2.jar",
+            "sha512": "9a3cbc8111979fb2cada74d4df24867f4a8a76053b28d76796f0d1c9156cfc96c4f7d88b07072aea8d9574d46b5bc3ebf3b4d23c09c501f0089ee37681743475"
+          }
+        },
+        "neoforge": {
+          "version": "26.1.2.130",
+          "sodium": {
+            "version": "mc26.1.2-0.9.2-neoforge",
+            "file": "sodium-neoforge-0.9.2+mc26.1.2.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/zg4YQ9EL/sodium-neoforge-0.9.2%2Bmc26.1.2.jar",
+            "sha512": "899c2d888831c4044877955ab06b5333c6e17bd89b543d4f5bd0e188caca8791727bd18e5e9c5fe52cc14aa6e4173b8ba4905416914126c48d70135318ef1012"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "26.1.1",
+      "java": 25,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.155.4+26.1.2",
+            "file": "fabric-api-0.155.4+26.1.2.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/1Tj1Vv5F/fabric-api-0.155.4%2B26.1.2.jar",
+            "sha512": "db6bf7e28e8f1fb26bcd17408f82f747f61556b77a4b2635aa67fb22815523dba1bdfd1e05d8be126c154a4dc3e9988ab56adbdf06481a7d3168289981e3c60b"
+          },
+          "sodium": {
+            "version": "mc26.1.1-0.8.9-fabric",
+            "file": "sodium-fabric-0.8.9+mc26.1.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/uGvVQBnw/sodium-fabric-0.8.9%2Bmc26.1.1.jar",
+            "sha512": "74f9dc8963b5258226837cc361ba6b525da734ab4fa5f05d1862bc6e9175f4fa81ca3d49443e2fb85be144d06042f0d65cbcceefc391043af857b38aa2614ae8"
+          }
+        },
+        "neoforge": {
+          "version": "26.1.1.15-beta",
+          "sodium": {
+            "version": "mc26.1.1-0.8.9-neoforge",
+            "file": "sodium-neoforge-0.8.9+mc26.1.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/Fg5Mk6Y3/sodium-neoforge-0.8.9%2Bmc26.1.1.jar",
+            "sha512": "1e63fa06189d013db57c8c1875e2c3ea5114e00ab82f0b6540f8e9ed6007fdef9ea2ab90721ce2a55b55e3484fa1696e9a582b33fdf271308c8717db4958629d"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "26.1",
+      "java": 25,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.155.4+26.1.2",
+            "file": "fabric-api-0.155.4+26.1.2.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/1Tj1Vv5F/fabric-api-0.155.4%2B26.1.2.jar",
+            "sha512": "db6bf7e28e8f1fb26bcd17408f82f747f61556b77a4b2635aa67fb22815523dba1bdfd1e05d8be126c154a4dc3e9988ab56adbdf06481a7d3168289981e3c60b"
+          },
+          "sodium": {
+            "version": "mc26.1.1-0.8.9-fabric",
+            "file": "sodium-fabric-0.8.9+mc26.1.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/uGvVQBnw/sodium-fabric-0.8.9%2Bmc26.1.1.jar",
+            "sha512": "74f9dc8963b5258226837cc361ba6b525da734ab4fa5f05d1862bc6e9175f4fa81ca3d49443e2fb85be144d06042f0d65cbcceefc391043af857b38aa2614ae8"
+          }
+        },
+        "neoforge": {
+          "version": "26.1.0.19-beta",
+          "sodium": {
+            "version": "mc26.1.1-0.8.9-neoforge",
+            "file": "sodium-neoforge-0.8.9+mc26.1.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/Fg5Mk6Y3/sodium-neoforge-0.8.9%2Bmc26.1.1.jar",
+            "sha512": "1e63fa06189d013db57c8c1875e2c3ea5114e00ab82f0b6540f8e9ed6007fdef9ea2ab90721ce2a55b55e3484fa1696e9a582b33fdf271308c8717db4958629d"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.21.11",
+      "java": 21,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.141.7+1.21.11",
+            "file": "fabric-api-0.141.7+1.21.11.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/aBAd8A8F/fabric-api-0.141.7%2B1.21.11.jar",
+            "sha512": "23758d496268e905b228311dd61fe1c5409323f5ae703d618bce47f50553d1bd882aec218a831079ebf98702646a5f1e12a2c50746a6a1e04c0ddccd8f267487"
+          },
+          "sodium": {
+            "version": "mc1.21.11-0.8.14-fabric",
+            "file": "sodium-fabric-0.8.14+mc1.21.11.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/rkdTcxoT/sodium-fabric-0.8.14%2Bmc1.21.11.jar",
+            "sha512": "04c43f9e8534b87a52c42ffd51b0e344d4ef92dc9cc52da33d13af6a18bf74b05380d2027f1e0db982698d0aff274c42741c1e21b313b0cd75ed3af005fc98d9"
+          }
+        },
+        "neoforge": {
+          "version": "21.11.48",
+          "sodium": {
+            "version": "mc1.21.11-0.8.14-neoforge",
+            "file": "sodium-neoforge-0.8.14+mc1.21.11.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/sC6wj32u/sodium-neoforge-0.8.14%2Bmc1.21.11.jar",
+            "sha512": "1699874a8df3da8475fb372306a948690bb76e95221a617c73f6e81d7b70b6fb43ed7b9e8fefc75c5a1607eba33acca56eed374f8a8b753a8397670b43598e35"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.21.10",
+      "java": 21,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.138.4+1.21.10",
+            "file": "fabric-api-0.138.4+1.21.10.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/tV4Gc0Zo/fabric-api-0.138.4%2B1.21.10.jar",
+            "sha512": "5e64c53391dfd1c059777d671c52be17a4e27a29d9bd7340ea9e3f55ce7a770b38db0a15e0966e981ee8c1b9372fb89543a278521624689268acebb85bd5c6e9"
+          },
+          "sodium": {
+            "version": "mc1.21.10-0.7.3-fabric",
+            "file": "sodium-fabric-0.7.3+mc1.21.10.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/sFfidWgd/sodium-fabric-0.7.3%2Bmc1.21.10.jar",
+            "sha512": "1cccdc75d972f5c176a488dcc84cce7320b608a2d105412f2847245affbf5aa22b1995eda392132453fa6e1a9154ac99a87acaf8d7989b9f1a23ac1059a93daf"
+          }
+        },
+        "neoforge": {
+          "version": "21.10.64",
+          "sodium": {
+            "version": "mc1.21.10-0.7.3-neoforge",
+            "file": "sodium-neoforge-0.7.3+mc1.21.10.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/PdQpfqPZ/sodium-neoforge-0.7.3%2Bmc1.21.10.jar",
+            "sha512": "26e9ab3d61b06987fad5d2334625bb74e780f4e87588057ab836e9b784b813ad0c1f015ffdf83e50a3a72211a0a06005970ccc0ad9d01d92839bf93567615797"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.21.8",
+      "java": 21,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.136.1+1.21.8",
+            "file": "fabric-api-0.136.1+1.21.8.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/g58ofrov/fabric-api-0.136.1%2B1.21.8.jar",
+            "sha512": "eb1a6b5fc9912c68409493f10f43c3b61adda1d789ede9c83b16d0a95a2eb96bd630472866e163960479eb1b4d1196d09ade5aadc9da62624e800640c706c4a9"
+          },
+          "sodium": {
+            "version": "mc1.21.8-0.7.3-fabric",
+            "file": "sodium-fabric-0.7.3+mc1.21.8.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/7pwil2dy/sodium-fabric-0.7.3%2Bmc1.21.8.jar",
+            "sha512": "2c7fe998cd7d20c6decdc944df733db870ab364a64cfdbd4c504c1f4f11d3e41dc1b29555e73fbafc051b4c4fbfbd7b5262d13b9d874f4b1b8860de8aefeac53"
+          }
+        },
+        "neoforge": {
+          "version": "21.8.57",
+          "sodium": {
+            "version": "mc1.21.8-0.7.3-neoforge",
+            "file": "sodium-neoforge-0.7.3+mc1.21.8.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/q6wdZywr/sodium-neoforge-0.7.3%2Bmc1.21.8.jar",
+            "sha512": "048f596ef247a71335905a77f71e696ae0013f7905ec5cecdce06bf5ad609f9b69a6ef318e05ac9a91d47733aac77bffca7c66a324638e588897f5017fa93ef2"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.21.5",
+      "java": 21,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.128.2+1.21.5",
+            "file": "fabric-api-0.128.2+1.21.5.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/kKEGlsne/fabric-api-0.128.2%2B1.21.5.jar",
+            "sha512": "0e42b72d1a63a45c1b64cdabafd15f4d236bbda5521964d687afa1f833d4022f96c7ffab5dd4471aba0190be588f092d156bf14a50b794895fb3286ec899bcf7"
+          },
+          "sodium": {
+            "version": "mc1.21.5-0.6.13-fabric",
+            "file": "sodium-fabric-0.6.13+mc1.21.5.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/DA250htH/sodium-fabric-0.6.13%2Bmc1.21.5.jar",
+            "sha512": "4cddd0b8f5392278002e6cd4c91f20a9e4b17e7ba38c1a2dcc419ca4b0b856366e247101beedaff9f021664523ab32c51acf7fb4dd2b411367c06f9edeb2108d"
+          }
+        },
+        "neoforge": {
+          "version": "21.5.101",
+          "sodium": {
+            "version": "mc1.21.5-0.6.13-neoforge",
+            "file": "sodium-neoforge-0.6.13+mc1.21.5.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/dfyNHRhw/sodium-neoforge-0.6.13%2Bmc1.21.5.jar",
+            "sha512": "3b14c6680946f03c5a865b416dbdb2f440da2cefb69ddd3dc17a99e2f589675665be5e42c123c24c3e878caa3847d9ff12c5b5ebae32b4969aa5d4e9953673cb"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.21.4",
+      "java": 21,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.119.4+1.21.4",
+            "file": "fabric-api-0.119.4+1.21.4.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/p96k10UR/fabric-api-0.119.4%2B1.21.4.jar",
+            "sha512": "16b679f6a42549ca3b6bc147de710b2c8ba2d5e4661ed88df22782c05a4a5f6c1163d7b13867687ed91acde0fdfe5a5037d05662431c946865b58396284e7ee7"
+          },
+          "sodium": {
+            "version": "mc1.21.4-0.6.13-fabric",
+            "file": "sodium-fabric-0.6.13+mc1.21.4.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/c3YkZvne/sodium-fabric-0.6.13%2Bmc1.21.4.jar",
+            "sha512": "2c72ca2ddfd27e29ff6c24fccdf6f3d80857bd1014c707017f96cb4a424f94918e53ba21d85f22e3c9171803f8d2c12c99ae857d38d8e85546cc65960b95a2f1"
+          }
+        },
+        "neoforge": {
+          "version": "21.4.161",
+          "sodium": {
+            "version": "mc1.21.4-0.6.13-neoforge",
+            "file": "sodium-neoforge-0.6.13+mc1.21.4.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/XgEfENfn/sodium-neoforge-0.6.13%2Bmc1.21.4.jar",
+            "sha512": "759bf19e9aa6d5d604c7a6a00f4840ed180bb4b8541b80d3a09c0efef7cc3a057d678953ab98fd7bb94e71174fabd22e8c13cd9411ecc16ab96c32750b021314"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.21.1",
+      "java": 21,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.116.19+1.21.1",
+            "file": "fabric-api-0.116.19+1.21.1.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/xAFIszFy/fabric-api-0.116.19%2B1.21.1.jar",
+            "sha512": "f63299c1af20f56938b34cfdd800dceb867906cd02c4c9ff05181c5f2bf4b4511febe4e0ff47541ed22684db560974b4de93952c11cc5ea77165a7c614f26b82"
+          },
+          "sodium": {
+            "version": "mc1.21.1-0.8.13-fabric",
+            "file": "sodium-fabric-0.8.13+mc1.21.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/SMxNOGZ6/sodium-fabric-0.8.13%2Bmc1.21.1.jar",
+            "sha512": "8614a374593698069a80ac74de8cd9c28f3928d16819a0e0d6320b538e823f7e54e8be06d5ea5a9c268beb0e02073209d1f831a02dede851588b972367680853"
+          }
+        },
+        "neoforge": {
+          "version": "21.1.268",
+          "sodium": {
+            "version": "mc1.21.1-0.8.13-neoforge",
+            "file": "sodium-neoforge-0.8.13+mc1.21.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/uMOpc5uV/sodium-neoforge-0.8.13%2Bmc1.21.1.jar",
+            "sha512": "4f537696af95411e9daf15795fb5fcbc49913d488a96fa912fa8f1d7db408710995e8a1461190f3cd0f8217bf9e35e9539176592428ed587ca2d7aa84450a390"
+          }
+        }
+      }
+    },
+    {
+      "minecraft": "1.20.4",
+      "java": 17,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.97.3+1.20.4",
+            "file": "fabric-api-0.97.3+1.20.4.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/BPX6fK06/fabric-api-0.97.3%2B1.20.4.jar",
+            "sha512": "ea1e47672a1e0fef7fa3fd7f7b396b5a8fb2c46e6ce33dbc4cc2b8d320bc7b775a0de42a478302419c8063c47fbc18bb2ad7551772f54af8059132ac2cb4f108"
+          },
+          "sodium": {
+            "version": "mc1.20.4-0.5.8",
+            "file": "sodium-fabric-0.5.8+mc1.20.4.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/4GyXKCLd/sodium-fabric-0.5.8%2Bmc1.20.4.jar",
+            "sha512": "bd00b956bde1205171e744a6a3780e835fb6928eb667fb2b56467818c979fb1e8c82561380a71a7dbfa1516cd4b6cf9087ca99f1ae066da6d65af2c828b8d554"
+          }
+        },
+        "forge": {
+          "version": "49.2.13"
+        }
+      }
+    },
+    {
+      "minecraft": "1.20.1",
+      "java": 17,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.92.13+1.20.1",
+            "file": "fabric-api-0.92.13+1.20.1.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/yrEIcolH/fabric-api-0.92.13%2B1.20.1.jar",
+            "sha512": "fbb0b2f252a5495a65a14f0a12ae850584b0504b0690aaf10442a22c518e1563456605b892889f334ac3b5c78d215c70ddb50483a463f59682689ad8997bf3ff"
+          },
+          "sodium": {
+            "version": "mc1.20.1-0.5.13-fabric",
+            "file": "sodium-fabric-0.5.13+mc1.20.1.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/OihdIimA/sodium-fabric-0.5.13%2Bmc1.20.1.jar",
+            "sha512": "81c64f9c2d3402dfa43ee54d8f5a054f5243bfb08984e3addcab9fe885073c79c43c1c8c41e8f30b625d26a656f82a8e5f370bbbbf222ff1c08f4b324edb7ea4"
+          }
+        },
+        "forge": {
+          "version": "47.4.28"
+        }
+      }
+    },
+    {
+      "minecraft": "1.19.4",
+      "java": 17,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.87.2+1.19.4",
+            "file": "fabric-api-0.87.2+1.19.4.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/nyAmoHlr/fabric-api-0.87.2%2B1.19.4.jar",
+            "sha512": "d839c678699130db605ac580484b5193c302dfa1ed91014c138cb1354874cef0d16580c7c11bedece3cf8a027ddbb4755d4924f6045970a6af608ff0fed898eb"
+          },
+          "sodium": {
+            "version": "mc1.19.4-0.4.10",
+            "file": "sodium-fabric-mc1.19.4-0.4.10+build.24.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/b4hTi3mo/sodium-fabric-mc1.19.4-0.4.10%2Bbuild.24.jar",
+            "sha512": "61562626870aa4067657d2687d1fce80fb7d62af32fd68a22708e24ee5b84b39d16b26ccf4db8f53f2da42ba1916d6a5e11efc476cb5c2a8644207659fd5dfef"
+          }
+        },
+        "forge": {
+          "version": "45.4.0"
+        }
+      }
+    },
+    {
+      "minecraft": "1.19.2",
+      "java": 17,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.77.0+1.19.2",
+            "file": "fabric-api-0.77.0+1.19.2.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/6g95K303/fabric-api-0.77.0%2B1.19.2.jar",
+            "sha512": "1b8f180fe24a971b1a28758f1fa2cb4afa7f52d8bac6c9e68e6dcf0c4fc6cf2024becb1dabfa17e5a24b7c47aecd945af3531d1b3c72319d986011f1d0067338"
+          },
+          "sodium": {
+            "version": "mc1.19.2-0.4.4",
+            "file": "sodium-fabric-mc1.19.2-0.4.4+build.18.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/rAfhHfow/sodium-fabric-mc1.19.2-0.4.4%2Bbuild.18.jar",
+            "sha512": "8fbe5ada5c45efd56596bcf0c5d93d7a7264f60263289626e9d2b0ba3b3ccc914af2d9f856596a724df675804e9766a3d890d1731957fe960c58a45f0533b34e"
+          }
+        },
+        "forge": {
+          "version": "43.5.0"
+        }
+      }
+    },
+    {
+      "minecraft": "1.18.2",
+      "java": 17,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.77.0+1.18.2",
+            "file": "fabric-api-0.77.0+1.18.2.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/qk28POfr/fabric-api-0.77.0%2B1.18.2.jar",
+            "sha512": "adb62b0d73e83cf9302a59a55ffe7ca2cf6f4ebb34312ec09e0f56b99ebc173e02dd4f0b8ec059d7262a14857dc1911645b090e460f20fd8e2d48aa5f2fdbefa"
+          },
+          "sodium": {
+            "version": "mc1.18.2-0.4.1",
+            "file": "sodium-fabric-mc1.18.2-0.4.1+build.15.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/mc1.18.2-0.4.1/sodium-fabric-mc1.18.2-0.4.1%2Bbuild.15.jar",
+            "sha512": "86eb4db8fdb9f0bb06274c4f150b55273b5b770ffc89e0ba68011152a231b79ebe0b1adda0dd194f92cdcb386f7a60863d9fee5d15c1c3547ffa22a19083a1ee"
+          }
+        },
+        "forge": {
+          "version": "40.3.0"
+        }
+      }
+    },
+    {
+      "minecraft": "1.17.1",
+      "java": 16,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.46.1+1.17",
+            "file": "fabric-api-0.46.1+1.17.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/0.46.1%2B1.17/fabric-api-0.46.1%2B1.17.jar",
+            "sha512": "3348593a87d0f9dd7b10e2583c2d02c8120a0eb78c4c220fe6833d3cb36bc1820fa719d546e8cf9e6acd2035918a95589484a4eccc52d58e8d319a8979b8473b"
+          },
+          "sodium": {
+            "version": "mc1.17.1-0.3.4",
+            "file": "sodium-fabric-mc1.17.1-0.3.4+build.13.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/mc1.17.1-0.3.4/sodium-fabric-mc1.17.1-0.3.4%2Bbuild.13.jar",
+            "sha512": "febd84274e8e55222c45e73685d5bc93a08ac7194a61f9065fc626420acd1c5279d51f98c1af1888b6718cbce098ce1d67c778739f3ebe1597d2ee99e6bd8382"
+          }
+        },
+        "forge": {
+          "version": "37.1.1"
+        }
+      }
+    },
+    {
+      "minecraft": "1.16.5",
+      "java": 8,
+      "loaders": {
+        "fabric": {
+          "version": "0.20.1",
+          "fabricApi": {
+            "version": "0.42.0+1.16",
+            "file": "fabric-api-0.42.0+1.16.jar",
+            "url": "https://cdn.modrinth.com/data/P7dR8mSH/versions/0.42.0%2B1.16/fabric-api-0.42.0%2B1.16.jar",
+            "sha512": "20defa796ea605fbad3285a7216c3bf8ac88bffbd0eee997c77e49dd6fbcf86631ef4ab75ab571d3d402181d1aa5c2bd945985a5119b411ef014b31c4ee1a5fb"
+          },
+          "sodium": {
+            "version": "mc1.16.5-0.2.0",
+            "file": "sodium-fabric-mc1.16.5-0.2.0+build.4.jar",
+            "url": "https://cdn.modrinth.com/data/AANobbMI/versions/mc1.16.5-0.2.0/sodium-fabric-mc1.16.5-0.2.0%2Bbuild.4.jar",
+            "sha512": "de0ec6cc85a9b90a4a2dc43ca81db962691cb95362bde8db54115c8fadf257d97fc05267832b14f2e576af4743dfde9d79e3deeea0b46b2685085fa1e21d50ee"
+          }
+        },
+        "forge": {
+          "version": "36.2.34"
+        }
+      }
+    },
+    {
+      "minecraft": "1.12.2",
+      "java": 8,
+      "loaders": {
+        "forge": {
+          "version": "14.23.5.2859"
+        }
+      }
+    },
+    {
+      "minecraft": "1.7.10",
+      "java": 8,
+      "loaders": {
+        "forge": {
+          "version": "10.13.4.1614"
+        }
+      }
+    }
+  ]
+}

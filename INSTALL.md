@@ -20,3 +20,36 @@ Build output is in `build/libs/`. To install the JAR, use a Minecraft 26.3 Fabri
 On Windows, `start-client.cmd` also works if JDK 25 is installed under `.tools/java/` and Gradle 9.6.0 under `.tools/gradle-9.6.0/`. These local tools are not included in the repository.
 
 Open the mod settings in-game with `/faraway settings`. See `LICENSE` for usage terms.
+
+## Isolated compatibility profiles on Windows
+
+Use PowerShell 7 to prepare the 26.3 pilot and a project-local Prism Launcher:
+
+```powershell
+.\setup-test-profiles.ps1 -MinecraftVersion 26.3 -InstallLauncher
+& .\.tools\prism-12.0.0\prismlauncher.exe --dir (Join-Path (Get-Location) 'run/.launcher')
+```
+
+Run `./setup-test-profiles.ps1` without a version to prepare the entire matrix in
+`test-profiles.json`. Prism uses the shared assets, libraries, and Java runtimes
+under its application root. Each instance points to its own game directory at
+`run/<minecraft>/<loader>/<vanilla|sodium>/`. Sign in once in that launcher root.
+Prism downloads Minecraft and the loaders as needed when a profile starts.
+The setup script installs the pinned Fabric API and Sodium files with checksum
+verification. Here, `vanilla` denotes a profile without Sodium.
+
+To copy a test world and deploy one packaged FarAway release to every profile
+for a Minecraft version:
+
+```powershell
+.\setup-test-profiles.ps1 -MinecraftVersion 26.3 `
+    -WorldTemplate 'run/saves/FarAway-M2-Seed0' `
+    -FarAwayJar 'build/libs/FarAway-0.1.0+mc26.3.jar'
+```
+
+Supply a world saved in the matching Minecraft version. Each profile receives
+its own copy without the FarAway disk cache or session lock. Existing profile
+worlds and configuration are preserved. The script verifies that every managed
+`FarAway.jar` matches the supplied release artifact. A prepared profile awaits
+that artifact until a compatible port is available. The current development
+JAR requires Sodium and Fabric, as described above.
