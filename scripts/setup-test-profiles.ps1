@@ -18,13 +18,16 @@ $manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'test-profile
 $targets = @($manifest.versions | Where-Object { !$MinecraftVersion -or $_.minecraft -eq $MinecraftVersion })
 if (!$targets.Count) { throw "Unknown Minecraft version: $MinecraftVersion" }
 
-$runRoot = Join-Path $PSScriptRoot 'run'
+$projectRoot = Split-Path -Parent $PSScriptRoot
+$runRoot = Join-Path $projectRoot 'run'
 $launcherRoot = Join-Path $runRoot '.launcher'
 $instancesRoot = Join-Path $launcherRoot 'instances'
 $downloadRoot = Join-Path $launcherRoot 'profile-downloads'
-$launcherDir = Join-Path $PSScriptRoot ".tools/prism-$($manifest.launcher.version)"
+$launcherDir = Join-Path $projectRoot ".tools/prism-$($manifest.launcher.version)"
 $launcherExe = Join-Path $launcherDir 'prismlauncher.exe'
 $loaderUids = @{ fabric = 'net.fabricmc.fabric-loader'; neoforge = 'net.neoforged'; forge = 'net.minecraftforge' }
+$loaderNames = @{ fabric = 'Fabric'; neoforge = 'NeoForge'; forge = 'Forge' }
+$variantNames = @{ vanilla = 'Vanilla'; sodium = 'Sodium' }
 
 if ($FarAwayJar) {
     $FarAwayJar = (Resolve-Path -LiteralPath $FarAwayJar).Path
@@ -94,9 +97,15 @@ function New-LauncherInstance($Id, $GameDir, $Minecraft, $Loader, $LoaderVersion
     }
 
     $settings = Join-Path $instanceDir 'instance.cfg'
-    if (!(Test-Path -LiteralPath $settings)) {
-        @('InstanceType=OneSix', "name=FarAway $Minecraft $Loader $Profile") |
-            Set-Content -LiteralPath $settings -Encoding utf8
+    $oldName = "FarAway $Minecraft $Loader $Profile"
+    $name = "$Minecraft $($loaderNames[$Loader]) $($variantNames[$Profile])"
+    if (Test-Path -LiteralPath $settings) {
+        $config = [IO.File]::ReadAllText($settings)
+        $pattern = '(?m)^name=(?:\d+ - )?' + [regex]::Escape($oldName) + '(?=\r?$)'
+        $updated = $config -replace $pattern, "name=$name"
+        if ($updated -cne $config) { [IO.File]::WriteAllText($settings, $updated) }
+    } else {
+        @('InstanceType=OneSix', "name=$name") | Set-Content -LiteralPath $settings -Encoding utf8
     }
 
     $link = Join-Path $instanceDir '.minecraft'
@@ -120,7 +129,9 @@ if ($InstallLauncher -and !(Test-Path -LiteralPath $launcherExe -PathType Leaf))
     if (!(Test-Path -LiteralPath $launcherExe -PathType Leaf)) { throw "Launcher executable missing: $launcherExe" }
 }
 
+$profileGroups = [ordered]@{}
 foreach ($target in $targets) {
+    $family = ($target.minecraft.Split('.')[0..1] -join '.') + '.x'
     foreach ($loader in $target.loaders.Keys) {
         $dependencies = $target.loaders[$loader]
         $profiles = if ($dependencies.sodium) { 'vanilla', 'sodium' } else { 'vanilla' }
@@ -131,6 +142,7 @@ foreach ($target in $targets) {
                 [void][IO.Directory]::CreateDirectory((Join-Path $gameDir $folder))
             }
             New-LauncherInstance $id $gameDir $target.minecraft $loader $dependencies.version $profile
+            $profileGroups[$id] = "$family $($variantNames[$profile])"
 
             if ($dependencies.fabricApi) {
                 Install-ProfileMod $dependencies.fabricApi (Join-Path $gameDir 'mods/fabric-api.jar')
@@ -165,4 +177,47 @@ foreach ($target in $targets) {
             }
         }
     }
+}
+
+$groupPath = Join-Path $launcherRoot 'instgroups.json'
+$groupFile = if (Test-Path -LiteralPath $groupPath) {
+    Get-Content -Raw -LiteralPath $groupPath | ConvertFrom-Json -AsHashtable
+} else {
+    [ordered]@{ formatVersion = '1'; groups = [ordered]@{} }
+}
+if ($groupFile.formatVersion -ne '1' -or $null -eq $groupFile.groups) {
+    throw "Unsupported Prism groups file: $groupPath"
+}
+
+$before = $groupFile | ConvertTo-Json -Depth 6 -Compress
+foreach ($name in @($groupFile.groups.Keys)) {
+    $group = $groupFile.groups[$name]
+    $remaining = @($group.instances | Where-Object {
+        !$profileGroups.Contains($_) -or $profileGroups[$_] -eq $name
+    })
+    if ($group.instances.Count -gt 0 -and !$remaining.Count) {
+        $groupFile.groups.Remove($name)
+    } else {
+        $group.instances = $remaining
+    }
+}
+foreach ($id in $profileGroups.Keys) {
+    $name = $profileGroups[$id]
+    if (!$groupFile.groups.Contains($name)) {
+        $groupFile.groups[$name] = [ordered]@{ hidden = $false; icon = ''; instances = @() }
+    }
+    $group = $groupFile.groups[$name]
+    if ($id -notin $group.instances) { $group.instances += $id }
+}
+if (($groupFile | ConvertTo-Json -Depth 6 -Compress) -ne $before) {
+    $staging = "$groupPath.tmp-$([guid]::NewGuid())"
+    $groupFile | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $staging -Encoding utf8
+    [IO.File]::Move($staging, $groupPath, $true)
+}
+
+$launcherSettings = Join-Path $launcherRoot 'prismlauncher.cfg'
+if (Test-Path -LiteralPath $launcherSettings) {
+    $config = [IO.File]::ReadAllText($launcherSettings)
+    $updated = $config -replace '(?m)^InstSortMode=[^\r\n]*', 'InstSortMode=Name'
+    if ($updated -cne $config) { [IO.File]::WriteAllText($launcherSettings, $updated) }
 }
