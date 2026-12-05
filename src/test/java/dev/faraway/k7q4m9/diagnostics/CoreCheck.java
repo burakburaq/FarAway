@@ -769,7 +769,7 @@ public final class CoreCheck {
             }
             properties.remove("meshFormat");properties.remove("packedQuadMesh");properties.remove("binaryGreedyMeshing");
             properties.setProperty("samplePixels","32");
-            require(readSettings(properties,file,load).samplePixels()==5.511,"Old oversized spacing must clamp to the new maximum");
+            require(readSettings(properties,file,load).samplePixels()==32,"Custom spacing above the presets must survive loading");
             for(double spacing:new double[]{1,2,3,4,5,5.511,4.5,3.674,2.449}) {
                 properties.setProperty("samplePixels",Double.toString(spacing));
                 require(readSettings(properties,file,load).samplePixels()==spacing,"Preset and legacy sample spacing values must load exactly");
@@ -835,7 +835,27 @@ public final class CoreCheck {
             try(var input=java.nio.file.Files.newInputStream(file)){savedOverride.load(input);}
             require("321".equals(savedOverride.getProperty("renderDistance")) && "100".equals(savedOverride.getProperty("renderDistanceOverride")),"Both render distance values must survive save");
             savedOverride.remove("renderDistanceOverride");
-            require(readSettings(savedOverride,file,load).effectiveRenderDistance()==321,"Clearing the override must restore the Advanced render distance");
+            require(readSettings(savedOverride,file,load).effectiveRenderDistance()==321,"Clearing the override must restore the Basic render distance");
+            String preciseSpacing="0.123456789012345678901234567890123456789";
+            String largeDistance="123456789012345678901234567890";
+            savedOverride.setProperty("samplePixels",preciseSpacing);
+            savedOverride.setProperty("renderDistanceOverride",largeDistance);
+            savedOverride.setProperty("netherRenderCap",largeDistance);
+            var customNumbers=readSettings(savedOverride,file,load);
+            dev.faraway.k7q4m9.client.LodSettings.save(customNumbers);
+            var savedNumbers=new java.util.Properties();
+            try(var input=java.nio.file.Files.newInputStream(file)){savedNumbers.load(input);}
+            require(preciseSpacing.equals(savedNumbers.getProperty("samplePixels"))
+                && largeDistance.equals(savedNumbers.getProperty("renderDistanceOverride"))
+                && largeDistance.equals(savedNumbers.getProperty("netherRenderCap"))
+                && readSettings(savedNumbers,file,load).equals(customNumbers),"Custom numbers must survive save and reload without losing precision");
+            int maxDistance=dev.faraway.k7q4m9.client.LodSettings.MAX_RENDER_DISTANCE;
+            require(customNumbers.renderDistance()==321 && customNumbers.effectiveRenderDistance()==maxDistance
+                && dev.faraway.k7q4m9.client.LodSettings.renderDistance(customNumbers,true,customNumbers.renderDistance())==maxDistance,
+                "Large distances must keep their exact settings and fit the renderer's world range");
+            savedNumbers.setProperty("netherRenderCap","1");
+            require(dev.faraway.k7q4m9.client.LodSettings.renderDistance(readSettings(savedNumbers,file,load),true,customNumbers.renderDistance())==1,
+                "A positive Nether cap must still limit an oversized override");
             development[0]=false;
             require(!dev.faraway.k7q4m9.client.LodSettings.devToolsAvailable(),"Production must not expose DevTools");
             var production=new java.util.Properties();
@@ -873,7 +893,7 @@ public final class CoreCheck {
                 && release.atmosphericFog()==dev.faraway.k7q4m9.client.LodSettings.FogMode.VANILLA && release.atmosphericFogLimit()==40 && release.distanceFogStart()==97 && release.atmosphericFogDistance()==192,
                 "Production must preserve the public fog settings");
             require(!release.transparentLodWater(),"Production must preserve an explicit Opaque choice");
-            var publicFields=java.util.Set.of("samplePixels","renderDistance","heapGiB","vramGiB","limitRam","limitVram","enabled","biomeBlendMaxLod","renderDistanceFog","distanceFogStart","atmosphericFog","atmosphericFogLimit","atmosphericFogDistance","transparentLodWater","performance","opaqueLeaves","adaptiveMaxLod","renderTiles","adaptiveLods","anisotropicFiltering","randomizedTextures","masterEnabled","planTiles","generation");
+            var publicFields=java.util.Set.of("sampleSpacing","renderDistance","heapGiB","vramGiB","limitRam","limitVram","enabled","biomeBlendMaxLod","renderDistanceFog","distanceFogStart","atmosphericFog","atmosphericFogLimit","atmosphericFogDistance","transparentLodWater","performance","opaqueLeaves","adaptiveMaxLod","renderTiles","adaptiveLods","anisotropicFiltering","randomizedTextures","masterEnabled","planTiles","generation");
             for(var field:release.getClass().getRecordComponents())if(!publicFields.contains(field.getName()))
                 require(field.getAccessor().invoke(release).equals(field.getAccessor().invoke(defaults)),"Hidden production default mismatch: "+field.getName());
             var cache=dev.faraway.k7q4m9.client.LodSettings.diskCache();

@@ -1,5 +1,7 @@
 package dev.faraway.k7q4m9.client;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
@@ -8,7 +10,7 @@ import dev.faraway.k7q4m9.lod.cache.DiskCacheSettings;
 /** Client-wide LOD selection settings, persisted between launches. */
 public final class LodSettings {
     public static final int MAX_RENDER_DISTANCE=6_000_000;
-    static final double MAX_SAMPLE_PIXELS=5.511;
+    private static final BigInteger MAX_RUNTIME_DISTANCE=BigInteger.valueOf(MAX_RENDER_DISTANCE);
     public enum LodPlanner {
         DISTANCE("Distance"), SCREEN_SPACE("Screen Space");
         private final String label;
@@ -89,7 +91,7 @@ public final class LodSettings {
         }
     }
     public record GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
-                                    boolean selectedSurface,GenerationPriority priority,int netherRenderCap,
+                                    boolean selectedSurface,GenerationPriority priority,BigInteger netherRenderCap,
                                     int vanillaRenderDistance,int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction,GenerationBackend backend,boolean prioritizeP0Coverage,int p0MinLodGap,VegetationOptions vegetation) {
         private static final int DEFAULT_P0_MIN_LOD_GAP=3;
         public GenerationOptions(ScratchTerrain scratchTerrain,boolean poolEnabled,int poolMultiplier,int poolMiB,
@@ -97,7 +99,7 @@ public final class LodSettings {
                                  int vanillaSimulationDistance,boolean binaryGreedyMeshing,VertexFetch vertexFetch,SchedulerOptions scheduler,
                                  DiagnosticsOptions diagnostics,boolean progressiveTransitions,boolean commandCompaction,
                                  GenerationBackend backend,boolean prioritizeP0Coverage,int p0MinLodGap) {
-            this(scratchTerrain,poolEnabled,poolMultiplier,poolMiB,selectedSurface,priority,netherRenderCap,vanillaRenderDistance,
+            this(scratchTerrain,poolEnabled,poolMultiplier,poolMiB,selectedSurface,priority,BigInteger.valueOf(netherRenderCap),vanillaRenderDistance,
                 vanillaSimulationDistance,binaryGreedyMeshing,vertexFetch,scheduler,diagnostics,progressiveTransitions,commandCompaction,
                 backend,prioritizeP0Coverage,p0MinLodGap,VegetationOptions.DEFAULT);
         }
@@ -134,7 +136,7 @@ public final class LodSettings {
             java.util.Objects.requireNonNull(scheduler);
             java.util.Objects.requireNonNull(priority);
             if(p0MinLodGap<1 || p0MinLodGap>18)throw new IllegalArgumentException("Invalid P0 LOD gap");
-            if(netherRenderCap<1 || netherRenderCap>MAX_RENDER_DISTANCE)
+            if(netherRenderCap.signum()<=0)
                 throw new IllegalArgumentException("Invalid Nether render distance cap");
             if(vanillaRenderDistance<2 || vanillaRenderDistance>maxVanillaDistance()
                 || vanillaSimulationDistance<5 || vanillaSimulationDistance>maxVanillaDistance())
@@ -166,9 +168,9 @@ public final class LodSettings {
         public FogMode next(){return switch(this){case VANILLA -> FARAWAY;case FARAWAY -> OFF;case OFF -> VANILLA;};}
     }
 
-    public record Values(double samplePixels,int workers,FogMode renderDistanceFog,boolean clipDistance,int renderDistance,double heapGiB,double vramGiB,boolean enabled,boolean steppedHeightmap,boolean wireframe,int biomeBlendMaxLod,FogMode atmosphericFog,int previewMode,boolean colorByLod,int minLodVisible,int maxLodVisible,boolean performanceHud,TriangleHudMode triangleHudMode,boolean tileDetailHud,boolean gpuSurfaceSampling,int performance,int planeThreshold,int scatterStrength,int scatterScale,int scatterSeedOffset,int noiseBottom,int noiseTop,int scatterMode,boolean noiseEnabled,boolean opaqueLeaves,boolean hiZOcclusion,boolean hiZPaint,boolean gpuBackfaceCulling,double hiZDataPollRate,boolean frustumCullingEdges,boolean screenSpaceLod,int lodLowerTolerance,int lodUpperTolerance,boolean asyncLodPlanning,double lodPlanHz,int adaptiveMaxLod,boolean advancedHud,boolean renderTiles,boolean drawCalls,boolean packedQuadMesh,boolean adaptiveLods,boolean showPlannedLods,boolean generatePlaneTiles,boolean generateVoxelTiles,boolean generateStructures,boolean generateTrees,int anisotropicFiltering,boolean randomizedTextures,MipmapMode mipmapMode,boolean lockedOptions,boolean hideLockedOptions,boolean worldgenProfiling,GenerationOptions generation,boolean hiZDetailsHud,boolean frustumCulling,boolean generateHeightmapTiles,boolean masterEnabled,boolean planTiles,boolean disableVanillaCloud,int renderDistanceOverride,boolean limitRam,boolean limitVram,int atmosphericFogLimit,int distanceFogStart,int atmosphericFogDistance,boolean transparentLodWater) {
+    public record Values(BigDecimal sampleSpacing,int workers,FogMode renderDistanceFog,boolean clipDistance,int renderDistance,double heapGiB,double vramGiB,boolean enabled,boolean steppedHeightmap,boolean wireframe,int biomeBlendMaxLod,FogMode atmosphericFog,int previewMode,boolean colorByLod,int minLodVisible,int maxLodVisible,boolean performanceHud,TriangleHudMode triangleHudMode,boolean tileDetailHud,boolean gpuSurfaceSampling,int performance,int planeThreshold,int scatterStrength,int scatterScale,int scatterSeedOffset,int noiseBottom,int noiseTop,int scatterMode,boolean noiseEnabled,boolean opaqueLeaves,boolean hiZOcclusion,boolean hiZPaint,boolean gpuBackfaceCulling,double hiZDataPollRate,boolean frustumCullingEdges,boolean screenSpaceLod,int lodLowerTolerance,int lodUpperTolerance,boolean asyncLodPlanning,double lodPlanHz,int adaptiveMaxLod,boolean advancedHud,boolean renderTiles,boolean drawCalls,boolean packedQuadMesh,boolean adaptiveLods,boolean showPlannedLods,boolean generatePlaneTiles,boolean generateVoxelTiles,boolean generateStructures,boolean generateTrees,int anisotropicFiltering,boolean randomizedTextures,MipmapMode mipmapMode,boolean lockedOptions,boolean hideLockedOptions,boolean worldgenProfiling,GenerationOptions generation,boolean hiZDetailsHud,boolean frustumCulling,boolean generateHeightmapTiles,boolean masterEnabled,boolean planTiles,boolean disableVanillaCloud,BigInteger renderDistanceOverride,boolean limitRam,boolean limitVram,int atmosphericFogLimit,int distanceFogStart,int atmosphericFogDistance,boolean transparentLodWater) {
         public Values(double samplePixels,int workers,boolean disableDistanceFog,boolean clipDistance,int renderDistance,double heapGiB,double vramGiB,boolean enabled,boolean steppedHeightmap,boolean wireframe,int biomeBlendMaxLod,boolean lodDistanceFog,int previewMode,boolean colorByLod,int minLodVisible,int maxLodVisible,boolean performanceHud,TriangleHudMode triangleHudMode,boolean tileDetailHud,boolean gpuSurfaceSampling,int performance,int planeThreshold,int scatterStrength,int scatterScale,int scatterSeedOffset,int noiseBottom,int noiseTop,int scatterMode,boolean noiseEnabled,boolean opaqueLeaves,boolean hiZOcclusion,boolean hiZPaint,boolean gpuBackfaceCulling,double hiZDataPollRate,boolean frustumCullingEdges,boolean screenSpaceLod,int lodLowerTolerance,int lodUpperTolerance,boolean asyncLodPlanning,double lodPlanHz,int adaptiveMaxLod,boolean advancedHud,boolean renderTiles,boolean drawCalls,boolean packedQuadMesh,boolean adaptiveLods,boolean showPlannedLods,boolean generatePlaneTiles,boolean generateVoxelTiles,boolean generateStructures,boolean generateTrees,int anisotropicFiltering,boolean randomizedTextures,MipmapMode mipmapMode,boolean lockedOptions,boolean hideLockedOptions,boolean worldgenProfiling,GenerationOptions generation,boolean hiZDetailsHud,boolean frustumCulling,boolean generateHeightmapTiles){
-            this(samplePixels,workers,disableDistanceFog?(lodDistanceFog?FogMode.FARAWAY:FogMode.OFF):FogMode.VANILLA,clipDistance,renderDistance,heapGiB,vramGiB,enabled,steppedHeightmap,wireframe,biomeBlendMaxLod,FogMode.FARAWAY,previewMode,colorByLod,minLodVisible,maxLodVisible,performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,scatterStrength,scatterScale,scatterSeedOffset,noiseBottom,noiseTop,scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,hiZDataPollRate,frustumCullingEdges,screenSpaceLod,lodLowerTolerance,lodUpperTolerance,asyncLodPlanning,lodPlanHz,adaptiveMaxLod,advancedHud,renderTiles,drawCalls,packedQuadMesh,adaptiveLods,showPlannedLods,generatePlaneTiles,generateVoxelTiles,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,generation,hiZDetailsHud,frustumCulling,generateHeightmapTiles,true,true,true,0,heapGiB!=0,true,DEFAULT_ATMOSPHERIC_FOG_LIMIT,DEFAULT_DISTANCE_FOG_START,DEFAULT_ATMOSPHERIC_FOG_DISTANCE,true);
+            this(BigDecimal.valueOf(samplePixels),workers,disableDistanceFog?(lodDistanceFog?FogMode.FARAWAY:FogMode.OFF):FogMode.VANILLA,clipDistance,renderDistance,heapGiB,vramGiB,enabled,steppedHeightmap,wireframe,biomeBlendMaxLod,FogMode.FARAWAY,previewMode,colorByLod,minLodVisible,maxLodVisible,performanceHud,triangleHudMode,tileDetailHud,gpuSurfaceSampling,performance,planeThreshold,scatterStrength,scatterScale,scatterSeedOffset,noiseBottom,noiseTop,scatterMode,noiseEnabled,opaqueLeaves,hiZOcclusion,hiZPaint,gpuBackfaceCulling,hiZDataPollRate,frustumCullingEdges,screenSpaceLod,lodLowerTolerance,lodUpperTolerance,asyncLodPlanning,lodPlanHz,adaptiveMaxLod,advancedHud,renderTiles,drawCalls,packedQuadMesh,adaptiveLods,showPlannedLods,generatePlaneTiles,generateVoxelTiles,generateStructures,generateTrees,anisotropicFiltering,randomizedTextures,mipmapMode,lockedOptions,hideLockedOptions,worldgenProfiling,generation,hiZDetailsHud,frustumCulling,generateHeightmapTiles,true,true,true,BigInteger.ZERO,heapGiB!=0,true,DEFAULT_ATMOSPHERIC_FOG_LIMIT,DEFAULT_DISTANCE_FOG_START,DEFAULT_ATMOSPHERIC_FOG_DISTANCE,true);
         }
         public dev.faraway.k7q4m9.lod.mesh.TileMesh.Format meshFormat() {
             return dev.faraway.k7q4m9.lod.mesh.TileMesh.Format.PACKED_QUADS;
@@ -210,9 +212,9 @@ public final class LodSettings {
             if(!Double.isFinite(hiZDataPollRate) || hiZDataPollRate<=0)throw new IllegalArgumentException("Hi-Z Data Poll Rate must be positive");
             if(!Double.isFinite(heapGiB) || heapGiB<1 || heapGiB>Math.max(4,maxHeapGiB()) || !Double.isFinite(vramGiB) || vramGiB<1 || vramGiB>32) throw new IllegalArgumentException("Invalid memory limits");
             if(renderDistance<1 || renderDistance>MAX_RENDER_DISTANCE) throw new IllegalArgumentException("Invalid render distance");
-            if(renderDistanceOverride<0 || renderDistanceOverride>MAX_RENDER_DISTANCE)throw new IllegalArgumentException("Invalid render distance override");
+            if(renderDistanceOverride.signum()<0)throw new IllegalArgumentException("Invalid render distance override");
             if(workers<1 || workers>Runtime.getRuntime().availableProcessors()) throw new IllegalArgumentException("Invalid worker count");
-            if(!Double.isFinite(samplePixels) || samplePixels<1 || samplePixels>MAX_SAMPLE_PIXELS || biomeBlendMaxLod< -1 || biomeBlendMaxLod>18)
+            if(sampleSpacing.signum()<=0 || biomeBlendMaxLod< -1 || biomeBlendMaxLod>18)
                 throw new IllegalArgumentException("Invalid LOD settings");
             if(minLodVisible<0 || minLodVisible>18 || maxLodVisible<0 || maxLodVisible>18) throw new IllegalArgumentException("Invalid visible LOD range");
             if(performance<0 || performance>3) throw new IllegalArgumentException("Invalid generation effort");
@@ -223,7 +225,11 @@ public final class LodSettings {
         }
         public double heapBudgetGiB() { return limitRam?Math.min(heapGiB,maxHeapGiB()):maxHeapGiB(); }
         public long vramBudgetBytes() { return limitVram?toBytes(vramGiB):Long.MAX_VALUE; }
-        public int effectiveRenderDistance() { return renderDistanceOverride==0?renderDistance:renderDistanceOverride; }
+        public int effectiveRenderDistance() { return LodSettings.renderDistance(this,false,renderDistance); }
+        public double samplePixels() {
+            // Keep the planner input finite and positive while preserving the exact setting.
+            return Math.clamp(sampleSpacing.doubleValue(),Double.MIN_VALUE,Double.MAX_VALUE);
+        }
         public LodPlanner lodPlanner() { return screenSpaceLod?LodPlanner.SCREEN_SPACE:LodPlanner.DISTANCE; }
         public boolean generationEnabled() {return masterEnabled && enabled && (generatePlaneTiles || generateHeightmapTiles || generateVoxelTiles);}
         public boolean genPreview() { return masterEnabled && (previewMode!=0 || showPlannedLods); }
@@ -258,7 +264,7 @@ public final class LodSettings {
         var d=DEFAULTS;var g=d.generation();
         var generation=new GenerationOptions(g.scratchTerrain(),g.poolEnabled(),g.poolMultiplier(),g.poolMiB(),g.selectedSurface(),v.generation().priority(),g.netherRenderCap(),g.vanillaRenderDistance(),g.vanillaSimulationDistance(),g.binaryGreedyMeshing(),g.vertexFetch(),g.scheduler(),g.diagnostics(),g.progressiveTransitions(),g.commandCompaction(),g.backend(),v.generation().prioritizeP0Coverage(),v.generation().p0MinLodGap(),v.generation().vegetation());
         return new Values(
-            v.samplePixels(),d.workers(),v.renderDistanceFog(),d.clipDistance(),v.renderDistance(),
+            v.sampleSpacing(),d.workers(),v.renderDistanceFog(),d.clipDistance(),v.renderDistance(),
             v.heapGiB(),v.vramGiB(),v.enabled(),d.steppedHeightmap(),d.wireframe(),
             v.biomeBlendMaxLod(),v.atmosphericFog(),d.previewMode(),d.colorByLod(),d.minLodVisible(),
             d.maxLodVisible(),d.performanceHud(),d.triangleHudMode(),d.tileDetailHud(),d.gpuSurfaceSampling(),
@@ -291,13 +297,18 @@ public final class LodSettings {
     }
 
     public static void setRenderDistance(int distance) {
-        var v=current; current=new Values(v.samplePixels(),v.workers(),v.renderDistanceFog(),v.clipDistance(),distance,v.heapGiB(),v.vramGiB(),v.enabled(),v.steppedHeightmap(),v.wireframe(),v.biomeBlendMaxLod(),v.atmosphericFog(),v.previewMode(),v.colorByLod(),v.minLodVisible(),v.maxLodVisible(),v.performanceHud(),v.triangleHudMode(),v.tileDetailHud(),v.gpuSurfaceSampling(),v.performance(),v.planeThreshold(),v.scatterStrength(),v.scatterScale(),v.scatterSeedOffset(),v.noiseBottom(),v.noiseTop(),v.scatterMode(),v.noiseEnabled(),v.opaqueLeaves(),v.hiZOcclusion(),v.hiZPaint(),v.gpuBackfaceCulling(),v.hiZDataPollRate(),v.frustumCullingEdges(),v.screenSpaceLod(),v.lodLowerTolerance(),v.lodUpperTolerance(),v.asyncLodPlanning(),v.lodPlanHz(),v.adaptiveMaxLod(),v.advancedHud(),v.renderTiles(),v.drawCalls(),v.packedQuadMesh(),v.adaptiveLods(),v.showPlannedLods(),v.generatePlaneTiles(),v.generateVoxelTiles(),v.generateStructures(),v.generateTrees(),v.anisotropicFiltering(),v.randomizedTextures(),v.mipmapMode(),v.lockedOptions(),v.hideLockedOptions(),v.worldgenProfiling(),v.generation(),v.hiZDetailsHud(),v.frustumCulling(),v.generateHeightmapTiles(),v.masterEnabled(),v.planTiles(),v.disableVanillaCloud(),v.renderDistanceOverride(),v.limitRam(),v.limitVram(),v.atmosphericFogLimit(),v.distanceFogStart(),v.atmosphericFogDistance(),v.transparentLodWater());
+        var v=current; current=new Values(v.sampleSpacing(),v.workers(),v.renderDistanceFog(),v.clipDistance(),distance,v.heapGiB(),v.vramGiB(),v.enabled(),v.steppedHeightmap(),v.wireframe(),v.biomeBlendMaxLod(),v.atmosphericFog(),v.previewMode(),v.colorByLod(),v.minLodVisible(),v.maxLodVisible(),v.performanceHud(),v.triangleHudMode(),v.tileDetailHud(),v.gpuSurfaceSampling(),v.performance(),v.planeThreshold(),v.scatterStrength(),v.scatterScale(),v.scatterSeedOffset(),v.noiseBottom(),v.noiseTop(),v.scatterMode(),v.noiseEnabled(),v.opaqueLeaves(),v.hiZOcclusion(),v.hiZPaint(),v.gpuBackfaceCulling(),v.hiZDataPollRate(),v.frustumCullingEdges(),v.screenSpaceLod(),v.lodLowerTolerance(),v.lodUpperTolerance(),v.asyncLodPlanning(),v.lodPlanHz(),v.adaptiveMaxLod(),v.advancedHud(),v.renderTiles(),v.drawCalls(),v.packedQuadMesh(),v.adaptiveLods(),v.showPlannedLods(),v.generatePlaneTiles(),v.generateVoxelTiles(),v.generateStructures(),v.generateTrees(),v.anisotropicFiltering(),v.randomizedTextures(),v.mipmapMode(),v.lockedOptions(),v.hideLockedOptions(),v.worldgenProfiling(),v.generation(),v.hiZDetailsHud(),v.frustumCulling(),v.generateHeightmapTiles(),v.masterEnabled(),v.planTiles(),v.disableVanillaCloud(),v.renderDistanceOverride(),v.limitRam(),v.limitVram(),v.atmosphericFogLimit(),v.distanceFogStart(),v.atmosphericFogDistance(),v.transparentLodWater());
     }
     public static Values get() { return current; }
 
     public static int renderDistance(Values values,net.minecraft.resources.ResourceKey<net.minecraft.world.level.Level> dimension) {
-        return net.minecraft.world.level.Level.NETHER.equals(dimension)
-            ?Math.min(values.effectiveRenderDistance(),values.generation().netherRenderCap()):values.effectiveRenderDistance();
+        return renderDistance(values,net.minecraft.world.level.Level.NETHER.equals(dimension),values.renderDistance());
+    }
+    public static int renderDistance(Values values,boolean nether,int baseDistance) {
+        // The stored override can exceed the world's extent, while the renderer uses bounded block coordinates.
+        var override=values.renderDistanceOverride();
+        int distance=override.signum()==0?baseDistance:override.min(MAX_RUNTIME_DISTANCE).intValueExact();
+        return nether?Math.min(distance,values.generation().netherRenderCap().min(MAX_RUNTIME_DISTANCE).intValueExact()):distance;
     }
     public static boolean blendEnabled(int spacing) { return blendEnabled(spacing,current.biomeBlendMaxLod()); }
     public static boolean blendEnabled(int spacing,int maxLod) {
@@ -313,7 +324,7 @@ public final class LodSettings {
         p.setProperty("generateHeightmapTiles",Boolean.toString(values.generateHeightmapTiles()));
         p.setProperty("lodPlanner",values.lodPlanner().name());
         p.setProperty("worldgenProfiling",Boolean.toString(values.worldgenProfiling()));
-        p.setProperty("samplePixels",Double.toString(values.samplePixels()));
+        p.setProperty("samplePixels",values.sampleSpacing().toString());
         p.setProperty("adaptiveLods",Boolean.toString(values.adaptiveLods()));
         p.setProperty("showPlannedLods",Boolean.toString(values.showPlannedLods()));
         p.setProperty("generatePlaneTiles",Boolean.toString(values.generatePlaneTiles()));
@@ -359,7 +370,7 @@ public final class LodSettings {
         p.setProperty("scheduler.fovPercent",Double.toString(generation.scheduler().fovPercent()));
         p.setProperty("scheduler.uploadMs",Double.toString(generation.scheduler().uploadMs()));
         p.setProperty("scheduler.uploadMiB",Integer.toString(generation.scheduler().uploadMiB()));
-        p.setProperty("netherRenderCap",Integer.toString(generation.netherRenderCap()));
+        p.setProperty("netherRenderCap",generation.netherRenderCap().toString());
         p.setProperty("vanillaRenderDistance",Integer.toString(generation.vanillaRenderDistance()));
         p.setProperty("vanillaSimulationDistance",Integer.toString(generation.vanillaSimulationDistance()));
         p.setProperty("lockedOptions",Boolean.toString(values.lockedOptions()));
@@ -383,7 +394,7 @@ public final class LodSettings {
         p.setProperty("renderDistanceFog",values.renderDistanceFog().name());
         p.setProperty("clipDistance",Boolean.toString(values.clipDistance()));
         p.setProperty("renderDistance",Integer.toString(values.renderDistance()));
-        if(values.renderDistanceOverride()!=0)p.setProperty("renderDistanceOverride",Integer.toString(values.renderDistanceOverride()));
+        if(values.renderDistanceOverride().signum()>0)p.setProperty("renderDistanceOverride",values.renderDistanceOverride().toString());
         p.setProperty("heapGiB",Double.toString(values.heapGiB()));
         p.setProperty("vramGiB",Double.toString(values.vramGiB()));
         p.setProperty("limitRam",Boolean.toString(values.limitRam()));
@@ -441,9 +452,19 @@ public final class LodSettings {
         catch(IllegalArgumentException invalid) { return fallback; }
     }
 
-    private static int readRenderDistanceOverride(Properties properties) {
-        try { return Math.clamp(Integer.parseInt(properties.getProperty("renderDistanceOverride","0")),0,MAX_RENDER_DISTANCE); }
-        catch(NumberFormatException invalid) { return 0; }
+    private static BigInteger readPositiveInteger(Properties properties,String key,BigInteger fallback) {
+        try {
+            var value=new BigInteger(properties.getProperty(key,fallback.toString()));
+            return value.signum()>0?value:fallback;
+        } catch(NumberFormatException invalid) { return fallback; }
+    }
+
+    private static BigDecimal readSampleSpacing(Properties properties) {
+        var fallback=DEFAULTS.sampleSpacing();
+        try {
+            var value=new BigDecimal(properties.getProperty("samplePixels",fallback.toString()));
+            return value.signum()>0?value:fallback;
+        } catch(NumberFormatException invalid) { return fallback; }
     }
 
     private static int loadPerformance(Properties p) {
@@ -478,8 +499,7 @@ public final class LodSettings {
                 Integer.parseInt(properties.getProperty("genPoolMemoryMiB","0")),
                 Boolean.parseBoolean(properties.getProperty("selectedSurface",Boolean.toString(GenerationOptions.DEFAULT.selectedSurface()))),
                 loadGenerationPriority(properties),
-                Math.clamp(Integer.parseInt(properties.getProperty("netherRenderCap",Integer.toString(DEFAULT_NETHER_RENDER_CAP))),
-                    1,MAX_RENDER_DISTANCE),
+                readPositiveInteger(properties,"netherRenderCap",BigInteger.valueOf(DEFAULT_NETHER_RENDER_CAP)),
                 Math.clamp(Integer.parseInt(properties.getProperty("vanillaRenderDistance",Integer.toString(DEFAULT_VANILLA_DISTANCE))),2,maxVanillaDistance()),
                 Math.clamp(Integer.parseInt(properties.getProperty("vanillaSimulationDistance",Integer.toString(DEFAULT_VANILLA_DISTANCE))),5,maxVanillaDistance()),
                 Boolean.parseBoolean(properties.getProperty("binaryGreedyMeshing",Boolean.toString(GenerationOptions.DEFAULT.binaryGreedyMeshing()))),
@@ -540,9 +560,9 @@ public final class LodSettings {
             if(!development)p=productionProperties(p);
             diskCache=DiskCacheSettings.load(p);
             if(!development)diskCache=productionCache(diskCache);
-            var values=new Values(Math.clamp(Double.parseDouble(p.getProperty("samplePixels",Double.toString(DEFAULTS.samplePixels()))),1,MAX_SAMPLE_PIXELS),
+            var values=new Values(readSampleSpacing(p),
                 loadWorkerLimit(p),
-                readFogMode(p,"renderDistanceFog",DEFAULTS.renderDistanceFog()),Boolean.parseBoolean(p.getProperty("clipDistance","true")),Integer.parseInt(p.getProperty("renderDistance",Integer.toString(DEFAULTS.renderDistance()))),readRamLimit(p),Double.parseDouble(p.getProperty("vramGiB",Double.toString(DEFAULTS.vramGiB()))),Boolean.parseBoolean(p.getProperty("enabled","true")),Boolean.parseBoolean(p.getProperty("steppedHeightmap",p.getProperty("voxelTerrain",Boolean.toString(DEFAULTS.steppedHeightmap())))),Boolean.parseBoolean(p.getProperty("wireframe","false")),Integer.parseInt(p.getProperty("biomeBlendMaxLod",Integer.toString(DEFAULTS.biomeBlendMaxLod()))),readFogMode(p,"atmosphericFog",DEFAULTS.atmosphericFog()),loadPreviewMode(p),Boolean.parseBoolean(p.getProperty("colorByLod","false")),Integer.parseInt(p.getProperty("minLodVisible","0")),Integer.parseInt(p.getProperty("maxLodVisible","18")),Boolean.parseBoolean(p.getProperty("performanceHud",Boolean.toString(DEFAULTS.performanceHud()))),loadTriangleHudMode(p),Boolean.parseBoolean(p.getProperty("tileDetailHud",Boolean.toString(DEFAULTS.tileDetailHud()))),Boolean.parseBoolean(p.getProperty("gpuSurfaceSampling","false")),loadPerformance(p),Integer.parseInt(p.getProperty("planeThreshold",Integer.toString(DEFAULTS.planeThreshold()))),Math.max(0,Integer.parseInt(p.getProperty("scatterStrength","15"))),Math.max(1,Math.min(20,Integer.parseInt(p.getProperty("scatterScale","4")))),Math.max(-50,Math.min(50,Integer.parseInt(p.getProperty("scatterSeedOffset","0")))),Integer.parseInt(p.getProperty("noiseBottom","-50")),Integer.parseInt(p.getProperty("noiseTop","50")),Integer.parseInt(p.getProperty("scatterMode",Integer.toString(DEFAULTS.scatterMode()))),Boolean.parseBoolean(p.getProperty("noiseEnabled",Boolean.toString(DEFAULTS.noiseEnabled()))),Boolean.parseBoolean(p.getProperty("opaqueLeaves","true")),Boolean.parseBoolean(p.getProperty("hiZOcclusion","false")),Boolean.parseBoolean(p.getProperty("hiZPaint","false")),Boolean.parseBoolean(p.getProperty("gpuBackfaceCulling","true")),Double.parseDouble(p.getProperty("hiZDataPollRate",Double.toString(DEFAULT_HIZ_DATA_POLL_RATE))),Boolean.parseBoolean(p.getProperty("frustumCullingEdges","false")),loadLodPlanner(p)==LodPlanner.SCREEN_SPACE,Integer.parseInt(p.getProperty("p0CoarsenTolerance",Integer.toString(DEFAULTS.lodLowerTolerance()))),Integer.parseInt(p.getProperty("p0RefineTolerance",Integer.toString(DEFAULTS.lodUpperTolerance()))),Boolean.parseBoolean(p.getProperty("asyncLodPlanning","true")),Double.parseDouble(p.getProperty("lodPlanHz",Double.toString(DEFAULTS.lodPlanHz()))),Integer.parseInt(p.getProperty("adaptiveMaxLod","6")),Boolean.parseBoolean(p.getProperty("advancedHud","false")),Boolean.parseBoolean(p.getProperty("renderTiles",p.getProperty("enabled","true"))),Boolean.parseBoolean(p.getProperty("drawCalls","true")),loadMeshFormat(p)==dev.faraway.k7q4m9.lod.mesh.TileMesh.Format.PACKED_QUADS,Boolean.parseBoolean(p.getProperty("adaptiveLods",Boolean.toString(Double.parseDouble(p.getProperty("vramGiB","0"))<0))),Boolean.parseBoolean(p.getProperty("showPlannedLods",Boolean.toString(loadPreviewMode(p)==1))),Boolean.parseBoolean(p.getProperty("generatePlaneTiles","true")),Boolean.parseBoolean(p.getProperty("tileSchema","1").equals("2")?p.getProperty("generateVoxelTiles","true"):"false"),Boolean.parseBoolean(p.getProperty("generateStructures","true")),Boolean.parseBoolean(p.getProperty("generateTrees","true")),Integer.parseInt(p.getProperty("anisotropicFiltering","4")),Boolean.parseBoolean(p.getProperty("randomizedTextures",p.getProperty("rotatedTextures","true"))),loadMipmapMode(p),Boolean.parseBoolean(p.getProperty("lockedOptions","true")),Boolean.parseBoolean(p.getProperty("hideLockedOptions",Boolean.toString(DEFAULTS.hideLockedOptions()))),Boolean.parseBoolean(p.getProperty("worldgenProfiling","false")),loadGeneration(p),Boolean.parseBoolean(p.getProperty("hiZDetailsHud",p.getProperty("advancedHud","false"))),Boolean.parseBoolean(p.getProperty("frustumCulling","true")),Boolean.parseBoolean(p.getProperty("generateHeightmapTiles",p.getProperty("generateVoxelTiles",Boolean.toString(!Boolean.parseBoolean(p.getProperty("planeOnly","false")))))),Boolean.parseBoolean(p.getProperty("masterEnabled","true")),Boolean.parseBoolean(p.getProperty("planTiles","true")),Boolean.parseBoolean(p.getProperty("disableVanillaCloud",Boolean.toString(DEFAULTS.disableVanillaCloud()))),readRenderDistanceOverride(p),
+                readFogMode(p,"renderDistanceFog",DEFAULTS.renderDistanceFog()),Boolean.parseBoolean(p.getProperty("clipDistance","true")),Integer.parseInt(p.getProperty("renderDistance",Integer.toString(DEFAULTS.renderDistance()))),readRamLimit(p),Double.parseDouble(p.getProperty("vramGiB",Double.toString(DEFAULTS.vramGiB()))),Boolean.parseBoolean(p.getProperty("enabled","true")),Boolean.parseBoolean(p.getProperty("steppedHeightmap",p.getProperty("voxelTerrain",Boolean.toString(DEFAULTS.steppedHeightmap())))),Boolean.parseBoolean(p.getProperty("wireframe","false")),Integer.parseInt(p.getProperty("biomeBlendMaxLod",Integer.toString(DEFAULTS.biomeBlendMaxLod()))),readFogMode(p,"atmosphericFog",DEFAULTS.atmosphericFog()),loadPreviewMode(p),Boolean.parseBoolean(p.getProperty("colorByLod","false")),Integer.parseInt(p.getProperty("minLodVisible","0")),Integer.parseInt(p.getProperty("maxLodVisible","18")),Boolean.parseBoolean(p.getProperty("performanceHud",Boolean.toString(DEFAULTS.performanceHud()))),loadTriangleHudMode(p),Boolean.parseBoolean(p.getProperty("tileDetailHud",Boolean.toString(DEFAULTS.tileDetailHud()))),Boolean.parseBoolean(p.getProperty("gpuSurfaceSampling","false")),loadPerformance(p),Integer.parseInt(p.getProperty("planeThreshold",Integer.toString(DEFAULTS.planeThreshold()))),Math.max(0,Integer.parseInt(p.getProperty("scatterStrength","15"))),Math.max(1,Math.min(20,Integer.parseInt(p.getProperty("scatterScale","4")))),Math.max(-50,Math.min(50,Integer.parseInt(p.getProperty("scatterSeedOffset","0")))),Integer.parseInt(p.getProperty("noiseBottom","-50")),Integer.parseInt(p.getProperty("noiseTop","50")),Integer.parseInt(p.getProperty("scatterMode",Integer.toString(DEFAULTS.scatterMode()))),Boolean.parseBoolean(p.getProperty("noiseEnabled",Boolean.toString(DEFAULTS.noiseEnabled()))),Boolean.parseBoolean(p.getProperty("opaqueLeaves","true")),Boolean.parseBoolean(p.getProperty("hiZOcclusion","false")),Boolean.parseBoolean(p.getProperty("hiZPaint","false")),Boolean.parseBoolean(p.getProperty("gpuBackfaceCulling","true")),Double.parseDouble(p.getProperty("hiZDataPollRate",Double.toString(DEFAULT_HIZ_DATA_POLL_RATE))),Boolean.parseBoolean(p.getProperty("frustumCullingEdges","false")),loadLodPlanner(p)==LodPlanner.SCREEN_SPACE,Integer.parseInt(p.getProperty("p0CoarsenTolerance",Integer.toString(DEFAULTS.lodLowerTolerance()))),Integer.parseInt(p.getProperty("p0RefineTolerance",Integer.toString(DEFAULTS.lodUpperTolerance()))),Boolean.parseBoolean(p.getProperty("asyncLodPlanning","true")),Double.parseDouble(p.getProperty("lodPlanHz",Double.toString(DEFAULTS.lodPlanHz()))),Integer.parseInt(p.getProperty("adaptiveMaxLod","6")),Boolean.parseBoolean(p.getProperty("advancedHud","false")),Boolean.parseBoolean(p.getProperty("renderTiles",p.getProperty("enabled","true"))),Boolean.parseBoolean(p.getProperty("drawCalls","true")),loadMeshFormat(p)==dev.faraway.k7q4m9.lod.mesh.TileMesh.Format.PACKED_QUADS,Boolean.parseBoolean(p.getProperty("adaptiveLods",Boolean.toString(Double.parseDouble(p.getProperty("vramGiB","0"))<0))),Boolean.parseBoolean(p.getProperty("showPlannedLods",Boolean.toString(loadPreviewMode(p)==1))),Boolean.parseBoolean(p.getProperty("generatePlaneTiles","true")),Boolean.parseBoolean(p.getProperty("tileSchema","1").equals("2")?p.getProperty("generateVoxelTiles","true"):"false"),Boolean.parseBoolean(p.getProperty("generateStructures","true")),Boolean.parseBoolean(p.getProperty("generateTrees","true")),Integer.parseInt(p.getProperty("anisotropicFiltering","4")),Boolean.parseBoolean(p.getProperty("randomizedTextures",p.getProperty("rotatedTextures","true"))),loadMipmapMode(p),Boolean.parseBoolean(p.getProperty("lockedOptions","true")),Boolean.parseBoolean(p.getProperty("hideLockedOptions",Boolean.toString(DEFAULTS.hideLockedOptions()))),Boolean.parseBoolean(p.getProperty("worldgenProfiling","false")),loadGeneration(p),Boolean.parseBoolean(p.getProperty("hiZDetailsHud",p.getProperty("advancedHud","false"))),Boolean.parseBoolean(p.getProperty("frustumCulling","true")),Boolean.parseBoolean(p.getProperty("generateHeightmapTiles",p.getProperty("generateVoxelTiles",Boolean.toString(!Boolean.parseBoolean(p.getProperty("planeOnly","false")))))),Boolean.parseBoolean(p.getProperty("masterEnabled","true")),Boolean.parseBoolean(p.getProperty("planTiles","true")),Boolean.parseBoolean(p.getProperty("disableVanillaCloud",Boolean.toString(DEFAULTS.disableVanillaCloud()))),readPositiveInteger(p,"renderDistanceOverride",BigInteger.ZERO),
                 Boolean.parseBoolean(p.getProperty("limitRam",Double.parseDouble(p.getProperty("heapGiB","4"))==0?"false":"true")),
                 Boolean.parseBoolean(p.getProperty("limitVram","true")),
                 readAtmosphericFogLimit(p),readDistanceFogStart(p),readAtmosphericFogDistance(p),

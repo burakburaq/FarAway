@@ -190,8 +190,7 @@ public final class PreviewRenderer {
         volumeTerrain=world.volumeTerrain();
         nether=world.sourceLevel()!=null && net.minecraft.world.level.Level.NETHER.equals(world.sourceLevel().dimension());
         var settings=LodSettings.get();
-        int effectiveDistance=settings.renderDistanceOverride()!=0?settings.renderDistanceOverride():radius;
-        radiusChunks=nether?Math.min(effectiveDistance,settings.generation().netherRenderCap()):effectiveDistance;
+        radiusChunks=LodSettings.renderDistance(settings,nether,radius);
         gpuMemory.setLimit(LodSettings.get().vramBudgetBytes());
         gpuMemory.resetPeak(); streaming=new TileScheduler(world,diskCache,cacheIdentity);
         previewSeaLevel=world.generator().getSeaLevel();
