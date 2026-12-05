@@ -1,0 +1,80 @@
+name: Publish release to Modrinth
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: modrinth-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish release JAR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_PUBLISH_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess, urllib.error, urllib.parse, urllib.request, uuid
+
+          token = os.environ['MODRINTH_TOKEN']
+          tag = os.environ['RELEASE_TAG']
+          match = re.fullmatch(r'v(\d+\.\d+\.\d+)(?:-(alpha|beta)\.(\d+))?', tag)
+          if not token or not match:
+              raise SystemExit('Missing token or invalid release tag')
+          version = tag[1:]
+          release = json.loads(subprocess.check_output(['gh', 'api', f'repos/{os.environ["GITHUB_REPOSITORY"]}/releases/tags/{tag}']))
+          if release['draft']:
+              raise SystemExit('Release is still a draft')
+          jar = f'FarAway-{version}+mc26.3.jar'
+          if len([a for a in release['assets'] if a['name'] == jar and a['state'] == 'uploaded']) != 1:
+              raise SystemExit(f'Expected exactly one uploaded release asset: {jar}')
+          api = 'https://api.modrinth.com/v2'
+          headers = {'Authorization': token, 'User-Agent': 'burakburaq/FarAway (GitHub Actions)'}
+          lookup = urllib.request.Request(f'{api}/project/faraway/version/{urllib.parse.quote(version, safe="")}', headers=headers)
+          try:
+              with urllib.request.urlopen(lookup):
+                  raise SystemExit(f'Modrinth version {version} already exists; refusing to overwrite it')
+          except urllib.error.HTTPError as error:
+              if error.code != 404:
+                  raise
+          subprocess.run(['gh', 'release', 'download', tag, '--repo', os.environ['GITHUB_REPOSITORY'], '--pattern', jar], check=True)
+          kind = match.group(2) or ('beta' if release['prerelease'] else 'release')
+          project_request = urllib.request.Request(f'{api}/project/faraway', headers=headers)
+          with urllib.request.urlopen(project_request) as response:
+              project_id = json.load(response)['id']
+          data = {'project_id': project_id, 'name': f'FarAway {version}', 'version_number': version,
+                  'changelog': release['body'] or '', 'game_versions': ['26.3'],
+                  'loaders': ['fabric', 'neoforge'], 'version_type': kind,
+                  'file_parts': ['file'], 'primary_file': 'file', 'environment': 'client_only'}
+          boundary = 'FarAway' + uuid.uuid4().hex
+          parts = []
+          def part(name, content, filename=None, content_type=None):
+              disposition = f'Content-Disposition: form-data; name="{name}"'
+              if filename:
+                  disposition += f'; filename="{filename}"'
+              head = f'--{boundary}\r\n{disposition}\r\n'
+              if content_type:
+                  head += f'Content-Type: {content_type}\r\n'
+              parts.append(head.encode() + b'\r\n' + content + b'\r\n')
+          part('data', json.dumps(data).encode(), content_type='application/json')
+          part('file', pathlib.Path(jar).read_bytes(), filename=jar, content_type='application/java-archive')
+          payload = b''.join(parts) + f'--{boundary}--\r\n'.encode()
+          request = urllib.request.Request(f'{api}/version', data=payload, method='POST',
+              headers={**headers, 'Content-Type': f'multipart/form-data; boundary={boundary}'})
+          with urllib.request.urlopen(request) as response:
+              print('Created Modrinth version:', json.load(response)['version_number'])
+          PY

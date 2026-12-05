@@ -1,0 +1,42 @@
+name: Sync Modrinth description
+
+on:
+  push:
+    branches: [main]
+    paths: [README.md, .github/workflows/modrinth-description.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: modrinth-description
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Update project description
+        env:
+          MODRINTH_TOKEN: ${{ secrets.MODRINTH_DESCRIPTION_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, urllib.request
+
+          token = os.environ['MODRINTH_TOKEN']
+          if not token:
+              raise SystemExit('Missing MODRINTH_DESCRIPTION_TOKEN')
+          body = pathlib.Path('README.md').read_text(encoding='utf-8')
+          base = 'https://github.com/burakburaq/FarAway/blob/main/'
+          raw = 'https://raw.githubusercontent.com/burakburaq/FarAway/main/'
+          body = re.sub(r'(?<=\]\()(ROADMAP\.md|INSTALL\.md|LICENSE|COPYING)(?=\))', lambda m: base + m.group(), body)
+          body = re.sub(r'(?<=src=")(docs/screenshots/[^" ]+)', lambda m: raw + m.group(), body)
+          request = urllib.request.Request(
+              'https://api.modrinth.com/v2/project/faraway',
+              data=json.dumps({'body': body}).encode(), method='PATCH',
+              headers={'Authorization': token, 'Content-Type': 'application/json', 'User-Agent': 'burakburaq/FarAway (GitHub Actions)'})
+          with urllib.request.urlopen(request) as response:
+              print('Description updated:', response.status)
+          PY
