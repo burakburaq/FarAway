@@ -58,7 +58,7 @@ jobs:
               project_id = json.load(response)['id']
           data = {'project_id': project_id, 'name': f'FarAway {version}', 'version_number': version,
                   'changelog': release['body'] or '', 'dependencies': [], 'game_versions': ['26.3'],
-                  'loaders': ['fabric', 'neoforge'], 'version_type': kind,
+                  'loaders': ['fabric', 'neoforge'], 'version_type': kind, 'featured': False,
                   'file_parts': ['file'], 'primary_file': 'file', 'environment': 'client_only'}
           boundary = 'FarAway' + uuid.uuid4().hex
           parts = []
