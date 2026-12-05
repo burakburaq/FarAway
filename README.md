@@ -6,8 +6,8 @@ FarAway is an experimental Level of Detail (LOD) rendering mod for Minecraft Jav
 In singleplayer, it uses the world seed to generate lower-detail terrain
 beyond the game's render distance.
 
-[![Download on Modrinth](https://img.shields.io/badge/Download-Modrinth-1BD96A?style=for-the-badge&logo=modrinth&logoColor=white)](https://modrinth.com/) 
-[![Download on CurseForge](https://img.shields.io/badge/Download-CurseForge-F16436?style=for-the-badge&logo=curseforge&logoColor=white)](https://www.curseforge.com/minecraft/mc-mods)
+[![Download on Modrinth](https://img.shields.io/badge/Download-Modrinth-1BD96A?style=for-the-badge&logo=modrinth&logoColor=white)](https://modrinth.com/project/faraway) 
+[![Download on CurseForge](https://img.shields.io/badge/Planned-CurseForge-F16436?style=for-the-badge&logo=curseforge&logoColor=white)](https://www.curseforge.com/minecraft/mc-mods)
 [![GitHub Repository](https://img.shields.io/badge/Source-GitHub-8957E5?style=for-the-badge&logo=github&logoColor=white)](https://github.com/burakburaq/FarAway)
 
 ## Getting Started
@@ -17,6 +17,16 @@ profiles require Fabric API. Sodium is optional. See [INSTALL.md](INSTALL.md)
 for build and installation instructions.
 
 Open the settings in-game with `/faraway settings` or `/fa settings`.
+
+## Screenshots
+
+<p align="center">
+    <img src="docs/screenshots/ingame1.png" width="49%">
+    <img src="docs/screenshots/ingame2.png" width="49%">
+    <br>
+    <img src="docs/screenshots/ingame3.png" width="49%">
+    <img src="docs/screenshots/ingame4.png" width="49%">
+</p>
 
 ## License
 FarAway is licensed under the [GNU Lesser General Public License v3.0 only](LICENSE)
