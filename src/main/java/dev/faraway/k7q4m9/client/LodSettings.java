@@ -10,6 +10,7 @@ import dev.faraway.k7q4m9.lod.cache.DiskCacheSettings;
 /** Client-wide LOD selection settings, persisted between launches. */
 public final class LodSettings {
     public static final int MAX_RENDER_DISTANCE=6_000_000;
+    static final double DEFAULT_SAMPLE_PIXELS=5.656;
     private static final BigInteger MAX_RUNTIME_DISTANCE=BigInteger.valueOf(MAX_RENDER_DISTANCE);
     public enum LodPlanner {
         DISTANCE("Distance"), SCREEN_SPACE("Screen Space");
@@ -237,7 +238,7 @@ public final class LodSettings {
     private static final LodPlanner DEFAULT_LOD_PLANNER=LodPlanner.SCREEN_SPACE;
     private static final int DEFAULT_LOD_LOWER_TOLERANCE=7, DEFAULT_LOD_UPPER_TOLERANCE=7;
     private static final double DEFAULT_LOD_PLAN_HZ=5;
-    private static final Values DEFAULTS=new Values(3,Math.max(1,Runtime.getRuntime().availableProcessors()),true,true,48,4,4,true,true,false,3,true,0,false,0,18,false,false,false,false,2,5,15,4,0,-50,50,1);
+    private static final Values DEFAULTS=new Values(DEFAULT_SAMPLE_PIXELS,Math.max(1,Runtime.getRuntime().availableProcessors()),true,true,48,4,4,true,true,false,3,true,0,false,0,18,false,false,false,false,2,5,15,4,0,-50,50,1);
     private static final Path FILE=ClientPlatform.get().configDirectory().resolve("faraway-lod.properties");
     private static volatile DiskCacheSettings diskCache=DiskCacheSettings.DEFAULT;
     private static volatile Values current=load();
@@ -250,7 +251,7 @@ public final class LodSettings {
     public static int activeWorkers() { return workersForEffort(workerLimit(),current.performance()); }
     public static int workersForEffort(int limit,int effort) {
         if(limit<1 || effort<0 || effort>3)throw new IllegalArgumentException("Invalid worker effort");
-        int percent=switch(effort){case 0 -> 25;case 1 -> 50;case 2 -> 75;default -> 100;};
+        int percent=switch(effort){case 0 -> 30;case 1 -> 60;case 2 -> 90;default -> 100;};
         return Math.max(1,Math.min(limit,(int)Math.round(limit*(percent/100.0))));
     }
     public static boolean active() { return current.masterEnabled(); }

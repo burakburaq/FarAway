@@ -121,11 +121,11 @@ public final class LodSettingsScreen extends Screen {
     private enum Tab { BASIC, ADVANCED, DEVTOOLS }
 
     private enum DetailLevel {
-        FASTEST("Fastest",5.511,ChatFormatting.GOLD),
-        FASTER("Faster",4.5,ChatFormatting.DARK_GREEN),
-        FAST("Fast",3.674,ChatFormatting.DARK_GREEN),
-        DEFAULT("Default",3,ChatFormatting.DARK_GREEN),
-        QUALITY("Quality",2.449,ChatFormatting.RED);
+        VERY_LOW("Very Low",11.313,ChatFormatting.GOLD),
+        LOW("Low",8,ChatFormatting.DARK_GREEN),
+        MEDIUM("Medium",LodSettings.DEFAULT_SAMPLE_PIXELS,ChatFormatting.DARK_GREEN),
+        HIGH("High",4,ChatFormatting.DARK_GREEN),
+        VERY_HIGH("Very High",2.828,ChatFormatting.RED);
 
         private final String label;
         private final BigDecimal pixels;

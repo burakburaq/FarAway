@@ -746,9 +746,9 @@ public final class CoreCheck {
             var plannedOnly=readSettings(properties,file,load);
             require(plannedOnly.previewMode()==0 && plannedOnly.showPlannedLods() && plannedOnly.genPreview(),"Planned tiles must work with boundary outlines off");
             require(independent.vramGiB()==1 && independent.adaptiveLods() && independent.performance()==3,"Adaptive must work independently at a 1 GiB limit while preserving Max performance");
-            int[] expectedWorkers={5,10,15,20};
+            int[] expectedWorkers={6,12,18,20};
             for(int effort=0;effort<4;effort++) {
-                require(dev.faraway.k7q4m9.client.LodSettings.workersForEffort(20,effort)==expectedWorkers[effort],"Generation effort percentages must use 25/50/75/100 percent of the limit");
+                require(dev.faraway.k7q4m9.client.LodSettings.workersForEffort(20,effort)==expectedWorkers[effort],"Generation effort percentages must use 30/60/90/100 percent of the limit");
                 require(dev.faraway.k7q4m9.client.LodSettings.workersForEffort(1,effort)==1,"Effort must always retain at least one worker");
                 properties.setProperty("generationEffort",Integer.toString(effort));
                 require(readSettings(properties,file,load).performance()==effort,"All four new effort values must survive persistence without legacy remapping");
@@ -770,7 +770,8 @@ public final class CoreCheck {
             properties.remove("meshFormat");properties.remove("packedQuadMesh");properties.remove("binaryGreedyMeshing");
             properties.setProperty("samplePixels","32");
             require(readSettings(properties,file,load).samplePixels()==32,"Custom spacing above the presets must survive loading");
-            for(double spacing:new double[]{1,2,3,4,5,5.511,4.5,3.674,2.449}) {
+            require(defaults.samplePixels()==5.656,"Medium must be the default detail level");
+            for(double spacing:new double[]{11.313,8,5.656,4,2.828,5.511,4.5,3.674,3,2.449}) {
                 properties.setProperty("samplePixels",Double.toString(spacing));
                 require(readSettings(properties,file,load).samplePixels()==spacing,"Preset and legacy sample spacing values must load exactly");
             }
