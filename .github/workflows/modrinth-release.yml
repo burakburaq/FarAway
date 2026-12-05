@@ -75,6 +75,10 @@ jobs:
           payload = b''.join(parts) + f'--{boundary}--\r\n'.encode()
           request = urllib.request.Request(f'{api}/version', data=payload, method='POST',
               headers={**headers, 'Content-Type': f'multipart/form-data; boundary={boundary}'})
-          with urllib.request.urlopen(request) as response:
-              print('Created Modrinth version:', json.load(response)['version_number'])
+          try:
+              with urllib.request.urlopen(request) as response:
+                  print('Created Modrinth version:', json.load(response)['version_number'])
+          except urllib.error.HTTPError as error:
+              print(f'Modrinth API returned HTTP {error.code}: {error.read().decode("utf-8", errors="replace")}')
+              raise SystemExit(1) from None
           PY
