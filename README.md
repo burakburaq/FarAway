@@ -21,11 +21,11 @@ Open the settings in-game with `/faraway settings` or `/fa settings`.
 ## Screenshots
 
 <p align="center">
-    <img src="docs/screenshots/ingame1.png" width="49%">
-    <img src="docs/screenshots/ingame2.png" width="49%">
+    <img src="docs/screenshots/ingame1.png" alt="Landscape with high render distance" width="49%">
+    <img src="docs/screenshots/ingame2.png" alt="Aerial view with high render distance" width="49%">
     <br>
-    <img src="docs/screenshots/ingame3.png" width="49%">
-    <img src="docs/screenshots/ingame4.png" width="49%">
+    <img src="docs/screenshots/ingame3.png" alt="Aerial view with high render distance" width="49%">
+    <img src="docs/screenshots/ingame4.png" alt="Whole map rendered" width="49%">
 </p>
 
 ## License
